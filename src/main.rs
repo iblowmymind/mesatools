@@ -5,9 +5,11 @@ mod boot;
 mod config;
 mod disasm;
 mod info;
+mod keys;
 mod messages;
 mod opcodes;
 mod symbols;
+mod tip;
 mod unbind;
 mod words;
 mod xstring;
@@ -98,9 +100,25 @@ enum Cmd {
     /// Teledebug a remote Pilot machine like Sword (not yet implemented)
     Sword { host: String },
     /// Compile a TIP table (.TIP) into its compiled form (.TIPC)
-    Tip { source: PathBuf, output: Option<PathBuf> },
+    Tip {
+        /// The .TIP source
+        source: PathBuf,
+        /// The output .TIPC (default: the source name + "C")
+        output: Option<PathBuf>,
+        /// Mark the table opaque (as TIP.CreatePlaceholder/opaque callers do)
+        #[arg(long)]
+        opaque: bool,
+        /// Write the macro-expanded source to standard output instead
+        #[arg(long)]
+        expand: bool,
+    },
     /// Decompile a compiled TIP table (.TIPC) back to TIP source
-    Untip { tipc: PathBuf, output: Option<PathBuf> },
+    Untip {
+        /// The .TIPC file
+        tipc: PathBuf,
+        /// Output .TIP source (default: standard output)
+        output: Option<PathBuf>,
+    },
     /// Build a .messages file from a text listing (as written by unmsg)
     Msg {
         /// The text listing
@@ -190,7 +208,25 @@ fn run(cmd: Cmd) -> Result<()> {
         Cmd::Makeboot { .. } => not_yet("makeboot", "Use 'unboot' for the reverse direction. See README.md, 'Status'."),
         Cmd::Compile { .. } => not_yet("compile", "The Mesa compiler is about 44,000 lines of Mesa (AMesa/14.0/Compiler); see README.md, 'Status'."),
         Cmd::Sword { .. } => not_yet("sword", "See README.md, 'Status'."),
-        Cmd::Tip { .. } | Cmd::Untip { .. } => not_yet("tip/untip", "See README.md, 'Status'."),
+        Cmd::Tip { source, output, opaque, expand } => {
+            let src = std::fs::read(&source).with_context(|| format!("reading {}", source.display()))?;
+            if expand {
+                let e = tip::gpm(&src).with_context(|| source.display().to_string())?;
+                let e: Vec<u8> = e.into_iter().map(|c| if c == b'\r' { b'\n' } else { c }).collect();
+                return write_out(&None, &String::from_utf8_lossy(&e));
+            }
+            let t = tip::compile(&src, opaque).with_context(|| source.display().to_string())?;
+            let out = output.unwrap_or_else(|| { let mut p = source.clone().into_os_string(); p.push("C"); PathBuf::from(p) });
+            std::fs::write(&out, tip::write(&t)).with_context(|| format!("writing {}", out.display()))?;
+            println!("{}", out.display());
+            Ok(())
+        }
+        Cmd::Untip { tipc, output } => {
+            let b = std::fs::read(&tipc).with_context(|| format!("reading {}", tipc.display()))?;
+            let t = tip::read(&b).with_context(|| tipc.display().to_string())?;
+            let name = tipc.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            write_out(&output, &tip::decompile(&t, &name))
+        }
         Cmd::Unmsg { messages, output } => {
             let bytes = std::fs::read(&messages).with_context(|| format!("reading {}", messages.display()))?;
             let f = messages::MessageFile::parse(&words::to_words(&bytes)).with_context(|| messages.display().to_string())?;
