@@ -1,0 +1,186 @@
+//! mesatools: a multi-tool for Xerox Mesa / Pilot object files.
+
+mod bcd;
+mod boot;
+mod config;
+mod disasm;
+mod info;
+mod opcodes;
+mod symbols;
+mod unbind;
+mod words;
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use std::path::{Path, PathBuf};
+
+#[derive(Parser)]
+#[command(name = "mesatools", version, about = "Tools for Xerox Mesa / Pilot object files (BCDs, boot files, symbols)",
+    long_about = "Tools for Xerox Mesa / Pilot object files.\n\n\
+Formats: BcdDefs version 6103 BCDs (Mesa 11..15, ViewPoint, XDE, GlobalView), Pilot boot\n\
+files (BootFile version 103) and PrincOps 4.0 code.")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Print a BCD's header and tables (modules, imports, exports, segments, files)
+    Info {
+        /// The .bcd (or .symbols) file
+        bcd: PathBuf,
+        /// Also list every export item and every module's link fragment
+        #[arg(short, long)]
+        verbose: bool,
+    },
+    /// Disassemble the code of a BCD's modules
+    #[command(visible_alias = "dis")]
+    Disassemble {
+        /// The .bcd file (a module, or a bound configuration with its code)
+        bcd: PathBuf,
+        /// Output listing (default: standard output)
+        output: Option<PathBuf>,
+        /// Symbols for procedure names: a .symbols file, or a module .bcd
+        /// that carries its own symbol segment (repeatable)
+        #[arg(short, long)]
+        symbols: Vec<PathBuf>,
+        /// Only this module (by name)
+        #[arg(short, long)]
+        module: Option<String>,
+        /// Print operands in octal (as the Xerox Lister does)
+        #[arg(long)]
+        octal: bool,
+    },
+    /// Split a bound configuration BCD into its module BCDs plus the C/Mesa .config that binds them
+    Unbind {
+        /// The bound .bcd
+        bcd: PathBuf,
+        /// Output directory (default: <name>.unbound)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Link module BCDs into a configuration BCD by a C/Mesa .config (the Binder)
+    Bind {
+        /// The .config source
+        config: PathBuf,
+        /// The output .bcd
+        output: PathBuf,
+        /// Directories searched for the component .bcd files (default: the .config's directory)
+        #[arg(short = 'I', long = "search")]
+        search: Vec<PathBuf>,
+    },
+    /// Extract a Pilot boot file's loaded configurations: bound BCDs with their code, split module BCDs and .config files
+    Unboot {
+        /// The .boot file
+        boot: PathBuf,
+        /// Output directory (default: <name>.unbooted)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Do not also unbind each configuration into module BCDs
+        #[arg(long)]
+        no_split: bool,
+    },
+    /// Build a Pilot boot file from a bound BCD and a MakeBoot parameter file (not yet implemented)
+    Makeboot {
+        /// The bound configuration .bcd
+        bcd: PathBuf,
+        /// MakeBoot parameter (.bootmesa) file
+        params: Option<PathBuf>,
+        /// The output .boot
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Compile a Mesa source module into a BCD (not yet implemented)
+    Compile { source: PathBuf, output: Option<PathBuf> },
+    /// Teledebug a remote Pilot machine like Sword (not yet implemented)
+    Sword { host: String },
+    /// Compile a TIP table (.TIP) into its compiled form (.TIPC)
+    Tip { source: PathBuf, output: Option<PathBuf> },
+    /// Decompile a compiled TIP table (.TIPC) back to TIP source
+    Untip { tipc: PathBuf, output: Option<PathBuf> },
+    /// Build a .messages file from a text listing
+    Msg { source: PathBuf, output: Option<PathBuf> },
+    /// List a .messages file as editable text
+    Unmsg { messages: PathBuf, output: Option<PathBuf> },
+    /// Turn a folder into a ViewPoint application (not yet implemented)
+    Applize { folder: PathBuf, output: Option<PathBuf> },
+    /// Turn a ViewPoint application into a folder (not yet implemented)
+    Unapplize { app: PathBuf, output: Option<PathBuf> },
+    /// Serialize a directory into GlobalView PC File Access form (not yet implemented)
+    Pcfa { input: PathBuf, output: Option<PathBuf> },
+    /// Deserialize GlobalView PC File Access form into a directory (not yet implemented)
+    Unpcfa { input: PathBuf, output: Option<PathBuf> },
+}
+
+fn main() {
+    let cli = Cli::parse();
+    if let Err(e) = run(cli.cmd) {
+        eprintln!("mesatools: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn write_out(path: &Option<PathBuf>, text: &str) -> Result<()> {
+    match path {
+        Some(p) => std::fs::write(p, text).with_context(|| format!("writing {}", p.display())),
+        None => {
+            use std::io::Write;
+            std::io::stdout().write_all(text.as_bytes())?;
+            Ok(())
+        }
+    }
+}
+
+fn default_dir(input: &Path, suffix: &str) -> PathBuf {
+    let stem = input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "out".into());
+    input.with_file_name(format!("{stem}.{suffix}"))
+}
+
+fn not_yet(what: &str, why: &str) -> Result<()> {
+    bail!("{what} is not implemented yet.\n{why}")
+}
+
+fn run(cmd: Cmd) -> Result<()> {
+    match cmd {
+        Cmd::Info { bcd, verbose } => {
+            let b = bcd::Bcd::read(&bcd)?;
+            print!("{}", info::describe(&b, verbose));
+            Ok(())
+        }
+        Cmd::Disassemble { bcd, output, symbols, module, octal } => {
+            let b = bcd::Bcd::read(&bcd)?;
+            let mut syms = Vec::new();
+            for s in &symbols {
+                let bytes = std::fs::read(s).with_context(|| format!("reading {}", s.display()))?;
+                let words = words::to_words(&bytes);
+                let bcd = bcd::Bcd::parse(&words).ok();
+                syms.push(disasm::SymSource { name: s.display().to_string(), words, bcd });
+            }
+            let opts = disasm::Options { octal, module };
+            let text = disasm::disassemble(&b, &syms, &opts)?;
+            write_out(&output, &text)
+        }
+        Cmd::Unbind { bcd, output } => {
+            let b = bcd::Bcd::read(&bcd)?;
+            let dir = output.unwrap_or_else(|| default_dir(&bcd, "unbound"));
+            let report = unbind::unbind(&b, &dir)?;
+            print!("{report}");
+            Ok(())
+        }
+        Cmd::Bind { .. } => not_yet("bind", "See README.md, 'Status'."),
+        Cmd::Unboot { boot, output, no_split } => {
+            let dir = output.unwrap_or_else(|| default_dir(&boot, "unbooted"));
+            let report = boot::unboot(&boot, &dir, !no_split)?;
+            print!("{report}");
+            Ok(())
+        }
+        Cmd::Makeboot { .. } => not_yet("makeboot", "Use 'unboot' for the reverse direction. See README.md, 'Status'."),
+        Cmd::Compile { .. } => not_yet("compile", "The Mesa compiler is about 44,000 lines of Mesa (AMesa/14.0/Compiler); see README.md, 'Status'."),
+        Cmd::Sword { .. } => not_yet("sword", "See README.md, 'Status'."),
+        Cmd::Tip { .. } | Cmd::Untip { .. } => not_yet("tip/untip", "See README.md, 'Status'."),
+        Cmd::Msg { .. } | Cmd::Unmsg { .. } => not_yet("msg/unmsg", "See README.md, 'Status'."),
+        Cmd::Applize { .. } | Cmd::Unapplize { .. } => not_yet("applize/unapplize", "See README.md, 'Status'."),
+        Cmd::Pcfa { .. } | Cmd::Unpcfa { .. } => not_yet("pcfa/unpcfa", "See README.md, 'Status'."),
+    }
+}
