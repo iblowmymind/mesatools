@@ -1,3 +1,242 @@
-use anyhow::{bail, Result};
+//! Pilot boot files (BootFile.currentVersion 103) and `mesatools unboot`.
+//!
+//! A boot file is a memory image: a header page, data pages in the order
+//! of the header's (and trailers') map entries, and pages that back
+//! "self"-backed spaces of the start list.  MakeBoot copies each loaded
+//! configuration's BCD into virtual memory and records it in the load
+//! state; the code of each module is found through its global frame
+//! table entry.  `unboot` rebuilds every configuration as a stand-alone
+//! bound BCD with its code segments appended (file = FTSelf), writes a
+//! .config for it, and (optionally) unbinds it into module BCDs.
+
+use crate::bcd::*;
+use crate::words::*;
+use crate::{config, unbind};
+use anyhow::{bail, Context, Result};
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::path::Path;
-pub fn unboot(_boot: &Path, _dir: &Path, _split: bool) -> Result<String> { bail!("todo") }
+
+pub const BOOT_VERSION: u16 = 103;
+pub const STARTLIST_VERSION: u16 = 6303;
+pub const LOADSTATE_VERSION: u16 = 6113;
+const HEADER_ENTRIES: usize = 45;
+const TRAILER_ENTRIES: usize = 51;
+const MAP_ENTRY_WORDS: usize = 5;
+const STARTLIST_HEADER_WORDS: u32 = 92;
+const GFT_BASE: u32 = 0o400000;
+
+pub struct BootImage {
+    pub file: Vec<u16>,
+    /// virtual page -> file page
+    pub map: HashMap<u32, u32>,
+    pub start_list: u32,
+    pub mds: u16,
+    pub count_data: u32,
+    pub backed_pages: usize,
+}
+
+fn long(lo: u16, hi: u16) -> u32 { lo as u32 | (hi as u32) << 16 }
+
+impl BootImage {
+    pub fn parse(file: Vec<u16>) -> Result<BootImage> {
+        if file.len() < WORDS_PER_PAGE { bail!("too short for a boot file"); }
+        if file[0] != BOOT_VERSION { bail!("not a Pilot boot file: version word is {} (expected {BOOT_VERSION})", file[0]); }
+        let count_data = long(file[25], file[26]);
+        let mut map = HashMap::new();
+        let mut fp: u32 = 1;
+        let mut take = |ents: &[u16], n: usize, fp: &mut u32| {
+            for i in 0..n {
+                let e = &ents[MAP_ENTRY_WORDS * i..];
+                map.insert(long(e[0], e[1]), *fp);
+                *fp += 1;
+            }
+        };
+        let n = (count_data as usize).min(HEADER_ENTRIES);
+        take(&file[27..], n, &mut fp);
+        let mut left = count_data as usize - n;
+        while left > 0 {
+            let t = fp as usize * WORDS_PER_PAGE;
+            if t + WORDS_PER_PAGE > file.len() { bail!("boot file truncated in trailer at page {fp}"); }
+            fp += 1;
+            let m = left.min(TRAILER_ENTRIES);
+            take(&file[t + 1..t + WORDS_PER_PAGE], m, &mut fp);
+            left -= m;
+        }
+        let mut img = BootImage { start_list: long(file[3], file[4]), mds: file[5], count_data, file, map, backed_pages: 0 };
+        // self-backed spaces of the start list
+        if img.read(img.start_list) == Some(STARTLIST_VERSION) {
+            let mut i = img.start_list + STARTLIST_HEADER_WORDS;
+            for _ in 0..100_000 {
+                let Some(w0) = img.read(i) else { break };
+                match w0 >> 14 {
+                    2 => break,
+                    0 => {
+                        let w: Vec<u16> = (0..10).map(|k| img.read(i + k).unwrap_or(0)).collect();
+                        let (pages, vmpage, backing) = (long(w[2], w[3]), long(w[4], w[5]), long(w[6], w[7]));
+                        if w0 & 1 == 1 {
+                            for k in 0..pages {
+                                if let std::collections::hash_map::Entry::Vacant(e) = img.map.entry(vmpage + k) {
+                                    e.insert(backing + k);
+                                    img.backed_pages += 1;
+                                }
+                            }
+                        }
+                        i += 10;
+                    }
+                    _ => i += 6,
+                }
+            }
+        }
+        Ok(img)
+    }
+
+    pub fn read(&self, va: u32) -> Option<u16> {
+        let fp = *self.map.get(&(va >> 8))? as usize;
+        self.file.get(fp * WORDS_PER_PAGE + (va & 0xFF) as usize).copied()
+    }
+    pub fn read_long(&self, va: u32) -> Option<u32> { Some(long(self.read(va)?, self.read(va + 1)?)) }
+    /// `n` words from `va`; None if any page is not in the file.
+    pub fn read_words(&self, va: u32, n: usize) -> Option<Vec<u16>> {
+        (0..n as u32).map(|k| self.read(va + k)).collect()
+    }
+}
+
+pub struct LoadedBcd { pub index: usize, pub base: u32, pub pages: usize, pub exports: bool }
+pub struct LoadState {
+    pub va: u32,
+    pub bcds: Vec<LoadedBcd>,
+    /// (bcd index, gfi in that bcd) -> GFT handle
+    pub gft: HashMap<(u16, u16), u16>,
+}
+
+pub fn load_state(img: &BootImage) -> Result<LoadState> {
+    let sl = img.start_list;
+    if img.read(sl) != Some(STARTLIST_VERSION) {
+        bail!("start list at {sl:#x} has version {:?} (expected {STARTLIST_VERSION})", img.read(sl));
+    }
+    let r = |va: u32| img.read(va).with_context(|| format!("virtual word {va:#x} is not in the boot file"));
+    let su = sl + r(sl + 3)? as u32; // initLoadState: swap unit
+    let parent = sl + r(su + 1)? as u32;
+    let vmpage = long(r(parent + 4)?, r(parent + 5)?);
+    let base = long(r(su + 2)?, r(su + 3)?);
+    let ls = (vmpage + base) * WORDS_PER_PAGE as u32;
+    if r(ls)? != LOADSTATE_VERSION { bail!("load state at {ls:#x} has version {} (expected {LOADSTATE_VERSION})", r(ls)?); }
+    let n_modules = r(ls + 1)? as u32;
+    let n_bcds = r(ls + 3)? as u32;
+    let mi = ls + r(ls + 6)? as u32;
+    let bi = ls + r(ls + 7)? as u32;
+    let mut bcds = Vec::new();
+    for i in 0..n_bcds {
+        let w0 = r(bi + 4 * i)?;
+        bcds.push(LoadedBcd { index: i as usize, base: long(r(bi + 4 * i + 1)?, r(bi + 4 * i + 2)?), pages: bits(w0, 2, 15) as usize + 1, exports: bit(w0, 0) });
+    }
+    let mut gft = HashMap::new();
+    for i in 0..n_modules {
+        let w0 = r(mi + 3 * i)?;
+        let bcd = r(mi + 3 * i + 1)?;
+        let gfh = r(mi + 3 * i + 2)?;
+        gft.entry((bcd, bits(w0, 1, 15))).or_insert(gfh);
+    }
+    Ok(LoadState { va: ls, bcds, gft })
+}
+
+/// Rebuild loaded configuration `lb` as a stand-alone BCD with its code.
+fn extract(img: &BootImage, ls: &LoadState, lb: &LoadedBcd, notes: &mut Vec<String>) -> Result<Vec<u16>> {
+    let head = img.read_words(lb.base, HEADER_WORDS).context("BCD header not in the boot file")?;
+    let n = (bits(head[13], 0, 7) as usize).max(lb.pages) * WORDS_PER_PAGE;
+    let words = img.read_words(lb.base, n).or_else(|| img.read_words(lb.base, lb.pages * WORDS_PER_PAGE)).context("BCD pages not in the boot file")?;
+    let b = Bcd::parse(&words)?;
+    let mut out = words.clone();
+    out.resize(out.len().div_ceil(WORDS_PER_PAGE) * WORDS_PER_PAGE, 0);
+
+    // code segment start -> virtual address, from the modules' code bases
+    let mut seg_va: BTreeMap<u16, u32> = BTreeMap::new();
+    let mut missing = 0;
+    for m in b.modules() {
+        let gfi = b.module_gfi(m.off);
+        let Some(&gfh) = ls.gft.get(&(lb.index as u16, gfi)) else { missing += 1; continue };
+        let Some(cb) = img.read_long(GFT_BASE + gfh as u32 + 2) else { missing += 1; continue };
+        let start = (cb & !1).wrapping_sub(m.code_offset as u32);
+        match seg_va.get(&m.sgi) {
+            Some(&s) if s != start => notes.push(format!("{}: code base {:#x} disagrees with segment start {s:#x}", b.name(m.name), cb & !1)),
+            Some(_) => {}
+            None => { seg_va.insert(m.sgi, start); }
+        }
+    }
+    if missing > 0 { notes.push(format!("{missing} modules have no global frame entry (not started?)")); }
+
+    let (sg_off, _) = b.table(T::Sg);
+    let mut copied = 0;
+    for sg in b.segments() {
+        if sg.class != SegClass::Code { continue; }
+        let Some(&va) = seg_va.get(&sg.off) else {
+            notes.push(format!("code segment {} ({}): no module found to locate it", sg.off, b.file_name(sg.file)));
+            continue;
+        };
+        if va % WORDS_PER_PAGE as u32 != 0 { notes.push(format!("code segment {} starts at {va:#x}, not on a page boundary", sg.off)); }
+        let Some(code) = img.read_words(va, sg.pages as usize * WORDS_PER_PAGE) else {
+            notes.push(format!("code segment {} ({} pages at {va:#x}) is not in the boot file (swapped from its BCD file)", sg.off, sg.pages));
+            continue;
+        };
+        let base = out.len() / WORDS_PER_PAGE + 1;
+        out.extend_from_slice(&code);
+        let i = sg_off as usize + sg.off as usize;
+        out[i] = FT_SELF;
+        out[i + 1] = base as u16;
+        copied += 1;
+    }
+    notes.push(format!("{copied} code segments copied"));
+    Ok(out)
+}
+
+fn bcd_title(b: &Bcd) -> String {
+    let top = b.configs().into_iter().find(|c| c.parent == NULL_INDEX);
+    match top {
+        Some(c) => b.name(c.name),
+        None => b.modules().first().map(|m| b.name(m.name)).unwrap_or_else(|| "bcd".into()),
+    }
+}
+
+pub fn unboot(boot: &Path, dir: &Path, split: bool) -> Result<String> {
+    let bytes = std::fs::read(boot).with_context(|| format!("reading {}", boot.display()))?;
+    let img = BootImage::parse(to_words(&bytes))?;
+    let ls = load_state(&img)?;
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let mut report = String::new();
+    let mut summary = String::new();
+    let _ = writeln!(summary, "-- {}: configurations loaded by MakeBoot (mesatools unboot)", boot.display());
+    let _ = writeln!(summary, "-- {} data pages, {} self-backed pages, MDS {:#x}, start list {:#x}, load state {:#x}",
+        img.count_data, img.backed_pages, img.mds, img.start_list, ls.va);
+    let mut used = std::collections::HashSet::new();
+    for lb in &ls.bcds {
+        let mut notes = Vec::new();
+        let words = match extract(&img, &ls, lb, &mut notes) {
+            Ok(w) => w,
+            Err(e) => { let _ = writeln!(report, "bcd {} at {:#x}: {e:#}", lb.index, lb.base); continue; }
+        };
+        let b = Bcd::parse(&words)?;
+        let title = bcd_title(&b);
+        let mut stem = title.clone();
+        let mut k = 2;
+        while !used.insert(stem.to_ascii_lowercase()) { stem = format!("{title}.{k}"); k += 1; }
+        let path = dir.join(format!("{stem}.bcd"));
+        std::fs::write(&path, to_bytes(&words))?;
+        let _ = writeln!(report, "{}  ({} modules; {})", path.display(), b.n_modules(), notes.join("; "));
+        let _ = writeln!(summary, "-- bcd {}: {stem}.bcd  at {:#x}, {} pages, {} modules, version {}, source {}{}",
+            lb.index, lb.base, lb.pages, b.n_modules(), b.version(), b.file_name(b.source_file()), if lb.exports { ", exports" } else { "" });
+        if b.n_configs() > 0 {
+            let cfg = dir.join(format!("{stem}.config"));
+            std::fs::write(&cfg, config::reconstruct(&b, &format!("{stem}.bcd")))?;
+            let _ = writeln!(report, "{}", cfg.display());
+            if split {
+                let sub = dir.join(&stem);
+                let r = unbind::unbind(&b, &sub)?;
+                let _ = writeln!(report, "  unbound into {}/ ({} files)", sub.display(), r.lines().count());
+            }
+        }
+    }
+    std::fs::write(dir.join("unboot.txt"), &summary)?;
+    let _ = writeln!(report, "{}", dir.join("unboot.txt").display());
+    Ok(report)
+}

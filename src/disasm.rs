@@ -215,15 +215,19 @@ fn pushed_constant(ins: &Inst) -> Option<u16> {
 pub fn disassemble_module(out: &mut String, b: &Bcd, m: &Module, code: &ModuleCode, names: &BTreeMap<u16, String>, src: &str, opts: &Options) {
     let name = b.name(m.name);
     let nbytes = (code.seg.len() - code.base.min(code.seg.len())) * 2;
-    let length = if code.length == 0 || code.length > nbytes { nbytes } else { code.length };
+    // Bound, packaged code has no length: the Packager may have moved the
+    // module's procedures anywhere after its prefix in the segment, and
+    // the segment holds other modules' code too.
+    let packed = code.length == 0 || code.length > nbytes;
+    let length = if packed { nbytes } else { code.length };
     let bytes = bytes_from(code.seg, code.base * 2, length);
     let links = b.links(m.links);
     let entries = b.entries(m.entries);
     let w = |i: usize| -> u16 { code.seg.get(code.base + i).copied().unwrap_or(0) };
     let (w0, w1, main_pc, catch_pc) = (w(0), w(1), w(2), w(3));
     let _ = writeln!(out, "-- {name}  ({src})");
-    let _ = writeln!(out, "-- code: {} bytes at word {:#x} of segment {}; global fsi {}, {} code links, main body pc {:#x}, catch code pc {:#x}{}",
-        length, code.base, m.sgi, w0 >> 8, w0 & 0xFF, main_pc, catch_pc, if w1 & 0x8000 != 0 { ", stops" } else { "" });
+    let _ = writeln!(out, "-- code: {} at word {:#x} of segment {}; global fsi {}, {} code links, main body pc {:#x}, catch code pc {:#x}{}",
+        if packed { "packaged (length not recorded)".to_string() } else { format!("{length} bytes") }, code.base, m.sgi, w0 >> 8, w0 & 0xFF, main_pc, catch_pc, if w1 & 0x8000 != 0 { ", stops" } else { "" });
     let _ = writeln!(out, "-- frame size {} words; {} entries; {} links", m.framesize, entries.len(), links.len());
     if !links.is_empty() {
         let _ = writeln!(out, "-- links (as used by EFCn/EFCB/LLKB/RKIB):");
@@ -325,6 +329,14 @@ pub fn disassemble_module(out: &mut String, b: &Bcd, m: &Module, code: &ModuleCo
         // a run of data up to the next instruction or label
         let mut end = pc + 1;
         while end < length && kind[end] != ByteKind::InstStart && !labels.contains_key(&end) && !data_notes.contains_key(&end) { end += 1; }
+        if let Some(&(n, _)) = data_notes.get(&pc) {
+            if n > 0 && kind[pc] == ByteKind::Table && pc + n < end && (pc + n..end).all(|k| kind[k] != ByteKind::Table) { end = pc + n; }
+        }
+        if packed && end - pc > 64 && kind[pc] == ByteKind::Unknown && !data_notes.contains_key(&pc) {
+            if end < length { let _ = writeln!(out, "  ... {:#x} bytes not reached from this module's entries (other modules' code, or data)", end - pc); }
+            pc = end;
+            continue;
+        }
         if let Some((_, note)) = data_notes.get(&pc) {
             let _ = writeln!(out, "  -- {note}");
         }
