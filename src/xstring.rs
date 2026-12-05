@@ -124,3 +124,17 @@ pub fn unquote(s: &str) -> Result<(String, &str)> {
     }
     bail!("unterminated string: {s}")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jis_runs() {
+        // "PC" then katakana (character set 045) "ファイル"
+        let b = b"PC\xff%U!$k";
+        assert_eq!(decode(b), "PCファイル");
+        assert_eq!(encode(&decode(b)).unwrap(), b.to_vec());
+        assert_eq!(encode("a\\[30:21]b").unwrap(), b"a\xff\x30\x21\xff\x00b".to_vec());
+    }
+}

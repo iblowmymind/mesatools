@@ -188,7 +188,7 @@ pub fn read(b: &[u8]) -> Result<Table> {
         b'S' => Body::Small(r.series()?),
         b'F' => {
             let mouse = r.choice()?;
-            let mut arr = |tag: u8, r: &mut Rd| -> Result<Vec<(u8, Choice)>> {
+            let arr = |tag: u8, r: &mut Rd| -> Result<Vec<(u8, Choice)>> {
                 r.expect(tag)?; r.expect(b'(')?; let mut v = Vec::new();
                 while r.peek() != Some(b')') { r.expect(b'(')?; let k = r.byte()?; let c = r.choice()?; r.expect(b')')?; v.push((k, c)); }
                 r.i += 1; Ok(v)
@@ -731,4 +731,27 @@ pub fn compile(src: &[u8], opaque: bool) -> Result<Table> {
         Body::Small(series)
     };
     Ok(Table { opaque: opaque && p.key_option == b'N', mouse_all: p.fast_mouse, key_option: p.key_option, ignore_up: iu, ignore_down: id, ignore_move: im, body })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpm_def_and_call() {
+        let src = b"[DEF,Twice,(~1 ~1)][Twice,ab] (q,uoted)";
+        assert_eq!(gpm(src).unwrap(), b"ab ab q,uoted".to_vec());
+    }
+
+    #[test]
+    fn compile_write_read_decompile() {
+        let src = b"[DEF,T,(200)]\nSELECT TRIGGER FROM\n  MOUSE => COORDS, Track;\n  Point Down => SELECT TRIGGER FROM\n    Adjust Down BEFORE [T] => Chord;\n    ENDCASE => Point;\n  ENDCASE.\n";
+        let t = compile(src, false).unwrap();
+        let bytes = write(&t);
+        assert!(bytes.starts_with(b"TIPTABLE2FMNTFFS"));
+        let back = read(&bytes).unwrap();
+        assert_eq!(back, t);
+        let again = compile(decompile(&back, "x").as_bytes(), false).unwrap();
+        assert_eq!(write(&again), bytes);
+    }
 }

@@ -1,4 +1,5 @@
 //! mesatools: a multi-tool for Xerox Mesa / Pilot object files.
+#![allow(dead_code)]
 
 mod bcd;
 mod boot;
@@ -64,7 +65,7 @@ enum Cmd {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
-    /// Link module BCDs into a configuration BCD by a C/Mesa .config (the Binder)
+    /// Link module BCDs into a configuration BCD by a C/Mesa .config (the Binder; not yet implemented)
     Bind {
         /// The .config source
         config: PathBuf,
@@ -241,7 +242,11 @@ fn run(cmd: Cmd) -> Result<()> {
             println!("{}", out.display());
             Ok(())
         }
-        Cmd::Applize { .. } | Cmd::Unapplize { .. } => not_yet("applize/unapplize", "See README.md, 'Status'."),
-        Cmd::Pcfa { .. } | Cmd::Unpcfa { .. } => not_yet("pcfa/unpcfa", "See README.md, 'Status'."),
+        Cmd::Applize { .. } | Cmd::Unapplize { .. } => not_yet("applize/unapplize",
+            "An application is a folder whose NSFile type is changed; outside ViewPoint it only exists inside\n\
+             a PC File Access (NSInterop) file, whose format is not yet known (see 'pcfa'). See README.md, 'Status'."),
+        Cmd::Pcfa { .. } | Cmd::Unpcfa { .. } => not_yet("pcfa/unpcfa",
+            "PC File Access stores files in NSInterop format (a 512-byte header, then the serialized NS file).\n\
+             Only the NSInterop interface is available, not its implementation or sample files. See README.md, 'Status'."),
     }
 }

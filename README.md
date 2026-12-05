@@ -1,0 +1,206 @@
+# mesatools
+
+A command-line multi-tool for Xerox Mesa / Pilot object files: BCDs, Pilot
+boot files, symbol tables, TIP tables and ViewPoint/GlobalView message files.
+It handles the formats of Mesa 11 to 15, XDE, ViewPoint and GlobalView, which
+are BCD version 6103, BootFile version 103 and PrincOps 4.0 code.
+
+```bash
+cargo build --release
+```
+
+```bash
+./target/release/mesatools --help
+```
+
+```bash
+./target/release/mesatools unboot --help
+```
+
+## Commands
+
+| Command | Does |
+|---|---|
+| `info BCD [-v]` | Prints a BCD's header and tables: configurations, modules, imports, exports, segments, files, spaces and frame packs. `-v` adds export items and link fragments. |
+| `disassemble BCD [OUT] [-s SYMBOLS]... [-m MODULE] [--octal]` | Disassembles each module's code, naming procedures from the module's own symbols, a `.symbols` file, or a module `.bcd` that carries symbols. |
+| `unbind BCD [-o DIR]` | Splits a bound configuration BCD into one BCD per module, plus a reconstructed C/Mesa `.config`. |
+| `unboot BOOT [-o DIR] [--no-split]` | Extracts every configuration MakeBoot loaded into a Pilot boot file as a stand-alone bound BCD with its code, and writes its `.config`. Unless you pass `--no-split`, it also unbinds each configuration into module BCDs. |
+| `tip SOURCE.TIP [OUT.TIPC] [--opaque] [--expand]` | Compiles a TIP table. `--expand` only runs the GPM macro pass. |
+| `untip TABLE.TIPC [OUT.TIP]` | Decompiles a compiled TIP table into TIP source. |
+| `unmsg FILE.messages [OUT.txt]` | Lists a `.messages` file as editable text. |
+| `msg LISTING.txt [OUT.messages]` | Builds a `.messages` file from such a listing. |
+| `bind`, `makeboot`, `compile`, `sword`, `applize`/`unapplize`, `pcfa`/`unpcfa` | Not implemented yet. See [Status](#status). |
+
+Examples:
+
+```bash
+mesatools unboot BWSDove.boot -o dove
+```
+
+```bash
+mesatools dis dove/BWSStuff/QuickSortImpl.bcd
+```
+
+```bash
+mesatools dis Fetch.bcd -s Fetch.symbols
+```
+
+```bash
+mesatools unbind PCPSPrinting.bcd
+```
+
+```bash
+mesatools unmsg ContainerList.3.2a.US.messages cl.txt
+```
+
+```bash
+mesatools msg cl.txt ContainerList.3.2a.US.messages
+```
+
+```bash
+mesatools untip Scrollbar.TIPC Scrollbar.TIP
+```
+
+```bash
+mesatools tip Scrollbar.TIP
+```
+
+## How the pieces fit
+
+- The Compiler turns one `.mesa` module into one module BCD.
+- The Binder links module BCDs into a configuration BCD (a bound BCD)
+  according to a C/Mesa `.config`. Bound BCDs nest, so a configuration can
+  contain other configurations.
+- The Packager can rearrange the code of a bound BCD's modules into shared
+  code segments.
+- MakeBoot loads one or more bound BCDs into a virtual-memory image and
+  writes it as a `.boot` file. `BWSDove.boot` holds BWSStuff, DoveSpecific,
+  OtherGuys and a few one-module BCDs.
+
+`unboot` reverses MakeBoot and `unbind` reverses the Binder. Both directions
+are architecturally possible, with the limits listed below.
+
+### unboot
+
+`unboot` reads the boot file's page map, adds the start list's self-backed
+spaces, reads the load state (LoadStateFormat 6113), and copies each loaded
+BCD out of virtual memory.
+
+Each module's code is found through its global frame table entry. The code
+segment start is the codebase minus the module's code offset. Code segments
+are copied into the output BCD, and their segment records are rewritten to
+`file = FTSelf`.
+
+Symbol segments are not in boot files. They stay references to their
+`.symbols` files.
+
+Tested on the BWSDove.boot of GlobalView 3.2.3.8 and of ViewPoint 2.0:
+
+- 5 and 4 configurations respectively.
+- 437 and 423 modules respectively.
+- 55 extracted modules have the same version stamp as a module BCD in the
+  FX source tree. All 1,356 of their procedures disassemble to the same
+  instructions as the separately compiled modules. 1,310 listings are
+  identical. In the other 46, one listing runs longer than the other
+  because the Packager placed the procedures in a different order and a
+  listing runs on to the next label; the instructions they share are
+  identical.
+
+### unbind
+
+Each split module keeps its version stamp, entry vector, frame size and code,
+copied verbatim at the same offset. So its symbols still match, and its code
+disassembles exactly like the separately compiled module. Validated with
+PCPSPrinting/UXPIOImpl.
+
+The module's link fragment is rewritten to refer to the module's own
+imports:
+
+- A link that the Binder left pointing at one of the configuration's imports
+  becomes an import of that interface.
+- A link that the Binder resolved to another module of the configuration
+  becomes an import of that **module**. Bound BCDs don't record which
+  interface item the link was.
+- The configuration's EXPORTS are given to the modules that implement them.
+
+Interfaces bound inside the configuration and never exported are not in the
+bound BCD, so they can't be restored. Neither can comments, renamings or
+nested configurations' own IMPORTS and EXPORTS. Apart from those, the
+reconstructed `.config` has the original's IMPORTS, EXPORTS, CONTROL list,
+LINKS option, component order and nesting.
+
+In a packaged bound BCD a module's code has no length. The Packager may move
+its procedures anywhere after its 4-word prefix in a shared segment, so a
+split module carries the whole segment. The disassembler then shows only the
+code reachable from the module's entries.
+
+### disassemble
+
+- Opcode names and lengths come from the Mesa 14 compiler's `OpTable.mesa`
+  and `ESCAlpha.mesa`.
+- Flow analysis starts from the entry vector and the catch entry vector,
+  follows jumps and `JIB`/`JIW` jump tables, and prints whatever it doesn't
+  reach as data: the prefix, catch tables, jump tables and strings.
+- External calls (`EFCn`, `EFCB`, `LLKB`, and so on) are labeled with their
+  link: `Interface[item]` or `Module.entry`.
+- Procedure names come from symbol segments (STHeader 8140/8100).
+- Checked against Xerox Lister `.cl` listings.
+
+### tip and untip
+
+`tip` is a port of Tajo 15's TIPTableBuilder and GPMImpl, which is Strachey's
+General Purpose Macrogenerator: `[DEF,name,(body)]`, `[name,args]` and `~n`.
+`untip` reads the compiled form that TIPTable.mesa documents.
+
+All 20 TIP/TIPC pairs in the FX sources compile byte-for-byte to the shipped
+`.TIPC`, both Small and Fast tables. Decompiling and recompiling each `.TIPC`
+also reproduces it exactly. Macros and comments are not stored in a `.TIPC`,
+so decompiled source has them expanded.
+
+### msg and unmsg
+
+The `.messages` layout was reverse-engineered; see `docs/formats.md`.
+
+- Strings are XString runs. Japanese character sets are converted to and
+  from Unicode via JIS X 0208.
+- All 13 `.messages` files in the FX sources round-trip.
+- 12 of them are word-for-word identical except for the unused bytes at the
+  end of pages. In the 13th, the messages are written in a different order
+  in the file.
+
+## Status
+
+| Command | Status |
+|---|---|
+| `bind` | Not implemented. Needs a C/Mesa parser and the Binder's link resolution, about 7,800 lines of Mesa in AMesa/14.0/Binder. The BCD writer it needs (`bcd::Builder`) exists and is used by `unbind`. |
+| `makeboot` | Not implemented. MakeBoot (6,200 lines) has to lay out MDS, frames, the GFT, the start list and the load state. The reader side is in `src/boot.rs`. |
+| `compile` | Not implemented. The Mesa compiler is about 44,000 lines of Mesa. |
+| `sword` | Not implemented. Teledebugging speaks the Pilot teledebug protocol over Ethernet (PUP/XNS). From a PC it could run over a raw-Ethernet capture library or a dodo NetHub connection. That's possible, but it's a project of its own. |
+| `pcfa`/`unpcfa` | Not implemented. GlobalView PC File Access stores files in NSInterop "interoperability" format: a 512-byte header (stored date, sizes, NS type, dates, name, version, copy level, client data), then the serialized NS file. The FX sources have NSInterop's interface but not its implementation, so the header's byte layout is unknown. One or two sample files would be enough to finish it. |
+| `applize`/`unapplize` | Not implemented. An application is a folder whose NSFile type has been changed. Outside ViewPoint it only exists inside such an interop file, so it depends on `pcfa`. |
+
+## Layout
+
+| File | Contents |
+|---|---|
+| `src/bcd.rs` | BCD reader and writer (`Builder`) |
+| `src/info.rs` | `info` and link naming |
+| `src/disasm.rs`, `src/opcodes.rs` | Disassembler |
+| `src/symbols.rs` | Symbol segments |
+| `src/unbind.rs`, `src/config.rs` | `unbind` and `.config` reconstruction |
+| `src/boot.rs` | Boot files and `unboot` |
+| `src/tip.rs`, `src/keys.rs` | TIP tables and GPM |
+| `src/messages.rs`, `src/xstring.rs`, `src/jis0208.txt` | `.messages` files and XString text |
+| `docs/formats.md` | Format notes |
+
+## Credits
+
+Formats and algorithms come from the Xerox Mesa and Pilot sources in yokwe's
+mesa-archive: BcdDefs, LoadStateFormat, BootFile, StartList, PrincOps,
+OpTable, ESCAlpha, TIPTable, TIPTableBuilder, GPMImpl and Keys. They were
+cross-checked against yokwe's mesa-emulator (guam) and Fuji Xerox
+ViewPoint/GlobalView sources. Xerox and Fuji Xerox material is theirs; this
+repository contains only original code, generated tables of opcode and key
+names, and a JIS X 0208 table.
+
+MIT licence.

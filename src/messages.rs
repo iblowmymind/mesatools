@@ -72,7 +72,7 @@ impl MessageFile {
             let n = seg.messages.len();
             let mut strings: Vec<u16> = Vec::new();
             let mut offsets = Vec::new();
-            let mut push = |bytes: &[u8], strings: &mut Vec<u16>| -> u16 {
+            let push = |bytes: &[u8], strings: &mut Vec<u16>| -> u16 {
                 let at = strings.len() as u16;
                 strings.push(bytes.len() as u16);
                 strings.push((bytes.len() + (bytes.len() & 1)) as u16);
@@ -154,5 +154,22 @@ impl MessageFile {
         }
         if f.segments.is_empty() { bail!("no SEGMENT in the listing"); }
         Ok(f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_round_trip() {
+        let text = "FILE 0800 3700 5374 A75D 2DCC\nSEGMENT \"Demo\" 0800 3700 5374 A75C 2DCC\n   0 \"Hello\"\n   1 NIL\n   3 \"日本語 \\\"q\\\"\"\n";
+        let f = MessageFile::from_text(text).unwrap();
+        let w = f.to_words();
+        let g = MessageFile::parse(&w).unwrap();
+        assert_eq!(g.segments[0].messages.len(), 4);
+        assert_eq!(g.segments[0].messages[1], None);
+        assert_eq!(g.to_words(), w);
+        assert!(g.to_text("t").contains("   3 \"日本語 \\\"q\\\"\""));
     }
 }
