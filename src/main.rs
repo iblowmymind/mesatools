@@ -4,6 +4,7 @@
 mod bcd;
 mod bind;
 mod boot;
+mod compile;
 mod config;
 mod disasm;
 mod info;
@@ -158,8 +159,14 @@ time and net/host from the processor ID. To reproduce an existing BCD byte for b
         #[arg(long)]
         like: Option<PathBuf>,
     },
-    /// Compile a Mesa source module into a BCD (not yet implemented)
-    Compile { source: PathBuf, output: Option<PathBuf> },
+    /// Compile a Mesa source module: pass 1 only (scan, parse, build the tree); no BCD is written yet
+    Compile {
+        /// The .mesa source
+        source: PathBuf,
+        /// Print the parse tree, as the compiler's pass-1 debug switch did
+        #[arg(long)]
+        tree: bool,
+    },
     /// Teledebug a remote Pilot machine like Sword (not yet implemented)
     Sword { host: String },
     /// Compile a TIP table (.TIP) into its compiled form (.TIPC)
@@ -356,7 +363,18 @@ fn run(cmd: Cmd) -> Result<()> {
             print!("{}", r.report);
             Ok(())
         }
-        Cmd::Compile { .. } => not_yet("compile", "The Mesa compiler is about 44,000 lines of Mesa (AMesa/14.0/Compiler); see README.md, 'Status'."),
+        Cmd::Compile { source, tree } => {
+            let text = std::fs::read(&source)?;
+            let r = compile::compile(&text, &compile::Options { tree })?;
+            eprint!("{}", r.log);
+            if let Some(t) = &r.tree { print!("{t}"); }
+            let name = source.display();
+            if r.errors > 0 {
+                bail!("{name}: {} error(s) in pass 1", r.errors);
+            }
+            eprintln!("{name}: pass 1 complete, {} lines, no errors. Passes 2-5 (semantics, code, symbols, BCD) are not implemented.", r.lines);
+            Ok(())
+        }
         Cmd::Sword { .. } => not_yet("sword", "See README.md, 'Status'."),
         Cmd::Tip { source, output, opaque, expand } => {
             let src = std::fs::read(&source).with_context(|| format!("reading {}", source.display()))?;

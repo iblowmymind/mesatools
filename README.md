@@ -31,7 +31,8 @@ cargo build --release
 | `msg LISTING.txt [OUT.messages]` | Builds a `.messages` file from such a listing. |
 | `bind CONFIG [-o OUT] [-I DIR]... [-s SWITCHES] [--symbols FILE] [--code FILE] [--like OLD.bcd]` | Binds module and configuration BCDs into a bound BCD by a C/Mesa `.config`, as the Mesa 14 Binder does. |
 | `makeboot BCD [-b BCD]... [-p PARM.bootmesa]... [-o OUT] [-s SWITCHES] [--like OLD.boot]` | Loads bound BCDs into a Pilot boot file, as the Mesa 14 MakeBoot does. |
-| `compile`, `sword`, `applize`/`unapplize`, `pcfa`/`unpcfa` | Not implemented yet. See [Status](#status). |
+| `compile SOURCE.mesa [--tree]` | Runs the Mesa 14 compiler's pass 1: it scans and parses the module, reports syntax errors with the compiler's error recovery and messages, and builds the parse tree. `--tree` prints the tree. It doesn't write a BCD yet. |
+| `sword`, `applize`/`unapplize`, `pcfa`/`unpcfa` | Not implemented yet. See [Status](#status). |
 
 Examples:
 
@@ -182,6 +183,36 @@ The germ path (`-s g`) and code links (`-s c`) are ported but untested,
 because no germ or code-links boot file was available to compare against.
 The loadmap is a short summary, not MakeBoot's listing.
 
+### compile
+
+`compile` is a port of the front end of the Mesa 14 compiler
+(AMesa/14.0/Compiler): the Scanner, the LALR Parser with its error
+recovery, and Pass1T, whose 256 reduction rules build the parse tree. It is
+driven by the compiler's own parse tables. `src/mesatab.bin` holds the table
+words of MesaTab.bcd, which PGS generated from MesaTab.grammar, so it accepts
+exactly the language the compiler accepted.
+
+- Syntax errors are printed as the compiler printed them: the source line, a
+  `↑` under the error, then `Syntax Error [index]` and the text the
+  recovery deleted or inserted. After 25 errors it prints `... Parse
+  abandoned.`. Scanner errors such as `invalid number` follow the same
+  format.
+- `--tree` prints the tree in Debug.PrintTree's format. Node numbers follow
+  the compiler's chunk allocator, so they should match the original's. The
+  exception is predeclared type symbols such as `INTEGER`, which pass 1 gets
+  from the symbol table. They print as `INTEGER[?]`.
+
+It was tested on 2,567 `.mesa` files from mesa-archive and the FX sources.
+Of these, 2,562 parse with no
+errors. The other 5 contain real syntax errors: ErrorTab.mesa is missing a
+comma, ExecServer.mesa a `THEN`, and the two Java DataStream files spell
+`UNCOUNTED` as `UNCOUTED`. No output was compared against the original
+compiler, because none was available to run.
+
+Passes 2 to 5 are not ported: declarations and type checking, code
+generation, the symbol table and the BCD writer. So `compile` checks syntax
+and shows the tree, but it does not produce a BCD.
+
 ### unboot
 
 `unboot` reads the boot file's page map, adds the start list's self-backed
@@ -278,7 +309,7 @@ The `.messages` layout was reverse-engineered; see `docs/formats.md`.
 |---|---|
 | `bind` | Done. See [bind](#bind). |
 | `makeboot` | Done. See [makeboot](#makeboot). |
-| `compile` | Not implemented. The Mesa compiler is about 44,000 lines of Mesa. |
+| `compile` | Pass 1 only. See [compile](#compile). Passes 2–5 are not ported. |
 | `sword` | Not implemented. Teledebugging speaks the Pilot teledebug protocol over Ethernet (PUP/XNS). From a PC it could run over a raw-Ethernet capture library or a dodo NetHub connection. That's possible, but it's a project of its own. |
 | `pcfa`/`unpcfa` | Not implemented. GlobalView PC File Access stores files in NSInterop "interoperability" format: a 512-byte header (stored date, sizes, NS type, dates, name, version, copy level, client data), then the serialized NS file. The FX sources have NSInterop's interface but not its implementation, so the header's byte layout is unknown. One or two sample files would be enough to finish it. |
 | `applize`/`unapplize` | Not implemented. An application is a folder whose NSFile type has been changed. Outside ViewPoint it only exists inside such an interop file, so it depends on `pcfa`. |
@@ -295,6 +326,7 @@ The `.messages` layout was reverse-engineered; see `docs/formats.md`.
 | `src/unbind.rs`, `src/config.rs` | `unbind` and `.config` reconstruction |
 | `src/boot.rs` | Boot files and `unboot` |
 | `src/makeboot.rs` | `makeboot`, a port of MakeBoot |
+| `src/compile.rs`, `src/mesatab.bin` | `compile`: the compiler's Scanner, Parser and Pass1T, and its parse tables |
 | `src/tip.rs`, `src/keys.rs` | TIP tables and GPM |
 | `src/messages.rs`, `src/xstring.rs`, `src/jis0208.txt` | `.messages` files and XString text |
 | `docs/formats.md` | Format notes |
@@ -302,11 +334,12 @@ The `.messages` layout was reverse-engineered; see `docs/formats.md`.
 ## Credits
 
 Formats and algorithms come from the Xerox Mesa and Pilot sources in yokwe's
-mesa-archive: BcdDefs, the Binder (BcdControl, BcdLoad, BcdBind, BcdWrite and their companions), MakeBoot (MBMain, MBParse, MBScript, MBOutput, MBVMemory and their companions), LoaderCoreImplA/B, LoadStateFormat, BootFile, StartList, PrincOps,
+mesa-archive: BcdDefs, the Binder (BcdControl, BcdLoad, BcdBind, BcdWrite and their companions), MakeBoot (MBMain, MBParse, MBScript, MBOutput, MBVMemory and their companions), LoaderCoreImplA/B, the compiler's Scanner, Parser, Pass1T, TreePack and Debug, LoadStateFormat, BootFile, StartList, PrincOps,
 OpTable, ESCAlpha, TIPTable, TIPTableBuilder, GPMImpl and Keys. They were
 cross-checked against yokwe's mesa-emulator (guam) and Fuji Xerox
 ViewPoint/GlobalView sources. Xerox and Fuji Xerox material is theirs; this
-repository contains only original code, generated tables of opcode and key
-names, and a JIS X 0208 table.
+repository contains original code, generated tables of opcode and key
+names, a JIS X 0208 table and, in `src/mesatab.bin`, the Mesa 14
+compiler's parse tables, copied from MesaTab.bcd.
 
 MIT licence.
