@@ -329,7 +329,8 @@ pub fn gpm(input: &[u8]) -> Result<Vec<u8>> {
     let init: [i32; 21] = [MAX_INDEX, 4, 'D' as i32, 'E' as i32, 'F' as i32, -1, 0, 4, 'V' as i32, 'A' as i32, 'L' as i32, -2, 6, 7,
         'U' as i32, 'P' as i32, 'D' as i32, 'A' as i32, 'T' as i32, 'E' as i32, -3];
     st[..21].copy_from_slice(&init);
-    let (mut s, mut e, mut h, mut p, mut f, mut c, mut w) = (21usize, 12usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let (mut s, mut e, mut h, mut p, mut f, mut c) = (21usize, 12usize, 0usize, 0usize, 0usize, 0usize);
+    let mut w: usize;
     let mut q = 1usize;
     let mut a: i32;
     let mut inp = 0usize;

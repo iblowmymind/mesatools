@@ -29,6 +29,9 @@ Record indexes are word offsets inside their table.
 
 A StringBody: length and maxlength words, then the text. Name `n` has its
 length byte at text byte `n−1`. The table's limit includes the 2 header words.
+The first entry is the empty string, so the first real name is 2. maxlength
+is the length rounded up to even. The Binder writes a new table over the old
+one's storage, so an odd final pad byte is whatever the old table held there.
 
 ### Tables
 
@@ -36,7 +39,7 @@ length byte at text byte `n−1`. The table's limit includes the 2 header words.
 |---|---|---|
 | ct | variable | name, file, parent, (namedInstance bit 0, nControls), then nControls Namees. A Namee is 2 words: tag (config, module, import, export), then index. |
 | mt | 12 | name, file, config, code.sgi, code.offset (words), code.length (bytes), sseg, links, flags, framesize, entries, atoms. In flags, linkLoc is bits 0–1 (frame, code, dontcare); then namedInstance, initial, boundsChecks, nilChecks, tableCompiled, residentFrame, crossJumped, packageable, packed, linkspace. |
-| imp | 4 | name, (port bit 0, where 0 = interface and 1 = module; namedInstance bit 1), file, gfi |
+| imp | 4 | name, (port bit 0, where 1 = interface and 0 = module; namedInstance bit 1), file, gfi |
 | exp | variable | name, (size high byte; port bit 8; namedInstance bit 9; typeExported bit 10), file, then size 2-word links |
 | sg | 3 | file, base (1-origin file page), (pages bits 0–7; extraPages bits 8–13; class bits 14–15: code, symbols, acMap, other) |
 | ft | 4 | name, then a 3-word version stamp. FTSelf = 0xFFFE, FTNull = 0xFFFF. |

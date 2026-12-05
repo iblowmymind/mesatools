@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 mod bcd;
+mod bind;
 mod boot;
 mod config;
 mod disasm;
@@ -65,15 +66,47 @@ enum Cmd {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
-    /// Link module BCDs into a configuration BCD by a C/Mesa .config (the Binder; not yet implemented)
+    /// Link module BCDs into a configuration BCD by a C/Mesa .config (the Binder)
+    #[command(long_about = "Link module BCDs into a configuration BCD by a C/Mesa .config.\n\n\
+A port of the Mesa 14 Binder. Component BCDs are looked up as <name>.bcd (case-insensitively)\n\
+in the .config's directory and the -I directories. As in the Binder, code is copied into the\n\
+output BCD and symbols are not, unless switches say otherwise.\n\n\
+The output version stamp is [net, host, time]; the Binder took time from the new file's create\n\
+time and net/host from the processor ID. To reproduce an existing BCD byte for byte, pass\n\
+--like OLD.bcd, which takes its version, creator and source stamps.")]
     Bind {
         /// The .config source
         config: PathBuf,
-        /// The output .bcd
-        output: PathBuf,
-        /// Directories searched for the component .bcd files (default: the .config's directory)
+        /// The output .bcd (default: <config name>.bcd next to the .config)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Directories searched for the component .bcd files (the .config's directory is always searched first)
         #[arg(short = 'I', long = "search")]
         search: Vec<PathBuf>,
+        /// Binder switches: c (copy code, default on), s (copy symbols), a (copy all into the BCD); prefix - or ~ to negate, e.g. "-c" or "s"
+        #[arg(short, long, allow_hyphen_values = true)]
+        switches: Option<String>,
+        /// Copy code into this separate file (Binder `code: FILE`)
+        #[arg(long)]
+        code: Option<String>,
+        /// Copy symbols into this separate file (Binder `symbols: FILE`)
+        #[arg(long)]
+        symbols: Option<String>,
+        /// Command-line DIRECTORY entries, `Id=file`
+        #[arg(short = 'D', long = "define")]
+        defines: Vec<String>,
+        /// Output version time (hex Mesa seconds) or a full stamp net#host#time (default: now)
+        #[arg(long)]
+        time: Option<String>,
+        /// Source version stamp of the .config (default: its modification time)
+        #[arg(long)]
+        source_version: Option<String>,
+        /// Creator stamp, the Binder's own version (default: 0#0#A2F9EA03, the Mesa 14 Binder)
+        #[arg(long)]
+        creator: Option<String>,
+        /// Take the version, creator and source stamps from an existing BCD
+        #[arg(long)]
+        like: Option<PathBuf>,
     },
     /// Extract a Pilot boot file's loaded configurations: bound BCDs with their code, split module BCDs and .config files
     Unboot {
@@ -168,6 +201,85 @@ fn default_dir(input: &Path, suffix: &str) -> PathBuf {
     input.with_file_name(format!("{stem}.{suffix}"))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_bind(config: PathBuf, output: Option<PathBuf>, search: Vec<PathBuf>, switches: Option<String>, code: Option<String>,
+    symbols: Option<String>, defines: Vec<String>, time: Option<String>, source_version: Option<String>,
+    creator: Option<String>, like: Option<PathBuf>) -> Result<()> {
+    let src = std::fs::read(&config).with_context(|| format!("reading {}", config.display()))?;
+    let mut o = bind::default_options(&config);
+    o.search.extend(search);
+    // switches, as BcdControl reads them
+    let mut copy_all = false;
+    if let Some(sw) = &switches {
+        let mut sense = true;
+        for c in sw.chars() {
+            match c.to_ascii_lowercase() {
+                '-' | '~' => { sense = !sense; continue; }
+                'c' => o.copy_code = sense,
+                's' => o.copy_symbols = sense,
+                'a' => { copy_all = sense; if sense { o.copy_code = true; o.copy_symbols = true; } }
+                'e' | 'p' | 'd' | 'w' => {}
+                _ => bail!("unknown Binder switch {c}"),
+            }
+            sense = true;
+        }
+    }
+    if code.is_some() { o.copy_code = true; }
+    if symbols.is_some() { o.copy_symbols = true; }
+    let out = output.unwrap_or_else(|| config.with_extension("bcd"));
+    o.bcd_name = out.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let root = config.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let set_ext = |n: &str, ext: &str| if n.contains('.') { n.to_string() } else { format!("{n}.{ext}") };
+    if o.copy_code {
+        if let Some(c) = code {
+            let c = set_ext(&c, "code");
+            if !c.eq_ignore_ascii_case(&o.bcd_name) { o.code_name = Some(c); }
+        }
+    }
+    if o.copy_symbols && !(copy_all && symbols.is_none()) {
+        let s = set_ext(symbols.as_deref().unwrap_or(&root), "symbols");
+        if !s.eq_ignore_ascii_case(&o.bcd_name) { o.symbol_name = Some(s); }
+    }
+    o.copy_all = copy_all;
+    for d in defines {
+        let (k, v) = d.split_once('=').with_context(|| format!("-D wants Id=file, not {d}"))?;
+        o.args.push((k.to_string(), v.to_string()));
+    }
+    if let Some(l) = like {
+        let b = bcd::Bcd::read(&l)?;
+        let v = b.version().0;
+        o.net = (v[0] >> 8) as u8;
+        o.host = v[0] as u8;
+        o.time = (v[2] as u32) << 16 | v[1] as u32;
+        o.binder_version = b.creator().0;
+        if let Some(f) = b.file(b.source_file()) { o.source_version = f.version.0; }
+    }
+    if let Some(t) = time {
+        let s = bind::parse_stamp(&t)?;
+        o.net = (s[0] >> 8) as u8;
+        o.host = s[0] as u8;
+        o.time = (s[2] as u32) << 16 | s[1] as u32;
+    }
+    if let Some(s) = source_version { o.source_version = bind::parse_stamp(&s)?; }
+    if let Some(s) = creator { o.binder_version = bind::parse_stamp(&s)?; }
+    let source_name = o.source_name.clone();
+    let r = bind::bind(&src, o)?;
+    eprint!("{}", r.log);
+    if r.errors > 0 {
+        bail!("Binding {source_name}: {} error(s), {} warning(s); no output written", r.errors, r.warnings);
+    }
+    std::fs::write(&out, words::to_bytes(&r.bcd)).with_context(|| format!("writing {}", out.display()))?;
+    let dir = out.parent().map(Path::to_path_buf).unwrap_or_default();
+    for (name, w) in r.code_file.iter().chain(r.symbol_file.iter()) {
+        let p = dir.join(name);
+        std::fs::write(&p, words::to_bytes(w)).with_context(|| format!("writing {}", p.display()))?;
+        println!("wrote {}", p.display());
+    }
+    println!("Binding {source_name}: {} modules, {} configs, {} pages{} -> {}", r.n_modules, r.n_configs, r.n_pages,
+        if r.warnings > 0 { format!(", {} warning(s)", r.warnings) } else { String::new() }, out.display());
+    Ok(())
+}
+
 fn not_yet(what: &str, why: &str) -> Result<()> {
     bail!("{what} is not implemented yet.\n{why}")
 }
@@ -199,7 +311,8 @@ fn run(cmd: Cmd) -> Result<()> {
             print!("{report}");
             Ok(())
         }
-        Cmd::Bind { .. } => not_yet("bind", "See README.md, 'Status'."),
+        Cmd::Bind { config, output, search, switches, code, symbols, defines, time, source_version, creator, like } =>
+            run_bind(config, output, search, switches, code, symbols, defines, time, source_version, creator, like),
         Cmd::Unboot { boot, output, no_split } => {
             let dir = output.unwrap_or_else(|| default_dir(&boot, "unbooted"));
             let report = boot::unboot(&boot, &dir, !no_split)?;

@@ -29,7 +29,8 @@ cargo build --release
 | `untip TABLE.TIPC [OUT.TIP]` | Decompiles a compiled TIP table into TIP source. |
 | `unmsg FILE.messages [OUT.txt]` | Lists a `.messages` file as editable text. |
 | `msg LISTING.txt [OUT.messages]` | Builds a `.messages` file from such a listing. |
-| `bind`, `makeboot`, `compile`, `sword`, `applize`/`unapplize`, `pcfa`/`unpcfa` | Not implemented yet. See [Status](#status). |
+| `bind CONFIG [-o OUT] [-I DIR]... [-s SWITCHES] [--symbols FILE] [--code FILE] [--like OLD.bcd]` | Binds module and configuration BCDs into a bound BCD by a C/Mesa `.config`, as the Mesa 14 Binder does. |
+| `makeboot`, `compile`, `sword`, `applize`/`unapplize`, `pcfa`/`unpcfa` | Not implemented yet. See [Status](#status). |
 
 Examples:
 
@@ -47,6 +48,10 @@ mesatools dis Fetch.bcd -s Fetch.symbols
 
 ```bash
 mesatools unbind PCPSPrinting.bcd
+```
+
+```bash
+mesatools bind WSTool.config -I ../bcds
 ```
 
 ```bash
@@ -79,6 +84,41 @@ mesatools tip Scrollbar.TIP
 
 `unboot` reverses MakeBoot and `unbind` reverses the Binder. Both directions
 are architecturally possible, with the limits listed below.
+
+### bind
+
+`bind` is a port of the Mesa 14 Binder (AMesa/14.0/Binder): the C/Mesa
+scanner and parser, semantic entries, loading and naming, link resolution
+(including dummy gfis for outer imports), and the BCD writer. It handles
+nested configurations, `PACK`, `LINKS: CODE/FRAME`, `EXPORTS ALL`, named
+instances, `THEN` exports, CONTROL lists and the Binder's switches:
+
+- Code is copied into the output BCD by default and symbols are not.
+- `-s s` copies symbols into `<config>.symbols`, `-s a` copies both into the
+  BCD itself, and `-s -c` leaves code in the component files.
+- `--code FILE` and `--symbols FILE` copy into separate files, like the
+  Binder's `code:` and `symbols:` switches.
+
+Component BCDs are found as `<name>.bcd` in the `.config`'s directory and the
+`-I` directories. The Binder took the output's version stamp from the new
+file's create time and the processor ID. `--like OLD.bcd` takes the version,
+creator and source stamps from an existing BCD instead, so the output can be
+compared with it.
+
+Tested against the FX source tree. For each bound BCD whose `.config` is
+beside it, the component BCDs with the right version stamps were gathered and
+the configuration rebound with `--like`:
+
+- 29 of the 55 outputs are byte-for-byte identical, except for the unused
+  bytes after the tables on the last table page.
+- In the other 8 that bind, every differing byte is memory the Binder never
+  initialized. One is the pad byte at the end of the string table, which
+  comes from the previous table's storage. The rest are in the last page of a
+  copied code segment, past the end of the component file the Binder read.
+  Every module, segment, link and string is the same.
+- 18 cannot be bound because component BCDs with the right stamps are not in
+  the tree. Their errors are the Binder's "cannot be opened" messages and
+  the errors that follow from them.
 
 ### unboot
 
@@ -172,7 +212,7 @@ The `.messages` layout was reverse-engineered; see `docs/formats.md`.
 
 | Command | Status |
 |---|---|
-| `bind` | Not implemented. Needs a C/Mesa parser and the Binder's link resolution, about 7,800 lines of Mesa in AMesa/14.0/Binder. The BCD writer it needs (`bcd::Builder`) exists and is used by `unbind`. |
+| `bind` | Done. See [bind](#bind). |
 | `makeboot` | Not implemented. MakeBoot (6,200 lines) has to lay out MDS, frames, the GFT, the start list and the load state. The reader side is in `src/boot.rs`. |
 | `compile` | Not implemented. The Mesa compiler is about 44,000 lines of Mesa. |
 | `sword` | Not implemented. Teledebugging speaks the Pilot teledebug protocol over Ethernet (PUP/XNS). From a PC it could run over a raw-Ethernet capture library or a dodo NetHub connection. That's possible, but it's a project of its own. |
@@ -187,6 +227,7 @@ The `.messages` layout was reverse-engineered; see `docs/formats.md`.
 | `src/info.rs` | `info` and link naming |
 | `src/disasm.rs`, `src/opcodes.rs` | Disassembler |
 | `src/symbols.rs` | Symbol segments |
+| `src/bind.rs` | `bind`, a port of the Binder |
 | `src/unbind.rs`, `src/config.rs` | `unbind` and `.config` reconstruction |
 | `src/boot.rs` | Boot files and `unboot` |
 | `src/tip.rs`, `src/keys.rs` | TIP tables and GPM |
@@ -196,7 +237,7 @@ The `.messages` layout was reverse-engineered; see `docs/formats.md`.
 ## Credits
 
 Formats and algorithms come from the Xerox Mesa and Pilot sources in yokwe's
-mesa-archive: BcdDefs, LoadStateFormat, BootFile, StartList, PrincOps,
+mesa-archive: BcdDefs, the Binder (BcdControl, BcdLoad, BcdBind, BcdWrite and their companions), LoadStateFormat, BootFile, StartList, PrincOps,
 OpTable, ESCAlpha, TIPTable, TIPTableBuilder, GPMImpl and Keys. They were
 cross-checked against yokwe's mesa-emulator (guam) and Fuji Xerox
 ViewPoint/GlobalView sources. Xerox and Fuji Xerox material is theirs; this

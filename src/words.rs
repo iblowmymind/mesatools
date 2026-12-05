@@ -2,9 +2,10 @@
 
 use anyhow::{bail, Result};
 
-/// Read a file as 16-bit big-endian words (an odd trailing byte is dropped).
+/// Read a file as 16-bit big-endian words. An odd trailing byte becomes the
+/// high byte of a last word (Pilot files are whole pages, so it is real data).
 pub fn to_words(bytes: &[u8]) -> Vec<u16> {
-    bytes.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect()
+    bytes.chunks(2).map(|c| u16::from_be_bytes([c[0], c.get(1).copied().unwrap_or(0)])).collect()
 }
 
 pub fn to_bytes(words: &[u16]) -> Vec<u8> {
