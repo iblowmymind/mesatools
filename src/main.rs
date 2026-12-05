@@ -5,10 +5,12 @@ mod boot;
 mod config;
 mod disasm;
 mod info;
+mod messages;
 mod opcodes;
 mod symbols;
 mod unbind;
 mod words;
+mod xstring;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -99,10 +101,20 @@ enum Cmd {
     Tip { source: PathBuf, output: Option<PathBuf> },
     /// Decompile a compiled TIP table (.TIPC) back to TIP source
     Untip { tipc: PathBuf, output: Option<PathBuf> },
-    /// Build a .messages file from a text listing
-    Msg { source: PathBuf, output: Option<PathBuf> },
+    /// Build a .messages file from a text listing (as written by unmsg)
+    Msg {
+        /// The text listing
+        source: PathBuf,
+        /// The output .messages file (default: the listing's name with .messages)
+        output: Option<PathBuf>,
+    },
     /// List a .messages file as editable text
-    Unmsg { messages: PathBuf, output: Option<PathBuf> },
+    Unmsg {
+        /// The .messages file
+        messages: PathBuf,
+        /// Output listing (default: standard output)
+        output: Option<PathBuf>,
+    },
     /// Turn a folder into a ViewPoint application (not yet implemented)
     Applize { folder: PathBuf, output: Option<PathBuf> },
     /// Turn a ViewPoint application into a folder (not yet implemented)
@@ -179,7 +191,20 @@ fn run(cmd: Cmd) -> Result<()> {
         Cmd::Compile { .. } => not_yet("compile", "The Mesa compiler is about 44,000 lines of Mesa (AMesa/14.0/Compiler); see README.md, 'Status'."),
         Cmd::Sword { .. } => not_yet("sword", "See README.md, 'Status'."),
         Cmd::Tip { .. } | Cmd::Untip { .. } => not_yet("tip/untip", "See README.md, 'Status'."),
-        Cmd::Msg { .. } | Cmd::Unmsg { .. } => not_yet("msg/unmsg", "See README.md, 'Status'."),
+        Cmd::Unmsg { messages, output } => {
+            let bytes = std::fs::read(&messages).with_context(|| format!("reading {}", messages.display()))?;
+            let f = messages::MessageFile::parse(&words::to_words(&bytes)).with_context(|| messages.display().to_string())?;
+            let name = messages.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            write_out(&output, &f.to_text(&name))
+        }
+        Cmd::Msg { source, output } => {
+            let text = std::fs::read_to_string(&source).with_context(|| format!("reading {}", source.display()))?;
+            let f = messages::MessageFile::from_text(&text).with_context(|| source.display().to_string())?;
+            let out = output.unwrap_or_else(|| source.with_extension("messages"));
+            std::fs::write(&out, words::to_bytes(&f.to_words())).with_context(|| format!("writing {}", out.display()))?;
+            println!("{}", out.display());
+            Ok(())
+        }
         Cmd::Applize { .. } | Cmd::Unapplize { .. } => not_yet("applize/unapplize", "See README.md, 'Status'."),
         Cmd::Pcfa { .. } | Cmd::Unpcfa { .. } => not_yet("pcfa/unpcfa", "See README.md, 'Status'."),
     }
