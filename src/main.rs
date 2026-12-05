@@ -8,6 +8,7 @@ mod config;
 mod disasm;
 mod info;
 mod keys;
+mod makeboot;
 mod messages;
 mod opcodes;
 mod symbols;
@@ -121,13 +122,41 @@ time and net/host from the processor ID. To reproduce an existing BCD byte for b
     },
     /// Build a Pilot boot file from a bound BCD and a MakeBoot parameter file (not yet implemented)
     Makeboot {
-        /// The bound configuration .bcd
+        /// The main bound configuration .bcd
         bcd: PathBuf,
-        /// MakeBoot parameter (.bootmesa) file
-        params: Option<PathBuf>,
-        /// The output .boot
+        /// The output .boot (default: <bcd name>.boot, or .germ with -s g)
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// MakeBoot parameter (.bootmesa) files, processed in order (MakeBoot's parm: argument)
+        #[arg(short, long = "parm")]
+        parm: Vec<PathBuf>,
+        /// Further BCDs to load after the main one, in order (MakeBoot's bcd: argument)
+        #[arg(short = 'b', long = "bcd")]
+        bcds: Vec<PathBuf>,
+        /// Directories searched for BCDs and parameter files
+        #[arg(short = 'I', long = "search")]
+        search: Vec<PathBuf>,
+        /// Load state module slots (overrides LOADSTATEMODULES)
+        #[arg(long)]
+        ls_modules: Option<u16>,
+        /// Load state BCD slots (overrides LOADSTATEBCDS)
+        #[arg(long)]
+        ls_bcds: Option<u16>,
+        /// Number of processes (overrides PROCESSES)
+        #[arg(long)]
+        processes: Option<u16>,
+        /// Pilot boot switches stored in the boot file, with \\ escapes (MakeBoot's switches: argument)
+        #[arg(long)]
+        boot_switches: Option<String>,
+        /// MakeBoot switches: c (code links), d (debug listing), g (germ), h (hex loadmap), u (utility Pilot); - or ~ negates
+        #[arg(short, long, allow_hyphen_values = true, default_value = "")]
+        switches: String,
+        /// Build time as hex Pilot seconds (default: now)
+        #[arg(long)]
+        time: Option<String>,
+        /// Take the build time and the start list's never-set words from an existing boot file
+        #[arg(long)]
+        like: Option<PathBuf>,
     },
     /// Compile a Mesa source module into a BCD (not yet implemented)
     Compile { source: PathBuf, output: Option<PathBuf> },
@@ -319,7 +348,14 @@ fn run(cmd: Cmd) -> Result<()> {
             print!("{report}");
             Ok(())
         }
-        Cmd::Makeboot { .. } => not_yet("makeboot", "Use 'unboot' for the reverse direction. See README.md, 'Status'."),
+        Cmd::Makeboot { bcd, output, parm, bcds, search, ls_modules, ls_bcds, processes, boot_switches, switches, time, like } => {
+            let time = match time { Some(t) => Some(u32::from_str_radix(t.trim_start_matches("0x"), 16).context("--time is hex Pilot seconds")?), None => None };
+            let o = makeboot::Options { main: bcd, output, parms: parm, bcds, search, ls_modules, ls_bcds, n_processes: processes,
+                boot_switches, switches, time, like };
+            let r = makeboot::makeboot(&o)?;
+            print!("{}", r.report);
+            Ok(())
+        }
         Cmd::Compile { .. } => not_yet("compile", "The Mesa compiler is about 44,000 lines of Mesa (AMesa/14.0/Compiler); see README.md, 'Status'."),
         Cmd::Sword { .. } => not_yet("sword", "See README.md, 'Status'."),
         Cmd::Tip { source, output, opaque, expand } => {

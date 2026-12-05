@@ -118,13 +118,30 @@ entries run out.
 
 A 92-word header, then entries:
 
-- **space** (10 words): word 0 holds the option in bits 0–1 and the
-  backingStore flag in bit 15 (self). Then type, pages (LONG, word 2),
-  vmpage (LONG, word 4) and backingPage (LONG, word 6). A self-backed space
-  maps `vmpage+k` to file page `backingPage+k`.
-- **swapUnit** (6 words): word 1 is the parent space, words 2–3 the base
-  (LONG), word 4 the pages.
-- **stop**.
+- **space** (10 words):
+  - Word 0: the tag in bits 0–1 (0), readOnly in bit 2 (`0x2000`),
+    bootLoaded in bit 14 (`2`), and backingStore self in bit 15 (`1`).
+  - Word 1, the type:
+    - Empty: 0.
+    - A single swap unit: `0x4000` with the swap unit's index.
+    - A family: `0x8000` with summary flags in bits 2–8 (anyReadOnly,
+      resident, anyResDesc, swappable, allReadOnly, resident, allResDesc)
+      and bit 15 (not resident).
+  - Then pages (LONG, word 2), vmpage (LONG, word 4) and backingPage (LONG,
+    word 6). A self-backed space maps `vmpage+k` to file page
+    `backingPage+k`.
+  - Words 8–9 are never set by MakeBoot.
+- **swapUnit** (6 words):
+  - Word 0: `0x4000`, with readOnly in bit 13 (`4`) and the state in bits
+    14–15 (resident 0, residentDescriptor 1, swappable 2).
+  - Word 1 is the parent space, words 2–3 the base (LONG), word 4 the pages.
+- **stop**: `0x8000`.
+
+Boot-loaded spaces get backing pages in order, using
+`MemorySizeToFileSize(n) = n + 1 + (max(n,45) − 45 + 50) / 51`. Then the
+other self-backed spaces are numbered on from there, and their pages follow
+the boot-loaded data in the file. A map entry's flags are 4 for read-only
+pages and 0 otherwise.
 
 ### Load state (LoadStateFormat 6113)
 

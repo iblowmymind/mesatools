@@ -147,6 +147,7 @@ fn extract(img: &BootImage, ls: &LoadState, lb: &LoadedBcd, notes: &mut Vec<Stri
     let n = (bits(head[13], 0, 7) as usize).max(lb.pages) * WORDS_PER_PAGE;
     let words = img.read_words(lb.base, n).or_else(|| img.read_words(lb.base, lb.pages * WORDS_PER_PAGE)).context("BCD pages not in the boot file")?;
     let b = Bcd::parse(&words)?;
+    let n_header_pages = n / WORDS_PER_PAGE;
     let mut out = words.clone();
     out.resize(out.len().div_ceil(WORDS_PER_PAGE) * WORDS_PER_PAGE, 0);
 
@@ -179,11 +180,20 @@ fn extract(img: &BootImage, ls: &LoadState, lb: &LoadedBcd, notes: &mut Vec<Stri
             notes.push(format!("code segment {} ({} pages at {va:#x}) is not in the boot file (swapped from its BCD file)", sg.off, sg.pages));
             continue;
         };
-        let base = out.len() / WORDS_PER_PAGE + 1;
-        out.extend_from_slice(&code);
+        // MakeBoot also mapped the segment's extra pages; keep them when they were loaded.
+        let code = img.read_words(va, (sg.pages + sg.extra_pages) as usize * WORDS_PER_PAGE).unwrap_or(code);
         let i = sg_off as usize + sg.off as usize;
-        out[i] = FT_SELF;
-        out[i + 1] = base as u16;
+        if sg.file == FT_SELF && sg.base as usize > n_header_pages {
+            // Put the code back at its original file page, so the BCD matches the one MakeBoot read.
+            let at = (sg.base as usize - 1) * WORDS_PER_PAGE;
+            if out.len() < at + code.len() { out.resize(at + code.len(), 0); }
+            out[at..at + code.len()].copy_from_slice(&code);
+        } else {
+            let base = out.len() / WORDS_PER_PAGE + 1;
+            out.extend_from_slice(&code);
+            out[i] = FT_SELF;
+            out[i + 1] = base as u16;
+        }
         copied += 1;
     }
     notes.push(format!("{copied} code segments copied"));

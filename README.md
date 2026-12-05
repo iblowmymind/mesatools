@@ -30,7 +30,8 @@ cargo build --release
 | `unmsg FILE.messages [OUT.txt]` | Lists a `.messages` file as editable text. |
 | `msg LISTING.txt [OUT.messages]` | Builds a `.messages` file from such a listing. |
 | `bind CONFIG [-o OUT] [-I DIR]... [-s SWITCHES] [--symbols FILE] [--code FILE] [--like OLD.bcd]` | Binds module and configuration BCDs into a bound BCD by a C/Mesa `.config`, as the Mesa 14 Binder does. |
-| `makeboot`, `compile`, `sword`, `applize`/`unapplize`, `pcfa`/`unpcfa` | Not implemented yet. See [Status](#status). |
+| `makeboot BCD [-b BCD]... [-p PARM.bootmesa]... [-o OUT] [-s SWITCHES] [--like OLD.boot]` | Loads bound BCDs into a Pilot boot file, as the Mesa 14 MakeBoot does. |
+| `compile`, `sword`, `applize`/`unapplize`, `pcfa`/`unpcfa` | Not implemented yet. See [Status](#status). |
 
 Examples:
 
@@ -52,6 +53,10 @@ mesatools unbind PCPSPrinting.bcd
 
 ```bash
 mesatools bind WSTool.config -I ../bcds
+```
+
+```bash
+mesatools makeboot BWSStuff.bcd -b DoveSpecific.bcd -b OtherGuys.bcd -p BWSPilot.bootmesa -p Dove.bootmesa
 ```
 
 ```bash
@@ -120,6 +125,63 @@ the configuration rebound with `--like`:
   the tree. Their errors are the Binder's "cannot be opened" messages and
   the errors that follow from them.
 
+### makeboot
+
+`makeboot` is a port of the Mesa 14 MakeBoot (AMesa/14.0/MakeBoot) and the
+parts of Pilot's loader it runs (LoaderCoreImplA/B with MakeBoot's own
+LoadedMem, LoadState and VM). It follows the original step by step:
+
+1. It builds the PDA, the AV, SD and ESC trap pages, the local frame heap
+   (`FRAMEWEIGHT` and `FRAMEPAGES`) and the global frame table.
+2. It loads each BCD: frame packs and global frames, code mapped by segment,
+   control lists, export records, and import binding, including binding
+   back to earlier BCDs. Then it writes the load state.
+3. It sets the WART start link and the NOTRAP modules.
+4. It classifies pages from the `.bootmesa` RESIDENT, RESIDENTDESCRIPTOR and
+   IN lists, lays out the start list's spaces and swap units, and assigns
+   backing pages.
+5. It writes the boot file: the header, map entries and trailers, the
+   boot-loaded pages, then the swappable pages.
+
+Arguments:
+
+- `-p` takes `.bootmesa` parameter files, processed in order, with the
+  original keywords and syntax.
+- `-b` adds further BCDs to load after the main one.
+- `--ls-modules`, `--ls-bcds`, `--processes` and `--boot-switches` are
+  MakeBoot's command-line keys.
+- `-s` takes MakeBoot's switches: `c` code links, `d` debug listing, `g`
+  germ, `u` utility Pilot.
+- `--time` sets the build time. Without it, the build time is now.
+
+Each space entry in the start list ends in two words that MakeBoot never set.
+They are zero unless `--like OLD.boot` copies them, together with the build
+time, from an existing boot file.
+
+Tested by round trip. Each boot file was unbooted, its parameters were rebuilt
+from the boot file, and it was made again:
+
+- The RESIDENT and IN code and frame packs, WART and NOTRAP come from its
+  start list and global frame table.
+- The frame weights come from `BWSPilotGuam.bootmesa`.
+- The load state sizes are worked out from its load-state header.
+
+For the `BWSDove.boot` of GlobalView 3.2.3.8 (437 modules in 5 BCDs) and of
+ViewPoint 2.0 (423 modules in 4 BCDs), the output has the same length as the
+original, and every word is identical except the tail of the start list's
+last page. That is storage MakeBoot never initialized: 107 and 179 words, and
+each page appears twice in the file. This covers the following, all identical:
+
+- every frame, link and GFT entry;
+- the load state;
+- the start list;
+- the backing-page layout;
+- every code page.
+
+The germ path (`-s g`) and code links (`-s c`) are ported but untested,
+because no germ or code-links boot file was available to compare against.
+The loadmap is a short summary, not MakeBoot's listing.
+
 ### unboot
 
 `unboot` reads the boot file's page map, adds the start list's self-backed
@@ -127,9 +189,11 @@ spaces, reads the load state (LoadStateFormat 6113), and copies each loaded
 BCD out of virtual memory.
 
 Each module's code is found through its global frame table entry. The code
-segment start is the codebase minus the module's code offset. Code segments
-are copied into the output BCD, and their segment records are rewritten to
-`file = FTSelf`.
+segment start is the codebase minus the module's code offset. Each code
+segment is copied back to the file page its segment record names, so the
+extracted BCD is the file MakeBoot read, and `makeboot` can rebuild the boot
+file from it. A segment that doesn't fit there is appended to the file and its
+record is rewritten to point at it.
 
 Symbol segments are not in boot files. They stay references to their
 `.symbols` files.
@@ -213,7 +277,7 @@ The `.messages` layout was reverse-engineered; see `docs/formats.md`.
 | Command | Status |
 |---|---|
 | `bind` | Done. See [bind](#bind). |
-| `makeboot` | Not implemented. MakeBoot (6,200 lines) has to lay out MDS, frames, the GFT, the start list and the load state. The reader side is in `src/boot.rs`. |
+| `makeboot` | Done. See [makeboot](#makeboot). |
 | `compile` | Not implemented. The Mesa compiler is about 44,000 lines of Mesa. |
 | `sword` | Not implemented. Teledebugging speaks the Pilot teledebug protocol over Ethernet (PUP/XNS). From a PC it could run over a raw-Ethernet capture library or a dodo NetHub connection. That's possible, but it's a project of its own. |
 | `pcfa`/`unpcfa` | Not implemented. GlobalView PC File Access stores files in NSInterop "interoperability" format: a 512-byte header (stored date, sizes, NS type, dates, name, version, copy level, client data), then the serialized NS file. The FX sources have NSInterop's interface but not its implementation, so the header's byte layout is unknown. One or two sample files would be enough to finish it. |
@@ -230,6 +294,7 @@ The `.messages` layout was reverse-engineered; see `docs/formats.md`.
 | `src/bind.rs` | `bind`, a port of the Binder |
 | `src/unbind.rs`, `src/config.rs` | `unbind` and `.config` reconstruction |
 | `src/boot.rs` | Boot files and `unboot` |
+| `src/makeboot.rs` | `makeboot`, a port of MakeBoot |
 | `src/tip.rs`, `src/keys.rs` | TIP tables and GPM |
 | `src/messages.rs`, `src/xstring.rs`, `src/jis0208.txt` | `.messages` files and XString text |
 | `docs/formats.md` | Format notes |
@@ -237,7 +302,7 @@ The `.messages` layout was reverse-engineered; see `docs/formats.md`.
 ## Credits
 
 Formats and algorithms come from the Xerox Mesa and Pilot sources in yokwe's
-mesa-archive: BcdDefs, the Binder (BcdControl, BcdLoad, BcdBind, BcdWrite and their companions), LoadStateFormat, BootFile, StartList, PrincOps,
+mesa-archive: BcdDefs, the Binder (BcdControl, BcdLoad, BcdBind, BcdWrite and their companions), MakeBoot (MBMain, MBParse, MBScript, MBOutput, MBVMemory and their companions), LoaderCoreImplA/B, LoadStateFormat, BootFile, StartList, PrincOps,
 OpTable, ESCAlpha, TIPTable, TIPTableBuilder, GPMImpl and Keys. They were
 cross-checked against yokwe's mesa-emulator (guam) and Fuji Xerox
 ViewPoint/GlobalView sources. Xerox and Fuji Xerox material is theirs; this
