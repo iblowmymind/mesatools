@@ -24,22 +24,22 @@ use std::path::{Path, PathBuf};
 
 const PAGE: u32 = 256;
 const MAX_BASE: u32 = 8191;
-const AV: u16 = 0o400;
-const SD: u16 = 0o1000;
+pub const AV: u16 = 0o400;
+pub const SD: u16 = 0o1000;
 const ESC_TRAP_TABLE: u16 = 0o2000;
-const S_BOOT: u16 = 1;
+pub const S_BOOT: u16 = 1;
 const S_SYSTEM_DATE: u16 = 0o121;
 const S_EMPTY_GFT_HANDLE: u16 = 0o130;
-const S_GFT_SIZE: u16 = 0o131;
-const S_LOCAL_FRAME_PAGES: u16 = 0o132;
+pub const S_GFT_SIZE: u16 = 0o131;
+pub const S_LOCAL_FRAME_PAGES: u16 = 0o132;
 const S_GERM_COUNT: u16 = 0o127;
 const S_GERM_CHECKSUM: u16 = 0o124;
-const LAST_AV_HEAP_SLOT: usize = 30;
+pub const LAST_AV_HEAP_SLOT: usize = 30;
 const LARGE_RETURN_SLOT: u16 = 31;
-const FRAME_SIZE_MAP: [u16; 31] = [8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 68, 80, 96, 112, 128, 148, 168, 192,
+pub const FRAME_SIZE_MAP: [u16; 31] = [8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 68, 80, 96, 112, 128, 148, 168, 192,
     224, 252, 508, 764, 1020, 1276, 1532, 1788, 2044, 2556, 3068, 3580, 4092];
 const DEFAULT_FRAME_WEIGHTS: [u16; 31] = [9, 13, 9, 8, 7, 6, 4, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-const DEFAULT_FRAME_LIST_ENDS: [u16; 31] = [0o6, 0o12, 0o16, 0o22, 0o26, 0o32, 0o36, 0o42, 0o46, 0o52, 0o56, 1, 0o66, 0o72,
+pub const DEFAULT_FRAME_LIST_ENDS: [u16; 31] = [0o6, 0o12, 0o16, 0o22, 0o26, 0o32, 0o36, 0o42, 0o46, 0o52, 0o56, 1, 0o66, 0o72,
     0o76, 0o102, 0o106, 0o112, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1];
 const GERM_USE_ONLY_LAST: u16 = 63;
 const RESERVED_FIRST: u16 = 64;
@@ -653,33 +653,12 @@ impl MakeBoot {
         Ok(())
     }
 
-    fn divide_allocation_area(&mut self, base: u16, mut size: u16) {
-        let mut p = base.wrapping_add(4);
-        if size < FRAME_SIZE_MAP[0] + 4 { return; }
-        let mut fw = self.frame_weights;
-        size -= 4;
-        let mut sum: u16 = 0;
-        for i in 0..fw.len() { sum = sum.wrapping_add(FRAME_SIZE_MAP[i].wrapping_mul(fw[i])); }
-        if sum == 0 { return; }
-        let mut c = (size / sum).max(1);
-        while size > FRAME_SIZE_MAP[0] {
-            for i in 0..FRAME_SIZE_MAP.len() {
-                let s = FRAME_SIZE_MAP[i];
-                for _ in 0..fw[i].wrapping_mul(c) {
-                    let z = p % 256;
-                    if size < s { break; }
-                    if z == 252 { p = p.wrapping_add(4); size -= 4; }
-                    if size < s { break; }
-                    self.write(p, i as u16);
-                    let head = self.read(AV + i as u16);
-                    self.write(p + 4, head);
-                    self.write(AV + i as u16, p + 4);
-                    p = p.wrapping_add(s);
-                    size -= s;
-                }
-            }
-            for f in fw.iter_mut().take(LAST_AV_HEAP_SLOT) { *f = (*f / 3).max(1); }
-            c = 1;
+    fn divide_allocation_area(&mut self, base: u16, size: u16) {
+        for (p, i) in frame_heap_layout(base, size, &self.frame_weights) {
+            self.write(p, i);
+            let head = self.read(AV + i);
+            self.write(p + 4, head);
+            self.write(AV + i, p + 4);
         }
     }
 
@@ -2550,6 +2529,38 @@ impl MakeBoot {
         }
         Ok(())
     }
+}
+
+/// MBMain.DivideAllocationArea: where the frames of the local frame heap go.
+/// Each item is (p, slot): the frame's size-index word is at p and the frame
+/// itself at p + 4. Frames are pushed on their AV list in this order.
+pub fn frame_heap_layout(base: u16, mut size: u16, weights: &[u16; 31]) -> Vec<(u16, u16)> {
+    let mut out = Vec::new();
+    let mut p = base.wrapping_add(4);
+    if size < FRAME_SIZE_MAP[0] + 4 { return out; }
+    let mut fw = *weights;
+    size -= 4;
+    let mut sum: u16 = 0;
+    for i in 0..fw.len() { sum = sum.wrapping_add(FRAME_SIZE_MAP[i].wrapping_mul(fw[i])); }
+    if sum == 0 { return out; }
+    let mut c = (size / sum).max(1);
+    while size > FRAME_SIZE_MAP[0] {
+        for i in 0..FRAME_SIZE_MAP.len() {
+            let s = FRAME_SIZE_MAP[i];
+            for _ in 0..fw[i].wrapping_mul(c) {
+                let z = p % 256;
+                if size < s { break; }
+                if z == 252 { p = p.wrapping_add(4); size -= 4; }
+                if size < s { break; }
+                out.push((p, i as u16));
+                p = p.wrapping_add(s);
+                size -= s;
+            }
+        }
+        for f in fw.iter_mut().take(LAST_AV_HEAP_SLOT) { *f = (*f / 3).max(1); }
+        c = 1;
+    }
+    out
 }
 
 /// ParseBootSwitches: characters, with \ escapes (\nnn octal, \n \r \t \b \f \l, \\ \' \").

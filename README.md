@@ -24,7 +24,7 @@ cargo build --release
 | `info BCD [-v]` | Prints a BCD's header and tables: configurations, modules, imports, exports, segments, files, spaces and frame packs. `-v` adds export items and link fragments. |
 | `disassemble BCD [OUT] [-s SYMBOLS]... [-m MODULE] [--octal]` | Disassembles each module's code, naming procedures from the module's own symbols, a `.symbols` file, or a module `.bcd` that carries symbols. |
 | `unbind BCD [-o DIR]` | Splits a bound configuration BCD into one BCD per module, plus a reconstructed C/Mesa `.config`. |
-| `unboot BOOT [-o DIR] [--no-split]` | Extracts every configuration MakeBoot loaded into a Pilot boot file as a stand-alone bound BCD with its code, and writes its `.config`. Unless you pass `--no-split`, it also unbinds each configuration into module BCDs. |
+| `unboot BOOT [-o DIR] [--split]` | Extracts every configuration MakeBoot loaded into a Pilot boot file as a stand-alone bound BCD with its code, and writes its `.config`. It also writes `BOOT.bootmesa`, the MakeBoot parameters rebuilt from the image, and the `makeboot` command that remakes the boot file. With `--split` it also unbinds each configuration into module BCDs. |
 | `tip SOURCE.TIP [OUT.TIPC] [--opaque] [--expand]` | Compiles a TIP table. `--expand` only runs the GPM macro pass. |
 | `untip TABLE.TIPC [OUT.TIP]` | Decompiles a compiled TIP table into TIP source. |
 | `unmsg FILE.messages [OUT.txt]` | Lists a `.messages` file as editable text. |
@@ -159,13 +159,9 @@ Each space entry in the start list ends in two words that MakeBoot never set.
 They are zero unless `--like OLD.boot` copies them, together with the build
 time, from an existing boot file.
 
-Tested by round trip. Each boot file was unbooted, its parameters were rebuilt
-from the boot file, and it was made again:
-
-- The RESIDENT and IN code and frame packs, WART and NOTRAP come from its
-  start list and global frame table.
-- The frame weights come from `BWSPilotGuam.bootmesa`.
-- The load state sizes are worked out from its load-state header.
+Tested by round trip. Each boot file was unbooted, which also rebuilds its
+parameter file (see [unboot](#unboot)), and was made again with the
+`makeboot` command `unboot` writes into `unboot.txt`.
 
 For the `BWSDove.boot` of GlobalView 3.2.3.8 (437 modules in 5 BCDs) and of
 ViewPoint 2.0 (423 modules in 4 BCDs), the output has the same length as the
@@ -228,6 +224,32 @@ record is rewritten to point at it.
 
 Symbol segments are not in boot files. They stay references to their
 `.symbols` files.
+
+`unboot` also writes `BOOT.bootmesa`, MakeBoot's parameters as far as the
+image records them, and puts a `makeboot` command line that uses it at the end
+of `unboot.txt`:
+
+- WART, NOTRAP, and the RESIDENT, RESIDENTDESCRIPTOR and IN code and frame
+  packs come from the start list's swap units and the global frame table.
+- MDSBASE, PROCESSES, PDAPAGES, STATEVECTORSIZE and STATEVECTORCOUNT come from
+  the start list header. GFT and LOCALFRAMEPAGES come from the system data.
+- FRAMEPAGES and FRAMEWEIGHT, with the lists' END or INDIRECT ends, are worked
+  out from the local frame heap. `unboot` walks the AV lists, then finds the
+  weights whose layout under MakeBoot's DivideAllocationArea gives exactly
+  those frames. For the Dove boot files these are the weights in Xerox's
+  `BWSPilotGuam.bootmesa`.
+- LOADSTATEMODULES and LOADSTATEBCDS are worked out from the load state's
+  header by undoing the rounding up to whole pages.
+- CODEBASE is the lowest page that holds code. MakeBoot only uses it as a lower
+  bound, so the original value may be lower (the Dove files' was 2000B). Both
+  values lay the code out the same way.
+
+The file rebuilds the same image, but it is not the original text. Comments,
+the order and grouping of the lists, RESERVEDVM, and parameters that had no
+effect are not recorded in a boot file. It was tested on three Dove boot
+files, each run through `unboot` and then the `makeboot` command it wrote. Each
+result differs from its original only in the start-list words MakeBoot never
+set (see [makeboot](#makeboot)).
 
 Tested on the BWSDove.boot of GlobalView 3.2.3.8 and of ViewPoint 2.0:
 
@@ -325,6 +347,7 @@ The `.messages` layout was reverse-engineered; see `docs/formats.md`.
 | `src/bind.rs` | `bind`, a port of the Binder |
 | `src/unbind.rs`, `src/config.rs` | `unbind` and `.config` reconstruction |
 | `src/boot.rs` | Boot files and `unboot` |
+| `src/bootparm.rs` | Rebuilding a `.bootmesa` from a boot file |
 | `src/makeboot.rs` | `makeboot`, a port of MakeBoot |
 | `src/compile.rs`, `src/mesatab.bin` | `compile`: the compiler's Scanner, Parser and Pass1T, and its parse tables |
 | `src/tip.rs`, `src/keys.rs` | TIP tables and GPM |

@@ -11,7 +11,7 @@
 
 use crate::bcd::*;
 use crate::words::*;
-use crate::{config, unbind};
+use crate::{bootparm, config, unbind};
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -219,6 +219,7 @@ pub fn unboot(boot: &Path, dir: &Path, split: bool) -> Result<String> {
     let _ = writeln!(summary, "-- {} data pages, {} self-backed pages, MDS {:#x}, start list {:#x}, load state {:#x}",
         img.count_data, img.backed_pages, img.mds, img.start_list, ls.va);
     let mut used = std::collections::HashSet::new();
+    let mut loaded: Vec<Option<(Bcd, String)>> = (0..ls.bcds.len()).map(|_| None).collect();
     for lb in &ls.bcds {
         let mut notes = Vec::new();
         let words = match extract(&img, &ls, lb, &mut notes) {
@@ -232,6 +233,7 @@ pub fn unboot(boot: &Path, dir: &Path, split: bool) -> Result<String> {
         while !used.insert(stem.to_ascii_lowercase()) { stem = format!("{title}.{k}"); k += 1; }
         let path = dir.join(format!("{stem}.bcd"));
         std::fs::write(&path, to_bytes(&words))?;
+        if lb.index < loaded.len() { loaded[lb.index] = Some((b.clone(), format!("{stem}.bcd"))); }
         let _ = writeln!(report, "{}  ({} modules; {})", path.display(), b.n_modules(), notes.join("; "));
         let _ = writeln!(summary, "-- bcd {}: {stem}.bcd  at {:#x}, {} pages, {} modules, version {}, source {}{}",
             lb.index, lb.base, lb.pages, b.n_modules(), b.version(), b.file_name(b.source_file()), if lb.exports { ", exports" } else { "" });
@@ -245,6 +247,26 @@ pub fn unboot(boot: &Path, dir: &Path, split: bool) -> Result<String> {
                 let _ = writeln!(report, "  unbound into {}/ ({} files)", sub.display(), r.lines().count());
             }
         }
+    }
+    // The MakeBoot parameter file, and how to rebuild the boot file with it.
+    let boot_stem = boot.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "boot".into());
+    match bootparm::reconstruct(&img, &ls, &loaded) {
+        Ok(p) => {
+            let parm = dir.join(format!("{boot_stem}.bootmesa"));
+            std::fs::write(&parm, &p.text)?;
+            let _ = writeln!(report, "{}{}", parm.display(), if p.notes.is_empty() { String::new() } else { format!("  ({})", p.notes.join("; ")) });
+            let names: Vec<&str> = loaded.iter().flatten().map(|(_, n)| n.as_str()).collect();
+            if let Some((main, rest)) = names.split_first() {
+                let mut cmd = format!("mesatools makeboot {main}");
+                for n in rest { let _ = write!(cmd, " -b {n}"); }
+                let like = std::fs::canonicalize(boot).unwrap_or_else(|_| boot.to_path_buf());
+                let _ = write!(cmd, " -p {boot_stem}.bootmesa --like {} -o {boot_stem}.rebuilt.boot", like.display());
+                let _ = writeln!(summary, "-- parameters: {boot_stem}.bootmesa");
+                let _ = writeln!(summary, "-- rebuild (in this directory): {cmd}");
+            }
+            for n in &p.notes { let _ = writeln!(summary, "-- parameter note: {n}"); }
+        }
+        Err(e) => { let _ = writeln!(report, "no parameter file: {e:#}"); }
     }
     std::fs::write(dir.join("unboot.txt"), &summary)?;
     let _ = writeln!(report, "{}", dir.join("unboot.txt").display());

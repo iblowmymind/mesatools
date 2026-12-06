@@ -4,6 +4,7 @@
 mod bcd;
 mod bind;
 mod boot;
+mod bootparm;
 mod compile;
 mod config;
 mod disasm;
@@ -110,16 +111,16 @@ time and net/host from the processor ID. To reproduce an existing BCD byte for b
         #[arg(long)]
         like: Option<PathBuf>,
     },
-    /// Extract a Pilot boot file's loaded configurations: bound BCDs with their code, split module BCDs and .config files
+    /// Extract a Pilot boot file's loaded configurations: bound BCDs with their code, .config files and the MakeBoot parameter file
     Unboot {
         /// The .boot file
         boot: PathBuf,
         /// Output directory (default: <name>.unbooted)
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// Do not also unbind each configuration into module BCDs
+        /// Also unbind each configuration into module BCDs
         #[arg(long)]
-        no_split: bool,
+        split: bool,
     },
     /// Build a Pilot boot file from a bound BCD and a MakeBoot parameter file (not yet implemented)
     Makeboot {
@@ -349,9 +350,9 @@ fn run(cmd: Cmd) -> Result<()> {
         }
         Cmd::Bind { config, output, search, switches, code, symbols, defines, time, source_version, creator, like } =>
             run_bind(config, output, search, switches, code, symbols, defines, time, source_version, creator, like),
-        Cmd::Unboot { boot, output, no_split } => {
+        Cmd::Unboot { boot, output, split } => {
             let dir = output.unwrap_or_else(|| default_dir(&boot, "unbooted"));
-            let report = boot::unboot(&boot, &dir, !no_split)?;
+            let report = boot::unboot(&boot, &dir, split)?;
             print!("{report}");
             Ok(())
         }
