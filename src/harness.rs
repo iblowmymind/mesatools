@@ -230,11 +230,17 @@ fn mask_pad(mut v: Vec<u16>) -> Vec<u16> {
 /// in that table page.  Take theirs where ours is a nameless id (temps are
 /// the only nameless ids whose public bit is left unset; some get a type
 /// later) and the two differ only in that bit.
-fn mask_temp_public(ours: &[u16], theirs: &mut [u16]) {
+///
+/// Pass3B's SetDefaultImport makes its implicit import ids the same way
+/// (MakeCtxSe, then FillCtxSe, which sets only the hash), so a named id in
+/// the import context whose public bit is set only in theirs is masked too:
+/// Pass2 makes the explicit IMPORTS ids with public FALSE.
+fn mask_temp_public(ours: &[u16], theirs: &mut [u16], import_ctx: u16) {
     for i in 0..ours.len().min(theirs.len()) {
         if ours[i] ^ theirs[i] != 0o4000 || ours[i] & 0x2000 != 0 { continue }
         let Some(&hash) = ours.get(i + 4) else { continue };
-        if hash >> 3 == 0 { theirs[i] = ours[i] }
+        let default_import = import_ctx != 0 && ours[i] & 0x7FF == import_ctx && ours[i] & 0o4000 == 0;
+        if hash >> 3 == 0 || default_import { theirs[i] = ours[i] }
     }
 }
 
@@ -293,7 +299,7 @@ pub fn compare(ours: &[u8], theirs: &[u8], module: &str) -> Vec<String> {
                     x.get(o.min(x.len())..(o + n).min(x.len())).unwrap_or(&[]).to_vec()
                 };
                 let (x, mut y) = if *name == "ss" { (mask_pad(blk(&sa)), mask_pad(blk(&sb))) } else { (blk(&sa), blk(&sb)) };
-                if *name == "se" { mask_temp_public(&x, &mut y) }
+                if *name == "se" { mask_temp_public(&x, &mut y, sa.get(11).copied().unwrap_or(0)) }
                 if *name == "body" { mask_inline_bodies(&x, &mut y) }
                 if let Some(s) = first_diff(&x, &y, &(0..0)) { d.push(format!("symbols {name}: {s}")) }
             }

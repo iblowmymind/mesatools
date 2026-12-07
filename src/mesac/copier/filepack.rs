@@ -39,8 +39,13 @@ pub fn symtab_from_segment(seg: &[u16]) -> SymTab {
     for (sel, k) in [(alloc::HT, sth::HT), (alloc::SS, sth::SS), (alloc::SE, sth::SE), (alloc::CTX, sth::CTX),
             (alloc::MD, sth::MD), (alloc::BODY, sth::BODY), (alloc::TREE, sth::TREE), (alloc::LT, sth::LIT),
             (alloc::ST, sth::SLIT), (alloc::EXT, sth::EXT), (alloc::CONST, sth::CONST)] {
+        // Xerox reads a table through its base in the mapped segment, so a
+        // record past a table's end (BcdOpsExtras' inline Other bodies, which
+        // the defs compile left out of its body table) reads the words that
+        // follow it: keep the rest of the segment behind each table.
         let b = block(k);
-        s.a.t[sel] = b.to_vec();
+        let o = (hw(k) as usize).min(seg.len());
+        s.a.t[sel] = seg[o..].to_vec();
         s.a.top[sel] = b.len() as u32;
     }
     s.ht_len = hw(sth::HT + 1) as u32 / SIZE_HT;
