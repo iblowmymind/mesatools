@@ -35,6 +35,7 @@ Sword commands (numbers: 123B octal, 0x7B hex, 123 decimal; MODULE may be Config
   globals MODULE               a module's global frame and variables
   modules [PATTERN]            loaded modules (find PATTERN: the same)
   configs                      loaded configurations (BCDs)
+  procs MODULE                 a module's procedures (entry vector)
   read ADDR [N]                N words of virtual memory (octal)
   ascii ADDR [N]               N bytes as text
   write ADDR WORD...           change memory (live: written back before proceed)
@@ -74,6 +75,7 @@ impl Session {
             "globals" => self.globals(arg(0).ok_or_else(|| anyhow!("globals MODULE"))?),
             "modules" | "find" => self.modules(arg(0)),
             "configs" => self.configs(),
+            "procs" | "procedures" => self.procs(arg(0).ok_or_else(|| anyhow!("procs MODULE"))?),
             "read" | "octal" => self.read(arg(0).ok_or_else(|| anyhow!("read ADDR [N]"))?, arg(1)),
             "ascii" => self.ascii(arg(0).ok_or_else(|| anyhow!("ascii ADDR [N]"))?, arg(1)),
             "write" => self.write(rest),
@@ -262,8 +264,8 @@ impl Session {
     }
 
     fn stack(&mut self, a: &[String]) -> Result<Reply> {
-        let vars = a.iter().any(|s| s == "vars" || s == "-v");
-        let a: Vec<&String> = a.iter().filter(|s| *s != "vars" && *s != "-v").collect();
+        let vars = a.iter().any(|s| s == "vars");
+        let a: Vec<&String> = a.iter().filter(|s| *s != "vars").collect();
         let lf = if a.first().map(|s| s.as_str()) == Some("frame") {
             parse_num(a.get(1).ok_or_else(|| anyhow!("stack frame LF"))?)? as u16
         } else {
@@ -329,6 +331,21 @@ impl Session {
         Ok(Reply::new(t, json!({ "modules": arr })))
     }
 
+    fn procs(&mut self, name: &str) -> Result<Reply> {
+        let m = self.w.module(name)?;
+        let es = self.w.entries(&m)?;
+        let (b, mm) = self.w.module_bcd(&m)?;
+        let mut t = format!("{}: {} entries, code {} bytes{}\n", m.name, es.len(), mm.code_length, if mm.code_length == 0 { " (packaged)" } else { "" });
+        let _ = b;
+        let mut arr = Vec::new();
+        for (e, &pc) in es.iter().enumerate() {
+            let n = self.proc_name(&m, e);
+            let _ = writeln!(t, "{e:>4}  {:<32} pc {}", n, oct(pc as u32));
+            arr.push(json!({ "entry": e, "name": n, "pc": pc }));
+        }
+        Ok(Reply::new(t, json!({ "module": m.name, "procedures": arr })))
+    }
+
     fn configs(&mut self) -> Result<Reply> {
         let bs = self.w.loaded_bcds()?;
         let mut t = String::new();
@@ -373,61 +390,74 @@ impl Session {
 
     fn dis(&mut self, a: &[String]) -> Result<Reply> {
         let usage = || anyhow!("dis MODULE[.PROC] | dis MODULE PC [N] | dis frame LF");
-        // (module, first pc, end pc, max instructions, pc to mark)
-        let (m, from, to, count, mark): (ModInfo, u16, u16, usize, Option<u16>) = if a.first().map(|s| s.as_str()) == Some("frame") {
+        // (module, ranges [from, to), max instructions per range, pc to mark)
+        let (m, ranges, count, mark): (ModInfo, Vec<(usize, usize)>, usize, Option<u16>) = if a.first().map(|s| s.as_str()) == Some("frame") {
             let lf = parse_num(a.get(1).ok_or_else(usage)?)? as u16;
             let f = self.w.frame(lf)?;
             let m = f.module.clone().ok_or_else(|| anyhow!("frame {} belongs to no known module", oct(lf as u32)))?;
-            let es = self.w.entries(&m)?;
-            let (start, end) = proc_range(&es, f.lookup_pc);
-            (m, start, end, usize::MAX, Some(f.pc))
+            let r = self.proc_range(&m, f.lookup_pc)?;
+            (m, vec![r], usize::MAX, Some(f.pc))
         } else if a.len() >= 2 {
             let (m, pc, _) = self.code_loc(&a[..2])?;
             let n = a.get(2).map(|s| parse_num(s)).transpose()?.unwrap_or(20) as usize;
-            (m, pc, u16::MAX, n, Some(pc))
+            (m, vec![(pc as usize, pc as usize + 4 * n + 4)], n, Some(pc))
         } else {
             let spec = a.first().ok_or_else(usage)?;
             if !spec.contains('.') || self.w.find_modules(spec).map(|v| v.len() == 1).unwrap_or(false) {
                 let m = self.w.module(spec)?;
-                (m, 8, u16::MAX, usize::MAX, None)
+                let mut es = self.w.entries(&m)?;
+                es.sort();
+                es.dedup();
+                let mut rs = Vec::new();
+                for &e in &es { rs.push(self.proc_range(&m, e)?); }
+                (m, rs, usize::MAX, None)
             } else {
                 let (m, pc, _) = self.code_loc(a)?;
-                let es = self.w.entries(&m)?;
-                let (start, end) = proc_range(&es, pc);
-                (m, start, end, usize::MAX, None)
+                let r = self.proc_range(&m, pc)?;
+                (m, vec![r], usize::MAX, None)
             }
         };
         let es = self.w.entries(&m)?;
-        let code = self.w.code(&m, to.min(16384) as usize)?;
-        let mut code = code;
-        // show the instructions, not our BRKs
-        for b in self.w.breaks.iter().filter(|b| b.codebase == m.codebase) {
-            if let Some(c) = code.get_mut(b.pc as usize) { if *c == BRK { *c = b.old; } }
-        }
-        let bpcs: Vec<u16> = self.w.breaks.iter().filter(|b| b.codebase == m.codebase).map(|b| b.pc).collect();
+        let bpcs: Vec<(u16, u8)> = self.w.breaks.iter().filter(|b| b.codebase == m.codebase).map(|b| (b.pc, b.old)).collect();
         let mut names = std::collections::BTreeMap::new();
         for e in 0..es.len() { names.insert(es[e], self.proc_name(&m, e)); }
         let mut t = format!("{} (code base {})\n", m.name, oct(m.codebase));
         let mut arr = Vec::new();
-        let mut pc = from as usize;
-        let end = (to as usize).min(code.len());
-        let mut n = 0;
-        while pc < end && n < count {
-            if let Some(name) = names.get(&(pc as u16)) {
-                let _ = writeln!(t, "{name}:  (entry pc {}, fsi {})", oct(pc as u32), code[pc]);
-                pc += 1;
-                continue;
+        for (from, to) in ranges {
+            let mut code = self.w.code(&m, from, to)?;
+            // show the instructions, not our BRKs
+            for &(pc, old) in &bpcs { if let Some(c) = code.get_mut(pc as usize) { if *c == BRK { *c = old; } } }
+            let end = to.min(code.len());
+            let mut pc = from;
+            let mut n = 0;
+            while pc < end && n < count {
+                if let Some(name) = names.get(&(pc as u16)) {
+                    let _ = writeln!(t, "{name}:  (entry pc {}, fsi {})", oct(pc as u32), code[pc]);
+                    pc += 1;
+                    continue;
+                }
+                let i = crate::disasm::decode(&code, pc);
+                let here = if mark == Some(pc as u16) { "=>" } else { "  " };
+                let bp = bpcs.iter().any(|b| b.0 as usize == pc);
+                let ops: Vec<String> = i.operands.iter().map(|b| format!("{b}")).collect();
+                let _ = writeln!(t, "{here}{}{:>7}  {:<10} {:<10} {}", if bp { "*" } else { " " }, oct(pc as u32), i.name, ops.join(","), i.note);
+                arr.push(json!({ "pc": pc, "name": i.name, "operands": i.operands, "note": i.note, "break": bp, "current": here == "=>" }));
+                pc += i.len.max(1);
+                n += 1;
             }
-            let i = crate::disasm::decode(&code, pc);
-            let here = if mark == Some(pc as u16) { "=>" } else { "  " };
-            let bp = if bpcs.contains(&(pc as u16)) { "*" } else { " " };
-            let ops: Vec<String> = i.operands.iter().map(|b| format!("{b}")).collect();
-            let _ = writeln!(t, "{here}{bp}{:>7}  {:<10} {:<10} {}", oct(pc as u32), i.name, ops.join(","), i.note);
-            arr.push(json!({ "pc": pc, "name": i.name, "operands": i.operands, "note": i.note, "break": bp == "*", "current": here == "=>" }));
-            pc += i.len.max(1);
-            n += 1;
+            if end < to && to != usize::MAX && end < from + 1 { let _ = writeln!(t, "  (code at {} is not mapped)", oct(from as u32)); }
         }
         Ok(Reply::new(t, json!({ "module": m.name, "codebase": m.codebase, "instructions": arr })))
+    }
+
+    /// [entry pc, end) of the procedure holding `pc`: to the next entry, the
+    /// code's end, or at most 4096 bytes.
+    fn proc_range(&mut self, m: &ModInfo, pc: u16) -> Result<(usize, usize)> {
+        let es = self.w.entries(m)?;
+        let start = world::entry_for_pc(&es, pc).map(|e| e.1).unwrap_or(8) as usize;
+        let mut end = es.iter().map(|&e| e as usize).filter(|&e| e > start).min().unwrap_or(usize::MAX);
+        if let Some(len) = self.w.code_length(m)? { end = end.min(len); }
+        Ok((start, end.min(start + 4096)))
     }
 
     fn brk(&mut self, a: &[String]) -> Result<Reply> {
@@ -491,9 +521,3 @@ impl Session {
     }
 }
 
-/// The byte range [entry pc, next entry pc) of the procedure holding `pc`.
-fn proc_range(es: &[u16], pc: u16) -> (u16, u16) {
-    let start = world::entry_for_pc(es, pc).map(|e| e.1).unwrap_or(0);
-    let end = es.iter().copied().filter(|&e| e > start).min().unwrap_or(u16::MAX);
-    (start, end)
-}

@@ -132,7 +132,6 @@ pub struct World {
     cache: HashMap<u32, CPage>,
     maplog: Option<Vec<[u16; 7]>>,
     pub esv: Option<Esv>,
-    esv_dirty: bool,
     bcds: Option<Rc<Vec<LoadedBcd>>>,
     modules: Option<Rc<Vec<ModInfo>>>,
     bcd_cache: HashMap<u32, Rc<Bcd>>,
@@ -145,7 +144,7 @@ fn long(lo: u16, hi: u16) -> u32 { lo as u32 | (hi as u32) << 16 }
 impl World {
     pub fn new(t: Box<dyn Target>) -> Result<World> {
         let mut w = World {
-            t, cache: HashMap::new(), maplog: None, esv: None, esv_dirty: false, bcds: None, modules: None,
+            t, cache: HashMap::new(), maplog: None, esv: None, bcds: None, modules: None,
             bcd_cache: HashMap::new(), breaks: Vec::new(), notes: Vec::new(),
         };
         w.read_esv()?;
@@ -159,7 +158,6 @@ impl World {
         self.bcds = None;
         self.modules = None;
         self.bcd_cache.clear();
-        self.esv_dirty = false;
         self.read_esv()
     }
 
@@ -256,7 +254,14 @@ impl World {
     pub fn write(&mut self, va: u32, v: u16) -> Result<()> {
         let p = self.page(va >> 8)?;
         match p.data.as_mut() {
-            Some(d) if p.flags != flags::VACANT => { d[(va & 0xFF) as usize] = v; p.dirty = true; Ok(()) }
+            Some(d) if p.flags != flags::VACANT => {
+                d[(va & 0xFF) as usize] = v;
+                p.dirty = true;
+                if let Some(e) = self.esv.as_mut() {
+                    if va >= e.va && va < e.va + ESV_WORDS as u32 { e.w[(va - e.va) as usize] = v; }
+                }
+                Ok(())
+            }
             Some(_) => bail!("{} is swapped out (vacant page {}); it cannot be written over teledebug", oct(va), oct(va >> 8)),
             None => bail!("{} is not mapped", oct(va)),
         }
@@ -266,11 +271,6 @@ impl World {
     /// Write changed pages back (code pages stay write-protected and clean:
     /// Pilot re-applies the patch table when it reads them again).
     pub fn flush(&mut self) -> Result<usize> {
-        if self.esv_dirty {
-            let e = self.esv.clone().unwrap();
-            for (k, &w) in e.w.iter().enumerate().skip(SWAP) { self.write(e.va + k as u32, w)?; }
-            self.esv_dirty = false;
-        }
         let mut pages: Vec<u32> = self.cache.iter().filter(|(_, p)| p.dirty).map(|(&k, _)| k).collect();
         pages.sort();
         for p in &pages {
@@ -289,7 +289,7 @@ impl World {
         Ok(pages.len())
     }
 
-    pub fn dirty_pages(&self) -> usize { self.cache.values().filter(|p| p.dirty).count() + self.esv_dirty as usize }
+    pub fn dirty_pages(&self) -> usize { self.cache.values().filter(|p| p.dirty).count() }
 
     // ------------------------------------------------------- processes
 
@@ -444,13 +444,19 @@ impl World {
         Ok(b.entries(mm.entries))
     }
 
-    /// The module's code bytes from its code base (to the recorded
-    /// length, or as far as `want` for packaged code).
-    pub fn code(&mut self, m: &ModInfo, want: usize) -> Result<Vec<u8>> {
+    /// The module's code length in bytes (None: packaged code, not recorded).
+    pub fn code_length(&mut self, m: &ModInfo) -> Result<Option<usize>> {
         let (_, mm) = self.module_bcd(m)?;
-        let n = if mm.code_length == 0 { want.max(512) } else { mm.code_length as usize };
+        Ok((mm.code_length != 0).then_some(mm.code_length as usize))
+    }
+
+    /// Code bytes [from, to) of a module, indexed by pc (bytes before
+    /// `from` are 0); shorter if a page is not mapped.
+    pub fn code(&mut self, m: &ModInfo, from: usize, to: usize) -> Result<Vec<u8>> {
         if m.codebase == 0 { bail!("{} has no code base (not loaded?)", m.name); }
-        self.read_bytes_upto(m.codebase, n)
+        let mut v = vec![0u8; from & !1];
+        v.extend(self.read_bytes_upto(m.codebase + (from / 2) as u32, to.saturating_sub(from & !1))?);
+        Ok(v)
     }
 
     // ------------------------------------------------------- frames
@@ -488,10 +494,9 @@ impl World {
     // ------------------------------------------------------- swap data and resuming
 
     pub fn set_reason(&mut self, r: u16) -> Result<()> {
-        let e = self.esv.as_mut().ok_or_else(|| anyhow!("no external state vector: the world is not in the debugger"))?;
+        let mut e = self.esv.clone().ok_or_else(|| anyhow!("no external state vector: the world is not in the debugger"))?;
         e.set_reason(r);
-        self.esv_dirty = true;
-        Ok(())
+        self.write(e.va + SWAP as u32 + 2, e.w[SWAP + 2])
     }
 
     /// Resume the debuggee with swap reason `r` (proceed, kill, quit).

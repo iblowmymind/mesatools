@@ -17,6 +17,8 @@ pub mod teledebug;
 pub mod tui;
 pub mod world;
 pub mod xns;
+#[cfg(test)]
+mod tests;
 
 use anyhow::{anyhow, bail, Context, Result};
 use cmds::{Reply, Session};
@@ -37,7 +39,6 @@ pub struct SwordArgs {
     /// The world to debug: IMAGE file, nethub[:HOST[:PORT]] or pcap[:DEVICE]
     pub target: String,
     /// A Sword command and its arguments (see `help`)
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
     /// The debuggee's host number (02-60-8C-12-34-56, 0x..., or octal ...B); default: the first that sends a mayday
     #[arg(long)]
@@ -45,8 +46,8 @@ pub struct SwordArgs {
     /// The debuggee's network number (default 0: this network)
     #[arg(long, default_value = "0")]
     pub net: String,
-    /// Our host number on the network
-    #[arg(long, default_value = "02-00-5E-00-5D-05")]
+    /// Our host number on the network (default 02-00-5E-00-5D-05)
+    #[arg(long)]
     pub me: Option<String>,
     /// Seconds to wait for a mayday when no --host is given (a debuggee broadcasts every 30 s)
     #[arg(long, default_value_t = 35)]
@@ -106,9 +107,17 @@ fn open(a: &SwordArgs) -> Result<Opened> {
         let state_guess = a.state.clone().or_else(|| host.map(default_state));
         let saved = state_guess.as_deref().and_then(read_state);
         let first_id = saved.as_ref().and_then(|s| s["exchange_id"].as_u64()).map(|v| v as u32);
-        let mut t = target::RemoteTarget::connect(dev, me, host, netn, Duration::from_secs(a.wait), first_id)?;
+        let last = std::env::temp_dir().join("mesatools-sword-last-host");
+        let mut t = target::RemoteTarget::connect(dev, me, host, netn, Duration::from_secs(a.wait), first_id).map_err(|e| {
+            match std::fs::read_to_string(&last) {
+                // a debuggee stops broadcasting once a debugger has talked to it
+                Ok(h) if host.is_none() => anyhow!("{e:#}\nthe last debuggee was --host {}", h.trim()),
+                _ => e,
+            }
+        })?;
         if a.trace { t.client.trace = Some(Box::new(|s: &str| eprintln!("{s}"))); }
         let peer = t.client.peer.map(|p| p.host).unwrap_or(0);
+        let _ = std::fs::write(&last, xns::fmt_host(peer));
         let state = a.state.clone().unwrap_or_else(|| default_state(peer));
         let saved = if state_guess.as_deref() == Some(state.as_path()) { saved } else { read_state(&state) };
         let mut w = World::new(Box::new(t))?;
