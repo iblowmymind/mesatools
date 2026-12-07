@@ -45,7 +45,7 @@ pub mod calls;
 pub mod flow;
 pub mod flowexp;
 pub mod selection;
-mod pending;
+pub mod constructor;
 
 use super::symtab::*;
 use super::Compiler;
@@ -461,6 +461,7 @@ pub struct State {
     pub stmt: statement::State,
     pub expr: expression::State,
     pub flow: flow::State,
+    pub cons: constructor::State,
 }
 
 impl Compiler {
