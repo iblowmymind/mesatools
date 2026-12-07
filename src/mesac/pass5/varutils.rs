@@ -227,12 +227,11 @@ impl Compiler {
         match var.tag {
             vs::CONST | vs::LINK | vs::LINKUP | vs::CADDR | vs::CODE => return true,
             vs::FADDR => lvl = var.level,
-            vs::LFADDR => {
-                // Mesa tests the (uninitialized) local lvl here; the
-                // evident intent, the component's level, is used.
-                if var.level != LG || self.data.switch('o') { return false }
-                lvl = var.level;
-            }
+            // Mesa tests the local lvl here before setting it
+            // (`IF lvl # lG OR switches['o] THEN RETURN[FALSE]`); in the
+            // Xerox compiler's own output that test always fails, so a long
+            // frame address is never easy to load (it goes to a temp).
+            vs::LFADDR => return false,
             vs::FRAME => {
                 if var.bd != 0 || var.b_size != 0 || !(1..=2).contains(&var.w_size) || (dir == md::STORE && !var.immutable) { return false }
                 lvl = var.level;
