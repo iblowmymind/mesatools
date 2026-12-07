@@ -259,6 +259,7 @@ impl Compiler {
                             // immediately prior chunk was source unless catch
                             if self.own.bb_kind(index) == body::OTHER {
                                 self.own.set_bb_rel_offset(index, offset - body_start);
+                                self.data.rel_offsets_set.push(index);
                             } else if self.own.bb_nesting(index) == body::CATCH {
                                 let ci = self.own.bb_catch_index(index) as usize;
                                 self.p5.oc.catch_entry[ci] = offset as u16;

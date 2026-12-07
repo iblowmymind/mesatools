@@ -154,6 +154,9 @@ pub struct Outcome {
     pub link_count: u32,
     /// Debug printout (tree and symbols), when asked for.
     pub debug: String,
+    /// The Other bodies (by index in the body table) that got no code, so no
+    /// relOffset: the Xerox compiler left theirs unspecified.
+    pub unset_rel_offsets: Vec<u32>,
 }
 
 /// The whole compiler state for one compilation.

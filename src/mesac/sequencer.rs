@@ -77,8 +77,24 @@ impl Compiler {
         out.warnings = self.data.n_warnings;
         out.log = self.log_text();
         out.debug = std::mem::take(&mut self.debug);
+        out.unset_rel_offsets = self.unset_rel_offsets();
         let _ = ec::ABORTED;
         Ok(out)
+    }
+
+    fn unset_rel_offsets(&self) -> Vec<u32> {
+        use super::symtab::{body, SIZE_BODY_CATCH, SIZE_BODY_INNER, SIZE_BODY_OTHER, SIZE_BODY_OUTER};
+        let (mut v, mut i, top) = (Vec::new(), 0, self.own.a.top[super::alloc::BODY]);
+        while i < top {
+            let n = if self.own.bb_kind(i) == body::OTHER {
+                if !self.data.rel_offsets_set.contains(&i) { v.push(i) }
+                SIZE_BODY_OTHER
+            } else {
+                match self.own.bb_nesting(i) { body::CATCH => SIZE_BODY_CATCH, body::INNER => SIZE_BODY_INNER, _ => SIZE_BODY_OUTER }
+            };
+            i += n;
+        }
+        v
     }
 
     /// Debug[PrintTree, PrintSymbols] after a pass.

@@ -190,7 +190,7 @@ pub fn test_one(index: &Index, source: &Path, bcd_path: &Path, work: &Path) -> V
     if let Some(dir) = std::env::var_os("MESAC_KEEP") {
         let _ = std::fs::write(Path::new(&dir).join(bcd_path.file_name().unwrap()), &obj);
     }
-    let d = compare(&obj, &bcd_bytes, &n.module);
+    let d = compare(&obj, &bcd_bytes, &n.module, &out.unset_rel_offsets);
     if d.is_empty() { Verdict::Pass } else { Verdict::Fail(d.join("\n")) }
 }
 
@@ -253,7 +253,19 @@ fn mask_temp_public(ours: &[u16], theirs: &mut [u16], import_ctx: u16) {
 /// set later, so an INLINE body's carry whatever an earlier compilation in
 /// the same session left there.  Take theirs for those fields of our inline
 /// bodies.  Bodies are 9 words (Other), 12 (Outer, Inner) or 13 (Catch).
-fn mask_inline_bodies(ours: &[u16], theirs: &mut [u16]) {
+///
+/// An Other body's relOffset is likewise left unspecified (Pass2, Pass3P and
+/// the copier make it with `relOffset: `) and only OutCode sets it, so a
+/// block that gets no code (inside an INLINE procedure, or dead like
+/// `IF FALSE AND ...`) keeps garbage: take theirs for the Other bodies our
+/// OutCode gave none (`unset`, from the compile's Outcome).
+fn mask_inline_bodies(ours: &[u16], theirs: &mut [u16], unset: &[u32]) {
+    for &b in unset {
+        let i = b as usize + 8;
+        if i < ours.len().min(theirs.len()) && ours[i] & 0x8000 != 0 {
+            theirs[i] = (theirs[i] & 0x8000) | (ours[i] & 0x7FFF);
+        }
+    }
     let mut i = 0;
     while i + 12 <= ours.len().min(theirs.len()) {
         if ours[i + 8] & 0x8000 != 0 { i += 9; continue } // Other
@@ -269,7 +281,7 @@ fn mask_inline_bodies(ours: &[u16], theirs: &mut [u16]) {
 }
 
 /// The differences of our BCD from theirs, by region.
-pub fn compare(ours: &[u8], theirs: &[u8], module: &str) -> Vec<String> {
+pub fn compare(ours: &[u8], theirs: &[u8], module: &str, unset_rel_offsets: &[u32]) -> Vec<String> {
     let mut d = Vec::new();
     let (Some(a), Some(b)) = (parse_bcd(ours), parse_bcd(theirs)) else { return vec!["ours is not a BCD".into()] };
     let hw = bcd::HEADER_WORDS;
@@ -304,7 +316,7 @@ pub fn compare(ours: &[u8], theirs: &[u8], module: &str) -> Vec<String> {
                 };
                 let (x, mut y) = if *name == "ss" { (mask_pad(blk(&sa)), mask_pad(blk(&sb))) } else { (blk(&sa), blk(&sb)) };
                 if *name == "se" { mask_temp_public(&x, &mut y, sa.get(11).copied().unwrap_or(0)) }
-                if *name == "body" { mask_inline_bodies(&x, &mut y) }
+                if *name == "body" { mask_inline_bodies(&x, &mut y, unset_rel_offsets) }
                 if let Some(s) = first_diff(&x, &y, &(0..0)) { d.push(format!("symbols {name}: {s}")) }
             }
         }
@@ -392,7 +404,7 @@ mod tests {
     fn harness_compare_self() {
         let p = Path::new(ARCHIVE).join("AMesa/14.0/Compiler/Private/Pass3.bcd");
         let Ok(b) = std::fs::read(&p) else { return };
-        assert!(compare(&b, &b, "Pass3").is_empty());
+        assert!(compare(&b, &b, "Pass3", &[]).is_empty());
         let n = needs(&b).unwrap();
         assert_eq!(n.module, "Pass3");
         assert!(n.files.iter().any(|(f, _)| f.eq_ignore_ascii_case("Copier.bcd")), "{:?}", n.files.iter().map(|f| &f.0).collect::<Vec<_>>());

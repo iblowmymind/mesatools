@@ -28,6 +28,9 @@ pub struct FgtEntry(pub u16);
 
 #[derive(Clone, Debug, Default)]
 pub struct ComData {
+    /// Other bodies whose relOffset OutCode set (the others keep what the
+    /// Xerox compiler left unspecified; the archive harness masks them).
+    pub rel_offsets_set: Vec<u32>,
     pub type_int: CSEIndex,
     pub type_cardinal: CSEIndex,
     pub type_bool: CSEIndex,
