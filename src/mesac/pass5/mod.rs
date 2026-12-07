@@ -30,6 +30,8 @@ pub mod varbasics;
 pub mod varmove;
 pub mod peepholeu;
 pub mod peepholez;
+pub mod peepholea;
+pub mod peepholeq;
 mod pending;
 
 use super::symtab::*;
