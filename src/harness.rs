@@ -238,6 +238,26 @@ fn mask_temp_public(ours: &[u16], theirs: &mut [u16]) {
     }
 }
 
+/// Pass2's AllocateBody leaves a body's entryIndex, frameSize and (for an
+/// inner one) frameOffset unspecified, and only non-inline bodies get them
+/// set later, so an INLINE body's carry whatever an earlier compilation in
+/// the same session left there.  Take theirs for those fields of our inline
+/// bodies.  Bodies are 9 words (Other), 12 (Outer, Inner) or 13 (Catch).
+fn mask_inline_bodies(ours: &[u16], theirs: &mut [u16]) {
+    let mut i = 0;
+    while i + 12 <= ours.len().min(theirs.len()) {
+        if ours[i + 8] & 0x8000 != 0 { i += 9; continue } // Other
+        let nesting = ours[i + 11] >> 14;
+        let inline = ours[i + 8] & 0x4000 != 0;
+        if inline && ours[i + 5] & 0x8000 == 0 {
+            theirs[i + 7] = ours[i + 7]; // frameSize
+            theirs[i + 10] = (theirs[i + 10] & !0x1FE0) | (ours[i + 10] & 0x1FE0); // entryIndex
+            if nesting == 1 { theirs[i + 11] = (theirs[i + 11] & 0xC000) | (ours[i + 11] & 0x3FFF) } // frameOffset
+        }
+        i += if nesting == 2 { 13 } else { 12 };
+    }
+}
+
 /// The differences of our BCD from theirs, by region.
 pub fn compare(ours: &[u8], theirs: &[u8], module: &str) -> Vec<String> {
     let mut d = Vec::new();
@@ -274,6 +294,7 @@ pub fn compare(ours: &[u8], theirs: &[u8], module: &str) -> Vec<String> {
                 };
                 let (x, mut y) = if *name == "ss" { (mask_pad(blk(&sa)), mask_pad(blk(&sb))) } else { (blk(&sa), blk(&sb)) };
                 if *name == "se" { mask_temp_public(&x, &mut y) }
+                if *name == "body" { mask_inline_bodies(&x, &mut y) }
                 if let Some(s) = first_diff(&x, &y, &(0..0)) { d.push(format!("symbols {name}: {s}")) }
             }
         }
