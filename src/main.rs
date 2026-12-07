@@ -9,6 +9,7 @@ mod compile;
 mod mesac;
 mod config;
 mod disasm;
+mod harness;
 mod info;
 mod keys;
 mod makeboot;
@@ -161,13 +162,28 @@ time and net/host from the processor ID. To reproduce an existing BCD byte for b
         #[arg(long)]
         like: Option<PathBuf>,
     },
-    /// Compile a Mesa source module: pass 1 only (scan, parse, build the tree); no BCD is written yet
+    /// Compile a Mesa source module into a BCD (the Mesa 14 compiler, ported)
     Compile {
         /// The .mesa source
         source: PathBuf,
-        /// Print the parse tree, as the compiler's pass-1 debug switch did
+        /// The output BCD (default: the source name with .bcd)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Directories searched for the BCDs of the DIRECTORY's interfaces
+        #[arg(long)]
+        search: Vec<PathBuf>,
+        /// Compiler switches, as Mesa's /switches: letters a-z, - or ~ negates the next one (e.g. "-w")
+        #[arg(long, allow_hyphen_values = true, default_value = "")]
+        switches: String,
+        /// Print the parse tree after pass 1, as the compiler's pass-1 debug switch did
         #[arg(long)]
         tree: bool,
+        /// Print the tree and the symbols after the passes from N on (the /debug pass)
+        #[arg(long)]
+        debug_pass: Option<u32>,
+        /// Hidden: compile archive sources and compare with their BCDs (a directory or one .mesa); see harness.rs
+        #[arg(long, hide = true)]
+        archive_test: bool,
     },
     /// Teledebug a remote Pilot machine like Sword (not yet implemented)
     Sword { host: String },
@@ -318,6 +334,56 @@ fn run_bind(config: PathBuf, output: Option<PathBuf>, search: Vec<PathBuf>, swit
     Ok(())
 }
 
+/// Parse Mesa compiler switches: letters, each negated by a - or ~ before it.
+fn parse_switches(s: &str) -> Vec<(char, bool)> {
+    let mut out = Vec::new();
+    let mut neg = false;
+    for c in s.chars() {
+        match c {
+            '-' | '~' => neg = !neg,
+            c if c.is_ascii_alphabetic() => { out.push((c.to_ascii_lowercase(), !neg)); neg = false }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn run_compile(source: PathBuf, output: Option<PathBuf>, search: Vec<PathBuf>, switches: String, tree: bool,
+        debug_pass: Option<u32>) -> Result<()> {
+    let text = std::fs::read(&source).with_context(|| format!("reading {}", source.display()))?;
+    if tree {
+        let r = compile::compile(&text, &compile::Options { tree })?;
+        if let Some(t) = &r.tree { print!("{t}"); }
+    }
+    let out_path = output.unwrap_or_else(|| source.with_extension("bcd"));
+    let file_name = |p: &Path| p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let mtime = std::fs::metadata(&source).and_then(|m| m.modified()).map(bind::mesa_time).unwrap_or(0);
+    let mut search = search;
+    if search.is_empty() { search.push(source.parent().map(Path::to_path_buf).unwrap_or_default()) }
+    let opts = mesac::Options {
+        switches: parse_switches(&switches),
+        search,
+        source_name: file_name(&source),
+        object_name: file_name(&out_path),
+        source_version: mesac::symtab::Stamp { net: 0, host: 0, time: mtime },
+        debug_pass,
+        ..Default::default()
+    };
+    let r = mesac::compile(&text, &opts)?;
+    eprint!("{}", r.log);
+    print!("{}", r.debug);
+    let name = source.display();
+    if let Some(obj) = &r.object {
+        std::fs::write(&out_path, obj).with_context(|| format!("writing {}", out_path.display()))?;
+    }
+    if r.errors > 0 {
+        bail!("{name}: {} error(s), {} warning(s)", r.errors, r.warnings);
+    }
+    eprintln!("{name} -- source {} lines, code {} bytes, frame {} words, {} links, {} warning(s) -> {}",
+        r.source_lines, r.object_bytes, r.object_frame_size, r.link_count, r.warnings, out_path.display());
+    Ok(())
+}
+
 fn not_yet(what: &str, why: &str) -> Result<()> {
     bail!("{what} is not implemented yet.\n{why}")
 }
@@ -365,17 +431,13 @@ fn run(cmd: Cmd) -> Result<()> {
             print!("{}", r.report);
             Ok(())
         }
-        Cmd::Compile { source, tree } => {
-            let text = std::fs::read(&source)?;
-            let r = compile::compile(&text, &compile::Options { tree })?;
-            eprint!("{}", r.log);
-            if let Some(t) = &r.tree { print!("{t}"); }
-            let name = source.display();
-            if r.errors > 0 {
-                bail!("{name}: {} error(s) in pass 1", r.errors);
+        Cmd::Compile { source, output, search, switches, tree, debug_pass, archive_test } => {
+            if archive_test {
+                let r = harness::run(&source, &search)?;
+                print!("{r}");
+                return Ok(());
             }
-            eprintln!("{name}: pass 1 complete, {} lines, no errors. Passes 2-5 (semantics, code, symbols, BCD) are not implemented.", r.lines);
-            Ok(())
+            run_compile(source, output, search, switches, tree, debug_pass)
         }
         Cmd::Sword { .. } => not_yet("sword", "See README.md, 'Status'."),
         Cmd::Tip { source, output, opaque, expand } => {

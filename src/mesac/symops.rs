@@ -5,6 +5,8 @@ use super::symtab::*;
 
 /// HashValue of a name.
 pub fn hash_value(s: &[u8]) -> usize {
+    // EnterHashMark's empty name (offset 1 in "  ") reads two blanks, which mask to 0.
+    if s.is_empty() { return 0 }
     let n = s.len() as u16;
     let mask = 0o337u16;
     let v = ((s[0] as u16 & mask).wrapping_mul(0o177)).wrapping_add(s[s.len() - 1] as u16 & mask);
