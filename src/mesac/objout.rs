@@ -660,6 +660,9 @@ mod tests {
         let bytes = std::fs::read(path).ok()?;
         let words: Vec<u16> = bytes.chunks(2).map(|p| ((p[0] as u16) << 8) | *p.get(1).unwrap_or(&0) as u16).collect();
         let bcd = Bcd::parse(&words).unwrap();
+        if bcd.table_compiled() {
+            return None; // the TableCompiler's, not the compiler's
+        }
         let m = &bcd.modules()[0];
         let sg = bcd.segment(m.sseg).unwrap();
         let start = (sg.base as usize - 1) * 256;
