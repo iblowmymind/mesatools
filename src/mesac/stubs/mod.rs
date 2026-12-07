@@ -3,3 +3,4 @@
 //! deleted at merge.
 
 pub mod b;
+pub mod c;

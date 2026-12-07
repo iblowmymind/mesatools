@@ -85,6 +85,13 @@ pub struct ComData {
     pub object_file: String,
     pub object_version: VersionStamp,
     pub object_stamp: Stamp,
+    /// The fixup lists (Fixup.PCHandle, Fixup.JIHandle), in the order pass 5
+    /// made the entries (Mesa keeps a circular list whose head is the newest
+    /// entry; ObjectOut walks it from head.next, the oldest). The PCs are
+    /// byte PCs; a jump-indirect entry is [pc, tableSize].
+    pub code_offset_list: Vec<u32>,
+    pub code_byte_offset_list: Vec<u32>,
+    pub jump_indirect_list: Vec<(u32, u32)>,
     pub global_frame_size: u32,
     pub object_bytes: u32,
     pub catch_bytes: u32,
