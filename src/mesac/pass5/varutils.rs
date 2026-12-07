@@ -408,9 +408,9 @@ impl Compiler {
         match var.tag {
             vs::STACK => {
                 let b = var.bd + bd;
-                let dwd = wd + b / WORD_LENGTH5;
+                let dwd = wd.wrapping_add(b / WORD_LENGTH5) & 0xFFFF;
                 if dwd != 0 {
-                    let nsti = self.p5_stk_above(var.sti, var.wd + dwd, false);
+                    let nsti = self.p5_stk_above(var.sti, var.wd.wrapping_add(dwd) & 0xFFFF, false);
                     var.sti = nsti;
                     var.wd = 0;
                 }
@@ -418,7 +418,7 @@ impl Compiler {
             }
             vs::FRAME => {
                 let b = var.bd + bd;
-                var.wd = var.wd + wd + b / WORD_LENGTH5;
+                var.wd = var.wd.wrapping_add(wd).wrapping_add(b / WORD_LENGTH5) & 0xFFFF; // CARDINAL
                 var.bd = b % WORD_LENGTH5;
             }
             vs::LFADDR => {
@@ -433,12 +433,12 @@ impl Compiler {
             vs::CODE => {
                 var.lti = LT_NULL;
                 let b = var.bd + bd;
-                var.wd = var.wd + wd + b / WORD_LENGTH5;
+                var.wd = var.wd.wrapping_add(wd).wrapping_add(b / WORD_LENGTH5) & 0xFFFF; // CARDINAL
                 var.bd = b % WORD_LENGTH5;
             }
             vs::CONST => {
                 let b = var.bd + bd;
-                match wd + b / WORD_LENGTH5 {
+                match wd.wrapping_add(b / WORD_LENGTH5) & 0xFFFF {
                     0 => {}
                     1 => var.d1 = var.d2,
                     _ => panic!("ModComponent: const"),

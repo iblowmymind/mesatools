@@ -39,6 +39,7 @@ pub mod outcode;
 pub mod driver;
 pub mod statement;
 pub mod expression;
+pub mod address;
 mod pending;
 
 use super::symtab::*;

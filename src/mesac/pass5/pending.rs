@@ -39,9 +39,6 @@ impl Compiler {
     pub fn p5_case_test(&mut self, t: Link, fail_label: LabelCCIndex) { todo!("CaseTest {t:?} {fail_label}") }
     pub fn p5_assign_exp(&mut self, node: TreeIndex) -> Lexeme { todo!("AssignExp {node}") }
     pub fn p5_extract_exp(&mut self, node: TreeIndex) -> Lexeme { todo!("ExtractExp {node}") }
-    pub fn p5_index(&mut self, node: TreeIndex) -> Lexeme { todo!("Index {node}") }
-    pub fn p5_dindex(&mut self, node: TreeIndex) -> Lexeme { todo!("DIndex {node}") }
-    pub fn p5_seq_index(&mut self, node: TreeIndex) -> Lexeme { todo!("SeqIndex {node}") }
     pub fn p5_construct_exp(&mut self, t: Link, node: TreeIndex, options: StoreOptions) -> Lexeme { todo!("ConstructExp {t:?} {node} {options:?}") }
     pub fn p5_construct(&mut self, t: Link, node: TreeIndex, options: StoreOptions) { todo!("Construct {t:?} {node} {options:?}") }
     pub fn p5_row_cons(&mut self, t: Link, node: TreeIndex, options: StoreOptions) -> Lexeme { todo!("RowCons {t:?} {node} {options:?}") }
