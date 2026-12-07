@@ -4,6 +4,10 @@ use super::alloc::{CODE, TREE};
 use super::log::ec;
 use super::{Compiler, Outcome};
 
+/// The creator stamp mesatools writes into its BCDs and symbols (Xerox's
+/// compiler wrote its own version stamp): net 0, host 0, 7 Dec 2026 in Pilot time.
+pub const COMPILER_VERSION: super::symtab::Stamp = super::symtab::Stamp { net: 0, host: 0, time: 3974054400 };
+
 impl Compiler {
     /// Initialize: the tables and the own symbol table.
     fn seq_initialize(&mut self) {
@@ -21,6 +25,7 @@ impl Compiler {
         self.data.source_version = o.source_version;
         self.data.object_file = o.object_name.clone();
         self.data.object_version = if o.object_version == Default::default() { o.source_version } else { o.object_version };
+        self.data.compiler_version = COMPILER_VERSION;
         self.data.switches = default_switches();
         for &(c, v) in &o.switches { if c.is_ascii_lowercase() { self.data.set_switch(c, v) } }
         self.data.n_errors = 0;

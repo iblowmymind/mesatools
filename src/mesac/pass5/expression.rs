@@ -462,7 +462,7 @@ impl Compiler {
                 r = self.p5_o_var_item(v);
             }
         }
-        let (twsize, tbsize, _) = self.p5_var_alignment(r, md::LOAD);
+        let (_, tbsize, twsize) = self.p5_var_alignment(r, md::LOAD); // [bd, bSize, wSize]
         let t_bits = twsize * WORD_LENGTH + tbsize;
         if function_call {
             let (f_addr, f_size) = self.own.fn_field(sei);
@@ -580,7 +580,7 @@ impl Compiler {
     /// SPushLex: forces a lexeme onto the stack.
     fn p5ex_spush_lex(&mut self, l: Lexeme) -> u32 {
         let r = self.p5_var_for_lex(l);
-        let (ws, bs, _) = self.p5_var_alignment(r, md::LOAD);
+        let (_, bs, ws) = self.p5_var_alignment(r, md::LOAD); // [bd, bSize, wSize]
         let w_size = self.p5_words(ws, bs);
         self.p5_load_var(r);
         w_size

@@ -134,6 +134,9 @@ pub struct Options {
     pub object_version: symtab::Stamp,
     /// Print the tree and symbols after the given pass (the /debug pass), if any.
     pub debug_pass: Option<u32>,
+    /// Text written into the BCD right after its header, as Xerox's own builds
+    /// did with a copyright notice (CR, notice, CR); padded to a whole word.
+    pub header_text: Vec<u8>,
 }
 
 /// The result of a compilation.

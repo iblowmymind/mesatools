@@ -583,6 +583,17 @@ impl Compiler {
         self.p4.bcd_offset = self.read_bcd_offset();
         let h = self.p4.bcd_header.clone();
         self.append_bcd_words(&h);
+        // a header text (copyright notice) sits between the header and the
+        // segment table; nothing points at it
+        if !self.opts.header_text.is_empty() {
+            let t = self.opts.header_text.clone();
+            let w: Vec<u16> = t.chunks(2).map(|c| u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)])).collect();
+            self.append_bcd_words(&w);
+            // the builds that wrote one left the empty tables' offsets at its length
+            for k in [hdr::CT_OFFSET, hdr::SP_OFFSET, hdr::FP_OFFSET, hdr::AT_OFFSET, hdr::AP_OFFSET] {
+                self.p4b_set_hdr(k, w.len() as u32);
+            }
+        }
         self.data.fixup_loc = self.read_bcd_index();
         let sg_offset = self.read_bcd_offset();
         self.p4b_set_hdr(hdr::SG_OFFSET, sg_offset);

@@ -81,6 +81,8 @@ pub struct Needs {
     /// (file name, version) of each interface.
     pub files: Vec<(String, Stamp)>,
     pub switches: Vec<(char, bool)>,
+    /// The text between the BCD header and its segment table, if any.
+    pub header_text: Vec<u8>,
 }
 
 pub fn needs(bcd_bytes: &[u8]) -> Result<Needs> {
@@ -116,11 +118,14 @@ pub fn needs(bcd_bytes: &[u8]) -> Result<Needs> {
         switches.push(('b', flags.contains(&"boundsChecks")));
         switches.push(('n', flags.contains(&"nilChecks")));
         switches.push(('j', flags.contains(&"crossJumped")));
-        // Pass4B: initial = ~/s; spare = OldMesaModule under /o, else NewMesaModule (bit 12)
-        switches.push(('s', !flags.contains(&"initial")));
-        switches.push(('o', m.flags & 0x0008 == 0));
     }
-    Ok(Needs { module, source, object: stamp(b.version()), files, switches })
+    // Pass4B: initial = ~/s; spare = OldMesaModule under /o, else NewMesaModule (bit 12)
+    switches.push(('s', !flags.contains(&"initial")));
+    switches.push(('o', m.flags & 0x0008 == 0));
+    // a copyright notice between the header and the segment table
+    let (sg, _) = b.table(bcd::T::Sg);
+    let header_text = bcd_bytes.get(bcd::HEADER_WORDS * 2..(sg as usize * 2).max(bcd::HEADER_WORDS * 2)).unwrap_or(&[]).to_vec();
+    Ok(Needs { module, source, object: stamp(b.version()), files, switches, header_text })
 }
 
 /// Make `dir` a directory of links to the interfaces, named as the compiler
@@ -163,6 +168,7 @@ pub fn test_one(index: &Index, source: &Path, bcd_path: &Path, work: &Path) -> V
         object_name: bcd_path.file_name().unwrap().to_string_lossy().into_owned(),
         source_version: n.source.1,
         object_version: n.object,
+        header_text: n.header_text.clone(),
         ..Default::default()
     };
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::mesac::compile(&text, &opts)));
@@ -176,6 +182,10 @@ pub fn test_one(index: &Index, source: &Path, bcd_path: &Path, work: &Path) -> V
         let first = out.log.lines().find(|l| !l.trim().is_empty()).unwrap_or("").to_string();
         return Verdict::Errors(format!("{} error(s): {first}", out.errors))
     };
+    // MESAC_KEEP=DIR keeps our BCD there, for a closer look at a difference
+    if let Some(dir) = std::env::var_os("MESAC_KEEP") {
+        let _ = std::fs::write(Path::new(&dir).join(bcd_path.file_name().unwrap()), &obj);
+    }
     let d = compare(&obj, &bcd_bytes, &n.module);
     if d.is_empty() { Verdict::Pass } else { Verdict::Fail(d.join("\n")) }
 }

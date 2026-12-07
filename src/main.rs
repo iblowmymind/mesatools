@@ -183,6 +183,10 @@ time and net/host from the processor ID. To reproduce an existing BCD byte for b
         /// Print the tree and the symbols after the passes from N on (the /debug pass)
         #[arg(long)]
         debug_pass: Option<u32>,
+        /// A text file written into the BCD right after its header, as Xerox's builds did with a
+        /// copyright notice (line ends become CRs)
+        #[arg(long)]
+        header_text: Option<PathBuf>,
         /// Hidden: compile archive sources and compare with their BCDs (a directory or one .mesa); see harness.rs
         #[arg(long, hide = true)]
         archive_test: bool,
@@ -381,8 +385,13 @@ fn parse_switches(s: &str) -> Vec<(char, bool)> {
 }
 
 fn run_compile(source: PathBuf, output: Option<PathBuf>, search: Vec<PathBuf>, switches: String, tree: bool,
-        debug_pass: Option<u32>) -> Result<()> {
+        debug_pass: Option<u32>, header_text: Option<PathBuf>) -> Result<()> {
     let text = std::fs::read(&source).with_context(|| format!("reading {}", source.display()))?;
+    let header_text = match header_text {
+        Some(p) => std::fs::read(&p).with_context(|| format!("reading {}", p.display()))?
+            .into_iter().map(|c| if c == b'\n' { b'\r' } else { c }).collect(),
+        None => Vec::new(),
+    };
     if tree {
         let r = compile::compile(&text, &compile::Options { tree })?;
         if let Some(t) = &r.tree { print!("{t}"); }
@@ -399,6 +408,7 @@ fn run_compile(source: PathBuf, output: Option<PathBuf>, search: Vec<PathBuf>, s
         object_name: file_name(&out_path),
         source_version: mesac::symtab::Stamp { net: 0, host: 0, time: mtime },
         debug_pass,
+        header_text,
         ..Default::default()
     };
     let r = mesac::compile(&text, &opts)?;
@@ -463,13 +473,13 @@ fn run(cmd: Cmd) -> Result<()> {
             print!("{}", r.report);
             Ok(())
         }
-        Cmd::Compile { source, output, search, switches, tree, debug_pass, archive_test } => {
+        Cmd::Compile { source, output, search, switches, tree, debug_pass, header_text, archive_test } => {
             if archive_test {
                 let r = harness::run(&source, &search)?;
                 print!("{r}");
                 return Ok(());
             }
-            run_compile(source, output, search, switches, tree, debug_pass)
+            run_compile(source, output, search, switches, tree, debug_pass, header_text)
         }
         Cmd::Sword(a) => sword::run(a),
         Cmd::Tip { source, output, opaque, expand } => {
