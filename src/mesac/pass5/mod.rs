@@ -42,6 +42,7 @@ pub mod expression;
 pub mod address;
 pub mod store;
 pub mod calls;
+pub mod flow;
 mod pending;
 
 use super::symtab::*;
@@ -457,6 +458,7 @@ pub struct State {
     pub drv: driver::State,
     pub stmt: statement::State,
     pub expr: expression::State,
+    pub flow: flow::State,
 }
 
 impl Compiler {
