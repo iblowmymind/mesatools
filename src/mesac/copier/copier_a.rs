@@ -10,6 +10,10 @@ use super::{SEToken, MEMO_CACHE_SIZE, NULL_SE_TOKEN, TYPE_CACHE_SIZE};
 /// Symbols.StandardContext.
 fn standard_context(ctx: CTXIndex) -> bool { (CTX_NULL + SIZE_CTX_SIMPLE..=CTX_NULL + 6 * SIZE_CTX_SIMPLE).contains(&ctx) }
 
+/// An SEIndex is 14 bits: once the table passes that the indices no longer
+/// fit, so the table is full (Alloc.Failure).
+fn se_overflow(t: &SymTab) { if t.a.top(super::super::alloc::SE) > 0x4000 { panic!("Alloc.Failure[seType]") } }
+
 /// SymbolCopierA.TypeHash (a CARDINAL product, modulo 2^16).
 fn type_hash(mdi: MDIndex, i_sei: SEIndex) -> usize { ((mdi.wrapping_mul(i_sei)) & 0xFFFF) as usize % TYPE_CACHE_SIZE as usize }
 
@@ -535,6 +539,7 @@ impl Compiler {
 
     pub(super) fn sca_copy_ctx_se(&mut self, i_sei: ISEIndex, hti: HTIndex, ctx: CTXIndex, mdi: MDIndex) -> ISEIndex {
         let sei = self.own.make_ctx_se(hti, ctx);
+        se_overflow(&self.own);
         self.sca_copy_ctx_se_info(sei, i_sei, mdi);
         sei
     }
@@ -808,6 +813,7 @@ impl Compiler {
             }
             t => panic!("Copier.CopyNonCtxSe: type class {t}"),
         }
+        se_overflow(&self.own);
         self.own.set_se_mark3(sei, true); self.own.set_se_mark4(sei, true);
         sei
     }
@@ -817,6 +823,7 @@ impl Compiler {
         if !(ih.se_is_cons(i_sei) && ih.cons_tag(i_sei) == tc::TRANSFER) { panic!("Copier.CopyBodyType") }
         let (mode, safe, type_in, type_out) = (ih.xfer_mode_of(i_sei), ih.xfer_safe(i_sei), ih.xfer_type_in(i_sei), ih.xfer_type_out(i_sei));
         let sei = self.own.make_non_ctx_se(SIZE_TRANSFER);
+        se_overflow(&self.own);
         let a1 = self.sca_copy_args(type_in, mdi, true);
         let a2 = self.sca_copy_args(type_out, mdi, true);
         let o = &mut self.own;
@@ -833,6 +840,7 @@ impl Compiler {
         if !is_record { return self.sca_copy_non_ctx_se(iarg_sei, mdi) }
         let i_ctx = self.ih().rec_field_ctx(iarg_sei);
         let arg_sei = self.own.make_non_ctx_se(SIZE_RECORD_NOT_LINKED);
+        se_overflow(&self.own);
         let ctx = if !mapped { let l = self.ih().ctx_level(i_ctx); self.own.new_ctx(l) }
             else {
                 let t_ctx = self.copier_map_ctx(mdi, i_ctx);
@@ -843,6 +851,7 @@ impl Compiler {
         if self.own.ctx_se_list(ctx) == ISE_NULL {
             let n = self.ih().ctx_entries(i_ctx);
             let mut se_chain = self.own.make_se_chain(ctx, n, false);
+            se_overflow(&self.own);
             self.own.set_ctx_se_list(ctx, se_chain);
             let mut i_sei = self.ih().ctx_se_list(i_ctx);
             while i_sei != ISE_NULL {
@@ -873,6 +882,7 @@ impl Compiler {
         if full || (i_sei != SE_NULL && { let ih = self.ih(); ih.se_is_cons(ih.id_type(i_sei)) }) {
             let n = self.ih().ctx_entries(i_ctx);
             let mut se_chain = self.own.make_se_chain(ctx, n, false);
+            se_overflow(&self.own);
             self.own.set_ctx_se_list(ctx, se_chain);
             self.own.set_ctx_closed(ctx, true); self.own.set_ctx_reset(ctx, true);
             while i_sei != SE_NULL {

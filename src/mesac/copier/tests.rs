@@ -81,11 +81,11 @@ fn copier_load_archive() {
 /// Passes 1 and 2 over `src`, then what Pass3B does with the directory:
 /// enter each file, open it, and fill each directory entry from it. Returns
 /// the compiler and each entry with its (included) context.
-pub(crate) fn included(src: &[u8], search: Vec<PathBuf>) -> (crate::mesac::Compiler, Vec<(ISEIndex, CTXIndex)>) {
+pub(crate) fn included(src: &[u8], search: Vec<PathBuf>) -> Option<(crate::mesac::Compiler, Vec<(ISEIndex, CTXIndex)>)> {
     use crate::mesac::symtab::*;
     let mut c = crate::mesac::adapter::tests::prefilled(src);
     c.opts.search = search;
-    assert!(c.p1_unit().unwrap() && c.data.n_errors == 0, "parse errors");
+    if !c.p1_unit().unwrap() || c.data.n_errors != 0 { return None }
     let root = c.own.pop_tree();
     c.own.tree_reset();
     let root = c.p2_unit(root);
@@ -123,7 +123,7 @@ pub(crate) fn included(src: &[u8], search: Vec<PathBuf>) -> (crate::mesac::Compi
             else { CTX_NULL };
         out.push((sei, ctx));
     }
-    (c, out)
+    Some((c, out))
 }
 
 #[test]
@@ -131,7 +131,7 @@ fn copier_environment() {
     let dir = PathBuf::from(format!("{ARCHIVE}/APilot/15.0.1/Mesa/Public"));
     if !dir.join("Environment.bcd").exists() { return }
     let src = b"DIRECTORY Environment USING [Byte, Block], Inline;\nTest: PROGRAM = {b: Environment.Byte;}.\n";
-    let (mut c, items) = included(src, vec![dir]);
+    let (mut c, items) = included(src, vec![dir]).unwrap();
     assert_eq!(c.data.n_errors, 0, "{}", c.log_text());
     for &(sei, ctx) in &items {
         assert_ne!(ctx, CTX_NULL, "{}", String::from_utf8_lossy(&c.own.ht_bytes(c.own.id_hash(sei))));
@@ -154,4 +154,55 @@ fn copier_environment() {
     let t = std::mem::take(&mut c.debug);
     if std::env::var("SHOW").is_ok() { eprintln!("{t}") }
     assert!(t.contains("Byte"));
+}
+
+/// The directories of archive sources, each with the interface versions its
+/// BCD names: every directory entry is filled and its context completed.
+#[test]
+#[ignore]
+fn copier_archive_directories() {
+    use crate::harness::{needs, search_dir, sources, Index};
+    let dir = std::env::var("MESA_DIR").unwrap_or_else(|_| format!("{ARCHIVE}/AMesa/14.0"));
+    let index = Index::build(Path::new(ARCHIVE));
+    let work = std::env::temp_dir().join(format!("mesac-copier-test-{}", std::process::id()));
+    let hook = std::panic::take_hook();
+    if std::env::var("TRACE").is_err() { std::panic::set_hook(Box::new(|_| {})) }
+    let (mut ok, mut errors, mut panics, mut skipped, mut entries, mut full) = (0, 0, 0, 0, 0usize, 0);
+    for (src, bcd) in sources(Path::new(&dir)) {
+        let Some(bcd) = bcd else { skipped += 1; continue };
+        let Ok(n) = needs(&std::fs::read(&bcd).unwrap()) else { skipped += 1; continue };
+        let _ = std::fs::remove_dir_all(&work);
+        if !search_dir(&index, &n.files, &work).unwrap().is_empty() { skipped += 1; continue }
+        let text = std::fs::read(&src).unwrap();
+        if std::env::var("TRACE").is_ok() { eprintln!("{}", src.display()) }
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (mut c, items) = included(&text, vec![work.clone()])?;
+            let mut k = 0;
+            for &(_, ctx) in &items {
+                if ctx != CTX_NULL && c.own.ctx_tag(ctx) == ctx_tag::INCLUDED {
+                    c.copier_complete_context(ctx, closure::FULL);
+                    k += c.own.ctx_entries(ctx) as usize;
+                }
+            }
+            c.copier_copier_reset();
+            c.print_symbols(true);
+            Some((c.data.n_errors, c.log_text(), k))
+        }));
+        match r {
+            Ok(Some((0, _, k))) => { ok += 1; entries += k }
+            Ok(Some((_, log, _))) => { errors += 1; if errors <= 10 { eprintln!("{}: {}", src.display(), log.lines().take(3).collect::<Vec<_>>().join(" | ")) } }
+            Ok(None) => skipped += 1,
+            Err(p) => {
+                let m = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+                // copying every interface whole can fill the table, as Mesa's would
+                if m.starts_with("Alloc.Failure") { full += 1; continue }
+                panics += 1;
+                if panics <= 20 { eprintln!("{}: PANIC {m}", src.display()) }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&work);
+    std::panic::set_hook(hook);
+    eprintln!("{ok} ok ({entries} entries copied), {errors} with errors, {panics} panicked, {full} filled the table, {skipped} skipped");
+    assert_eq!(panics, 0);
 }
