@@ -88,6 +88,9 @@ pub fn needs(bcd_bytes: &[u8]) -> Result<Needs> {
     if b.n_configs() != 0 || b.n_modules() != 1 { bail!("not a single-module BCD") }
     let m = b.modules().into_iter().next().context("no module")?;
     let module = b.name(m.name);
+    let flags = m.flag_names();
+    // the TableCompiler's output lists no DIRECTORY
+    if flags.contains(&"tableCompiled") { bail!("made by the TableCompiler") }
     let src = b.file(b.source_file()).context("no source file entry")?;
     let source = (b.name(src.name), stamp(src.version));
     let mut files: Vec<(String, Stamp)> = Vec::new();
@@ -99,16 +102,15 @@ pub fn needs(bcd_bytes: &[u8]) -> Result<Needs> {
         if f.off == b.source_file() { continue }
         add(b.name(f.name), stamp(f.version));
     }
-    if let Some((_, words)) = read_symbol_segment(bcd_bytes, module.as_bytes()) {
-        let st = symtab_from_segment(&words);
-        let mut mdi = SIZE_MD; // skip OwnMdi
-        while mdi < st.md_limit {
-            let name = String::from_utf8_lossy(&st.ht_bytes(st.md_file_id(mdi))).into_owned();
-            add(name, st.md_stamp(mdi));
-            mdi += SIZE_MD;
-        }
+    // without symbols (a TableCompiler module, say) the DIRECTORY is unknown
+    let (_, words) = read_symbol_segment(bcd_bytes, module.as_bytes()).context("no symbol segment")?;
+    let st = symtab_from_segment(&words);
+    let mut mdi = SIZE_MD; // skip OwnMdi
+    while mdi < st.md_limit {
+        let name = String::from_utf8_lossy(&st.ht_bytes(st.md_file_id(mdi))).into_owned();
+        add(name, st.md_stamp(mdi));
+        mdi += SIZE_MD;
     }
-    let flags = m.flag_names();
     let mut switches = Vec::new();
     if !b.definitions() {
         switches.push(('b', flags.contains(&"boundsChecks")));
