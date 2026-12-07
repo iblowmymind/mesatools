@@ -1,0 +1,169 @@
+//! The Mesa 14 compiler, passes 2 to 5, ported from the Xerox sources.
+//!
+//! Pass 1 (scanner and parser) is in `crate::compile`; `adapter` moves its
+//! result into the tables here. Every Mesa module becomes an `impl Compiler`
+//! block, and the tables keep their original word layouts (see `symtab`), so
+//! the symbol segment and BCD written at the end are the ones the original
+//! compiler wrote.
+//!
+//! # Conventions (all modules follow these)
+//!
+//! * The compiler's own symbol table is `self.own` (dataPtr.ownSymbols, the
+//!   `syms`/`h` of most modules); ComData is `self.data`.
+//! * SymbolOps, LiteralOps and TreeOps procedures that take no callback are
+//!   `SymTab` methods named in snake case: `self.own.under_type(t)`,
+//!   `self.own.push_node(nn::APPLY, 2)`, `self.own.lit_find(v)`. Those that
+//!   take a Scan, Map or Test are `Compiler` methods (`self.scan_list(t, &mut
+//!   |c, t| c.p3_foo(t))`), see `treeops`.
+//! * A Mesa procedure exported from an interface becomes a `Compiler` method
+//!   named `<prefix>_<snake_case name>`, with the prefix of its interface:
+//!   CLog `log_`, Copier `copier_`, Types `types_`, SymLiteralOps `symlit_`,
+//!   P3/P3S/P3POps `p3_`, P4 `p4_`, everything of pass 5 (P5, P5S, P5U, P5L,
+//!   P5F, CodeDefs, Stack, PeepholeDefs, Counting, OpTableDefs) `p5_`, and
+//!   CompilerUtil keeps the names below (`p2_unit`, `table_out`, ...). A
+//!   private procedure gets its module's prefix instead (Pass3D `p3d_`,
+//!   Pass4Xa `p4xa_`, VarMove `p5vm_`, ...).
+//! * Module variables live in the `State` struct of the pass's module
+//!   (`self.p3`, `self.p4`, `self.p5`, ...).
+//! * Types: CARDINAL, NAT, indexes and WORD/UNSPECIFIED values are `u32`
+//!   (kept to 16 bits when stored), INTEGER is `i32`, LONG CARDINAL is `u32`,
+//!   LONG INTEGER `i32`, BOOLEAN `bool`, Tree.Link `Link`, NodeName `u32`
+//!   (constants in `symtab::nn`), enumerations `u32` constants in a module.
+//! * A SIGNAL that is caught and RESUMEd becomes a returned flag (see
+//!   `SymTab::fill_ctx_se`) or a field the handler sets; an ERROR that is
+//!   never caught is a `panic!`.
+//! * Records written with omitted fields are zeroed first, then filled.
+
+pub mod alloc;
+pub mod symtab;
+pub mod treeops;
+pub mod litops;
+pub mod symops;
+pub mod symext;
+pub mod comdata;
+pub mod symlit;
+pub mod sequencer;
+// Agent-owned modules.
+pub mod log;
+pub mod prefill;
+pub mod adapter;
+pub mod types;
+pub mod copier;
+pub mod pass2;
+pub mod pass3;
+pub mod pass4;
+pub mod objout;
+pub mod ieee;
+pub mod pass5;
+
+#[allow(unused_imports)]
+pub use symtab::{nn, Link, L, SymTab};
+#[allow(unused_imports)]
+pub use treeops::H;
+
+/// The object file as it is written: a byte stream with a position, like
+/// the Pilot Stream the compiler wrote through (GetIndex/SetIndex/PutWord/
+/// PutBlock). Words are big-endian, as on the D-machines.
+#[derive(Clone, Debug, Default)]
+pub struct ObjStream {
+    pub bytes: Vec<u8>,
+    pub pos: usize,
+}
+
+impl ObjStream {
+    pub fn get_index(&self) -> u32 { self.pos as u32 }
+    pub fn set_index(&mut self, i: u32) {
+        self.pos = i as usize;
+        if self.bytes.len() < self.pos { self.bytes.resize(self.pos, 0) }
+    }
+    pub fn put_byte(&mut self, b: u8) {
+        if self.pos < self.bytes.len() { self.bytes[self.pos] = b } else { self.bytes.push(b) }
+        self.pos += 1;
+    }
+    pub fn put_word(&mut self, w: u16) { self.put_byte((w >> 8) as u8); self.put_byte(w as u8) }
+    pub fn put_words(&mut self, ws: &[u16]) { for &w in ws { self.put_word(w) } }
+    pub fn put_bytes(&mut self, bs: &[u8]) { for &b in bs { self.put_byte(b) } }
+    pub fn len(&self) -> u32 { self.bytes.len() as u32 }
+    /// The word at byte index `i` (for rereading what was written).
+    pub fn word_at(&self, i: u32) -> u16 {
+        let i = i as usize;
+        ((self.bytes.get(i).copied().unwrap_or(0) as u16) << 8) | self.bytes.get(i + 1).copied().unwrap_or(0) as u16
+    }
+}
+
+/// What `compile` is asked to do.
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    /// Compiler switches ('a'..'z'), as Mesa's /switches; `None` keeps the default.
+    pub switches: Vec<(char, bool)>,
+    /// Directories searched for the BCDs of DIRECTORY entries.
+    pub search: Vec<std::path::PathBuf>,
+    /// File map entries: interface name -> file name.
+    pub file_map: Vec<(String, String)>,
+    /// The source file's name (as recorded in the symbols, e.g. "Foo.mesa").
+    pub source_name: String,
+    /// The object file's name (e.g. "Foo.bcd").
+    pub object_name: String,
+    /// The source version stamp (net, host, time in Pilot seconds).
+    pub source_version: symtab::Stamp,
+    /// The object version stamp; zero means derive one from the source stamp.
+    pub object_version: symtab::Stamp,
+    /// Print the tree and symbols after the given pass (the /debug pass), if any.
+    pub debug_pass: Option<u32>,
+}
+
+/// The result of a compilation.
+#[derive(Clone, Debug, Default)]
+pub struct Outcome {
+    /// The compiler log (errors and warnings), as the Mesa compiler wrote it.
+    pub log: String,
+    pub errors: u32,
+    pub warnings: u32,
+    pub source_lines: u32,
+    /// The object file (BCD with code and symbols), when there were no errors.
+    pub object: Option<Vec<u8>>,
+    pub object_bytes: u32,
+    pub object_frame_size: u32,
+    pub link_count: u32,
+    /// Debug printout (tree and symbols), when asked for.
+    pub debug: String,
+}
+
+/// The whole compiler state for one compilation.
+pub struct Compiler {
+    pub own: SymTab,
+    /// Symbol tables read from other modules' BCDs (Copier).
+    pub ext: Vec<Option<SymTab>>,
+    pub data: comdata::ComData,
+    pub opts: Options,
+    /// The source text.
+    pub source: Vec<u8>,
+    /// The object file being written.
+    pub obj: ObjStream,
+    /// Debug printout.
+    pub debug: String,
+    pub log: log::State,
+    pub copier: copier::State,
+    pub p2: pass2::State,
+    pub p3: pass3::State,
+    pub p4: pass4::State,
+    pub objout: objout::State,
+    pub p5: pass5::State,
+}
+
+impl Compiler {
+    pub fn new(source: Vec<u8>, opts: Options) -> Compiler {
+        Compiler {
+            own: SymTab::default(), ext: Vec::new(), data: comdata::ComData::default(), opts, source,
+            obj: ObjStream::default(), debug: String::new(),
+            log: Default::default(), copier: Default::default(), p2: Default::default(), p3: Default::default(),
+            p4: Default::default(), objout: Default::default(), p5: Default::default(),
+        }
+    }
+}
+
+/// Compile one Mesa source module.
+pub fn compile(source: &[u8], opts: &Options) -> anyhow::Result<Outcome> {
+    let mut c = Compiler::new(source.to_vec(), opts.clone());
+    c.compile_action()
+}

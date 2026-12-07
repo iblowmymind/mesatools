@@ -6,6 +6,7 @@ mod bind;
 mod boot;
 mod bootparm;
 mod compile;
+mod mesac;
 mod config;
 mod disasm;
 mod info;
