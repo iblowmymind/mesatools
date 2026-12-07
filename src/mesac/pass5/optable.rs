@@ -598,6 +598,13 @@ pub mod esc {
     pub const aCCOPR: u32 = 0o207;
     pub const aFPOPR: u32 = 0o210;
     pub const aSTARTIO: u32 = 0o211;
+    pub const bRC: u32 = 0o33;
+    pub const bROB: u32 = 0o36;
+    pub const bWOB: u32 = 0o37;
+    pub const bDSK: u32 = 0o40;
+    pub const bXE: u32 = 0o41;
+    pub const bXF: u32 = 0o42;
+    pub const bLSK: u32 = 0o43;
 }
 /// OpTable.OpParms: [push, pop, length] of each machine opcode.
 pub const OP_PARMS: [(u8, u8, u8); 256] = [

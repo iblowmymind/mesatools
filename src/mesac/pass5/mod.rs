@@ -16,7 +16,7 @@
 //! Naming: P5.Module (Driver) is `p5drv_module`, because `p5_module` is
 //! Code.P5module, the entry the sequencer calls.
 
-#![allow(dead_code, unused_variables, unused_mut, unused_imports, unused_assignments, non_snake_case, clippy::all)]
+#![allow(dead_code, unused_variables, unused_mut, unused_imports, unused_assignments, non_snake_case, non_upper_case_globals, clippy::all)]
 
 pub mod optable;
 pub mod opparams;
@@ -28,6 +28,8 @@ pub mod counting;
 pub mod varutils;
 pub mod varbasics;
 pub mod varmove;
+pub mod peepholeu;
+pub mod peepholez;
 mod pending;
 
 use super::symtab::*;
@@ -408,6 +410,7 @@ pub struct State {
     pub stk: stackimpl::State,
     pub tmp: temp::State,
     pub vu: varutils::State,
+    pub peep: peepholeu::State,
 }
 
 impl Compiler {
