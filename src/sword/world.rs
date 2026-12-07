@@ -170,6 +170,8 @@ impl World {
             self.notes.push(format!("external state vector at {} has version {} (expected {:?})", oct(va), w[0], ESV_VERSIONS));
         }
         self.esv = Some(Esv { va, w });
+        // a log read before the ESV was known is empty: read it again when needed
+        self.maplog = None;
         Ok(())
     }
 
@@ -181,7 +183,7 @@ impl World {
         if !self.cache.contains_key(&p) {
             let cp = match self.t.fetch(p)? {
                 Some((fl, data)) => CPage { flags: fl, data: Some(data), dirty: false },
-                None => match self.from_backing(p)? {
+                None => match self.backing_page(p)? {
                     Some(data) => CPage { flags: flags::VACANT, data: Some(data), dirty: false },
                     None => CPage { flags: flags::VACANT, data: None, dirty: false },
                 },
@@ -192,9 +194,14 @@ impl World {
     }
 
     /// A vacant page from the backing store, through Pilot's map log.
-    fn from_backing(&mut self, p: u32) -> Result<Option<Vec<u16>>> {
+    fn backing_page(&mut self, p: u32) -> Result<Option<Vec<u16>>> {
         if !self.t.live() { return Ok(None); }
-        if self.maplog.is_none() { self.maplog = Some(self.read_map_log().unwrap_or_default()); }
+        if self.maplog.is_none() {
+            // Reading the log goes through page() too, and the log's own pages
+            // may be vacant: read_map_log keeps self.maplog to what it has so far.
+            self.maplog = Some(Vec::new());
+            if let Err(e) = self.read_map_log() { self.notes.push(format!("map log: {e:#}")); }
+        }
         let entry = self.maplog.as_ref().unwrap().iter().rev().find(|e| {
             let (page, count, kind) = (long(e[0], e[1]), bits(e[2], 0, 11) as u32, bits(e[2], 14, 15));
             count > 0 && kind == 1 && p >= page && p < page + count
@@ -205,21 +212,28 @@ impl World {
         }
     }
 
-    fn read_map_log(&mut self) -> Result<Vec<[u16; 7]>> {
-        let Some(root) = self.esv.as_ref().map(|e| e.map_log()).filter(|&r| r != 0) else { return Ok(vec![]) };
+    /// Pilot's map log (VMMapLog.Descriptor: version, self: the entry that
+    /// maps the log itself, writer, reader, limit; then a ring of 7-word
+    /// entries).  Vacant log pages come from the disk through `self`, so the
+    /// log is built up in self.maplog as it is read: first `self`, then each
+    /// entry.
+    fn read_map_log(&mut self) -> Result<()> {
+        let Some(root) = self.esv.as_ref().map(|e| e.map_log()).filter(|&r| r != 0) else { return Ok(()) };
         let d = self.read_words(root, 11)?;
-        if d[0] != MAPLOG_VERSION { bail!("map log version {}", d[0]); }
+        if d[0] != MAPLOG_VERSION { bail!("version {} (expected {MAPLOG_VERSION})", d[0]); }
         let base = long(d[1], d[2]) * PAGE_WORDS as u32;
         let (writer, limit) = (d[8] as u32, d[10] as u32);
-        let mut v = vec![[d[1], d[2], d[3], d[4], d[5], d[6], d[7]]];
+        self.maplog = Some(vec![[d[1], d[2], d[3], d[4], d[5], d[6], d[7]]]);
         let mut r = 0u32;
-        while r != writer && v.len() < 20000 {
+        let mut n = 0;
+        while r != writer && n < 20000 {
             let e = self.read_words(base + r, 7)?;
-            v.push([e[0], e[1], e[2], e[3], e[4], e[5], e[6]]);
+            self.maplog.as_mut().unwrap().push([e[0], e[1], e[2], e[3], e[4], e[5], e[6]]);
+            n += 1;
             r += 7;
             if r >= limit { r = 0; }
         }
-        Ok(v)
+        Ok(())
     }
 
     pub fn try_read(&mut self, va: u32) -> Result<Option<u16>> {
@@ -680,6 +694,30 @@ mod tests {
         assert_eq!(p[&0x200].0, flags::WRITE_PROTECTED);
         assert_eq!(p[&0x200].1[0], 8);
         assert_eq!(p[&0x102].1[30] & 0x1F, reason::PROCEED);
+    }
+
+    /// A map log whose own pages are vacant, as at boot switch 2 (MP 0915
+    /// before PilotClient.Run): reading a vacant page asks the log, and the
+    /// log's pages come from the disk through the log's `self` entry, not
+    /// through the log again (that recursed until the stack overflowed).
+    #[test]
+    fn vacant_map_log() {
+        let pages: Pages = Arc::new(Mutex::new(HashMap::new()));
+        let put = |p: u32, f: &dyn Fn(&mut Vec<u16>)| { let mut d = vec![0u16; 256]; f(&mut d); pages.lock().unwrap().insert(p, (flags::CLEAN, d)); };
+        put(0x100, &|d| { d[3] = 0x0200; d[4] = 1; });                       // PDA: ESV at 10200
+        put(0x102, &|d| { d[0] = 1055; d[5] = 0x0300; d[6] = 1; d[13] = 3; }); // map log at 10300
+        // the log's root is vacant too: nothing can be read from the disk
+        let mut w = World::new(Box::new(Mock { pages: pages.clone(), disk: vec![] })).unwrap();
+        assert!(w.read(0x50110).is_err());
+        assert_eq!(w.read(0x10200).unwrap(), 1055);
+        // root at 10300; its entries live in page 104 (vacant), on disk page 2000
+        put(0x103, &|d| { d[0] = MAPLOG_VERSION; d[1] = 0x104; d[3] = 1 << 4 | 1; d[5] = 2000; d[8] = 7; d[10] = 70; });
+        let mut log = vec![0u16; 256];
+        (log[0], log[2], log[4]) = (0x500, 2 << 4 | 1, 1000);                 // pages 500, 501 on disk 1000, 1001
+        let mock = Mock { pages: pages.clone(), disk: vec![(2000, log), (1001, vec![0o777; 256])] };
+        let mut w = World::new(Box::new(mock)).unwrap();
+        assert_eq!(w.read(0x50110).unwrap(), 0o777);
+        assert!(w.read(0x60000).is_err());
     }
 
     #[test]
