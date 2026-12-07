@@ -44,6 +44,7 @@ pub mod store;
 pub mod calls;
 pub mod flow;
 pub mod flowexp;
+pub mod selection;
 mod pending;
 
 use super::symtab::*;
