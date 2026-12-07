@@ -227,13 +227,14 @@ fn mask_pad(mut v: Vec<u16>) -> Vec<u16> {
 /// A pass 5 temporary's public bit (word 0, 04000) is uninitialized in the
 /// Xerox compiler: MakeCtxSe leaves it unspecified and Temp.mesa never sets
 /// it, so it holds whatever an earlier compilation in the same session left
-/// in that table page.  Take theirs where ours is a temp (an id with no name
-/// and type TYPE_ANY) and the two differ only in that bit.
+/// in that table page.  Take theirs where ours is a nameless id (temps are
+/// the only nameless ids whose public bit is left unset; some get a type
+/// later) and the two differ only in that bit.
 fn mask_temp_public(ours: &[u16], theirs: &mut [u16]) {
     for i in 0..ours.len().min(theirs.len()) {
         if ours[i] ^ theirs[i] != 0o4000 || ours[i] & 0x2000 != 0 { continue }
-        let (Some(&ty), Some(&hash)) = (ours.get(i + 1), ours.get(i + 4)) else { continue };
-        if ty & 0x3FFF == crate::mesac::symtab::TYPE_ANY as u16 && hash >> 3 == 0 { theirs[i] = ours[i] }
+        let Some(&hash) = ours.get(i + 4) else { continue };
+        if hash >> 3 == 0 { theirs[i] = ours[i] }
     }
 }
 

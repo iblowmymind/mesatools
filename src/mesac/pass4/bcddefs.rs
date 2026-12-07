@@ -163,8 +163,9 @@ pub const NAMEE_MODULE: u32 = 1;
 pub const NAMEE_IMPORT: u32 = 2;
 pub const NAMEE_EXPORT: u32 = 3;
 
-/// NTRecord [name, item: Namee] (the tag in the top two bits of its word).
-pub fn nt_words(name: u32, tag: u32, index: u32) -> [u16; 3] { [name as u16, ((tag & 3) << 14) as u16, index as u16] }
+/// NTRecord [name, item: Namee]: the Namee tag fills its own word (it is the
+/// last field there, as the binder and the Xerox BCDs have it), then the index.
+pub fn nt_words(name: u32, tag: u32, index: u32) -> [u16; 3] { [name as u16, (tag & 3) as u16, index as u16] }
 
 /// BcdDefs.Link tags.
 pub const LINK_PROCEDURE: u32 = 0;

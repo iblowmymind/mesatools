@@ -55,13 +55,13 @@ impl Compiler {
                             match name {
                                 nn::CONSTRUCT | nn::EXLIST => {
                                     let r = self.own.tn_info(node);
-                                    self.copier_complete_record(r, mdi, true, closure::FULL);
+                                    self.copier_complete_record(r, mdi, true, closure::UNIT);
                                 }
                                 nn::DOLLAR => self.scb_update_dollar(node),
                                 nn::UNION => match self.own.son(node, 1).kind() {
                                     L::Symbol(index) => {
                                         let r = self.own.under_type(index);
-                                        self.copier_complete_record(r, mdi, false, closure::FULL);
+                                        self.copier_complete_record(r, mdi, false, closure::UNIT);
                                     }
                                     _ => panic!("Copier.InputTree: union"),
                                 },
@@ -129,7 +129,7 @@ impl Compiler {
                     L::Subtree(index) => self.own.tn_info(index),
                     _ => panic!("Copier.FillBinding"),
                 };
-                self.copier_complete_record(r_type, mdi, false, closure::FULL);
+                self.copier_complete_record(r_type, mdi, false, closure::UNIT);
             }
             _ => panic!("Copier.FillBinding"),
         }

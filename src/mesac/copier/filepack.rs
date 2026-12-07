@@ -226,6 +226,12 @@ impl Compiler {
     /// (else FindMdEntry's, which resumes FALSE without a message).
     fn fp_open_symbols(&mut self, mdi: MDIndex, pass3_handler: bool) {
         if self.own.md_file(mdi) != NULL_FILE_INDEX { return }
+        if let Ok(w) = std::env::var("MESAC_TRACE_OPEN") {
+            let hti = self.own.md_module_id(mdi);
+            if String::from_utf8_lossy(&self.own.ht_bytes(hti)) == w {
+                eprintln!("opening {w}:\n{}", std::backtrace::Backtrace::force_capture());
+            }
+        }
         match self.fp_fill_file(mdi) {
             Some(bytes) => match self.fp_read_bcd(mdi, &bytes) {
                 Opened::BadFile => {

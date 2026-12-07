@@ -103,7 +103,7 @@ impl Compiler {
                     }
                 }
                 xm::SIGNAL | xm::ERROR => {
-                    if gfi != 0 { return VarComponent { w_size: 2, sig: v, ..VarComponent::new(vs::SIGDESC) } }
+                    if gfi != 0 { return VarComponent { w_size: 2, sig: ep, ..VarComponent::new(vs::SIGDESC) } }
                     return VarComponent { w_size: 2, d1: gfi, d2: ep, ..VarComponent::new(vs::CONST) };
                 }
                 xm::PROGRAM => {
