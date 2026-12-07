@@ -249,8 +249,141 @@ The `.messages` layout was reverse-engineered; see `docs/formats.md`.
   
 ## sword
 
-Not implemented. Teledebugging also requires XNS/PUP over Npcap or Dodo NetHub. Sword will be a tool with both an interactive TUI interface, as well as a CLI/JSON based interface for automation.
-  
+`sword` debugs a Pilot world, after Xerox's Sword (the Mesa 14 debugger that
+followed CoPilot). It works on two kinds of target:
+
+- A live machine, through Pilot's teledebug protocol. This is XNS packet
+  exchange on socket 48 (TeledebugProtocol and TeledebugImpl in APilot 15).
+  It runs over Dodo's NetHub (`nethub[:HOST[:PORT]]`, default
+  localhost:3333) or over a real Ethernet interface (`pcap[:DEVICE]`).
+  libpcap or Npcap is loaded when the interface is opened, so building needs
+  neither. The cargo feature `pcap` (on by default) controls this.
+- A memory image on disk (a boot file, or an outload file, which has the boot
+  file format). Changes stay in memory unless you give `--save FILE` or use
+  the `save` command.
+
+```
+mesatools sword TajoDuke.boot modules Pilot
+mesatools sword TajoDuke.boot -I Pilot/Private globals PilotControl
+mesatools sword nethub --host 02-60-8C-12-34-56 status
+mesatools sword pcap:eth0 stack vars --json
+mesatools sword nethub --json            # JSON lines on stdin and stdout
+mesatools sword nethub                   # the TUI
+```
+
+### How it talks to the machine
+
+A Pilot machine that calls the debugger (a breakpoint, an uncaught signal, the
+interrupt key, a storage fault) runs the teledebug server in its germ. The
+server broadcasts a `mayday` every 30 seconds until a debugger answers. Sword
+reads and writes whole pages with `coreFetch` and `coreStore`. It reads
+swapped-out pages with `diskFetch`, using the map log that Pilot keeps for the
+debugger. It resumes the machine with `go` and `goReply`, and boots it with
+`remoteDestruct`.
+
+Without `--host`, Sword waits up to `--wait` seconds (default 35) for a mayday.
+Once a debugger has talked to it, the machine stops broadcasting. Give
+`--host` from then on. Sword prints the last host when it can't find one.
+Exchange IDs must keep increasing between runs. They start from the clock, and
+the state file keeps the next one. Before the machine runs again, Sword writes
+back the swap reason and every page it changed.
+
+Sword finds the world through the external state vector (ESV), which
+`PDA.available` points to. The ESV gives the swap reason, the current process
+and frame, the load state, the map log and the patch table. Sword decodes
+processes from the PDA's state blocks and walks frames along their return
+links. Each global frame handle is matched to a module through the load
+state, and the loaded BCDs are read from the world's memory.
+
+### Commands
+
+`help` lists them. Numbers are octal with a `B` (`1234B`), hex with `0x`, or
+decimal.
+
+| Command | What it does |
+|---|---|
+| `status` | Target, swap reason and its details (signal, message, fault), current process and frame |
+| `processes [all]` | Process state blocks: priority, state, top frame |
+| `stack [PSB \| frame LF] [vars]` | Frames of a process (default: the one in the debugger), optionally with local variables |
+| `frame LF` | One frame with its variables |
+| `globals MODULE` | A module's global frame and global variables |
+| `modules [PATTERN]`, `find`, `configs`, `procs MODULE` | Loaded modules, configurations, and a module's procedures |
+| `read ADDR [N]`, `ascii ADDR [N]`, `write ADDR WORD...` | Memory |
+| `dis MODULE[.PROC]`, `dis MODULE PC [N]`, `dis frame LF` | Disassembly (`=>` marks the frame's pc, `*` a breakpoint) |
+| `break MODULE.PROC[+OFF]` or `break MODULE PC`, `clear ...`, `clear all`, `breaks` | Breakpoints |
+| `proceed`, `kill`, `quit`, `boot` | Resume with that swap reason, or boot the machine |
+| `wait [SECONDS]` | Wait for the machine to call the debugger again (press its interrupt key) |
+| `flush`, `save FILE` | Write changes now, or write a changed image |
+
+A breakpoint works the way it does in Sword. Sword puts BRK (075B) into the
+code byte and adds an entry to Pilot's patch table, so a code page read in
+again from its file gets the BRK back. When the machine stops at a breakpoint,
+`proceed` gives Pilot the original byte through the swap data's instruction
+byte receptacle. The original bytes are kept in a state file between runs
+(`--state FILE`, default one file per debuggee in the temporary directory).
+
+### Symbols
+
+Procedure names and variables come from the compiler's symbol segments. For
+each module, Sword looks on `-I` (directories or files, repeatable; default
+`.`) for the module's `.bcd` or `.symbols` file. It tries the file the loaded
+BCD names first, then every file on the path. It uses the symbol segment whose
+version stamp is the module's. Sword shows locals (from the local frame) and
+globals (from the global frame) with their types. This covers numbers,
+subranges, enumerations, BOOLEAN, characters, pointers (STRING and LONG
+STRING with their text), LONG, REAL, records and arrays. Other types are shown
+in octal. Without symbols, procedures are `entryN`.
+
+### Interfaces
+
+- With a command: run it and exit. `--json` prints one JSON object instead of
+  text, or `{"ok": false, "error": ...}` with exit status 1.
+- `--json` without a command: JSON lines. Each input line is a command as
+  text, an array (`["read", "1234B", 8]`) or an object
+  (`{"cmd": "stack", "args": ["vars"]}`). Each answer is one line,
+  `{"ok": true, "result": ...}` or `{"ok": false, "error": ...}`. `exit` ends.
+- Without a command, on a terminal: the TUI. It shows the status, a process
+  list (Enter shows the selected process's stack and variables), the output
+  of the last command, and a command line (Tab recalls history, F5
+  refreshes, Ctrl+C quits). `--lines` (or a non-terminal stdin) gives a plain
+  text command loop instead.
+
+`mesatools sword serve IMAGE [nethub:...]` serves an image as a teledebuggee,
+so you can try Sword without a machine. `mesatools sword hub [PORT]` runs a
+minimal NetHub. A fresh boot file has no ESV, so only memory and
+disassembly work against it. An outload file of a world that called the
+debugger has everything.
+
+### Testing and limits
+
+The tests cover XNS framing and checksums, the NetHub framing, and the
+protocol between Sword's client and its debuggee server. They also cover
+the map log path to backing storage. On TajoDuke.boot from the archive, the
+tests check modules, configurations, disassembly of packaged code, and
+globals with symbols from APilot 15.0.1's PilotControl.bcd. They synthesize a
+world into that boot file (ESV stopped at a breakpoint, two processes, a
+two-frame stack in PilotControl). They debug it offline, and over teledebug
+through a NetHub on localhost: stack, variables, breakpoints, patch table,
+writes, and proceed with the original instruction byte.
+
+Not tested against a live machine or a real outload file: no outload files
+are in the archive, and no emulator here runs a teledebug server. The packet
+layouts come from the BCD symbols of TeledebugProtocol and the sources. The
+tests don't cover pcap.
+
+Not done:
+
+- Conditional breakpoints (break blocks)
+- Expressions and the interpreter
+- Calling procedures in the debuggee
+- Setting a variable by name (use `write`)
+- The local world-swap debugger (CoPilot on the same machine)
+- PUP: Pilot's teledebugging uses XNS only
+- Showing locals of the procedures that enclose a nested procedure
+
+The machine can't be interrupted over the network: it only listens after it
+has called the debugger.
+
 ## pcfa and unpcfa
 
 GlobalView PC File Access keeps NS files on the PC in NSInterop
