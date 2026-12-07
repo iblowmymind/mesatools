@@ -150,6 +150,10 @@ impl MdStatus {
     pub fn unit_option(self) -> u32 { (self.0 >> 12) & 3 }
 }
 
+/// An INTEGER result: Mesa's 16-bit two's-complement arithmetic (biases,
+/// shifts and interval bounds wrap at 16 bits).
+pub fn int16(x: i32) -> i32 { x as i16 as i32 }
+
 /// Symbols.DummyLink = RECORD [gfi, ep: [0..377B]] as it is kept in an id's
 /// idValue (FromLink/ToLink are identity casts): gfi in the high byte.
 pub fn dummy_link(ep: u32, gfi: u32) -> u32 { ((gfi & 0xFF) << 8) | (ep & 0xFF) }

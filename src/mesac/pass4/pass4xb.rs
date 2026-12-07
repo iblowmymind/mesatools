@@ -189,7 +189,7 @@ impl Compiler {
         let b = self.p4_v_bias();
         let top = self.p4xb_top();
         top.attr.rep = rep;
-        top.bias = -b;
+        top.bias = int16(-b);
         val
     }
 
@@ -326,10 +326,10 @@ impl Compiler {
         };
         if d1 != d2 {
             if (!uc && self.p4_tree_literal(self.own.son(node, 2))) || (uc && d2 > d1) {
-                let s = self.p4_adjust_bias(self.own.son(node, 2), d1 - d2);
+                let s = self.p4_adjust_bias(self.own.son(node, 2), int16(d1 - d2));
                 self.own.set_son(node, 2, s);
             } else {
-                let s = self.p4_adjust_bias(self.own.son(node, 1), d2 - d1);
+                let s = self.p4_adjust_bias(self.own.son(node, 1), int16(d2 - d1));
                 self.own.set_son(node, 1, s);
             }
         }
@@ -766,7 +766,7 @@ impl Compiler {
             return t;
         }
         if t == TREE_NULL {
-            self.p4.implicit_bias += delta;
+            self.p4.implicit_bias = int16(self.p4.implicit_bias + delta);
         }
         let type_ = self.p4_operand_type(t);
         if self.p4_tree_literal(t) {
@@ -792,7 +792,7 @@ impl Compiler {
 
     pub fn p4_r_value(&mut self, exp: Link, bias: i32, target: u32) -> Link {
         let mut val = self.p4_exp(exp, target);
-        let d = bias - self.p4xb_v(0).bias;
+        let d = int16(bias - self.p4xb_v(0).bias);
         if d != 0 {
             val = self.p4_adjust_bias(val, d);
             self.p4xb_top().bias = bias;
