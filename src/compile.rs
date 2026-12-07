@@ -2043,6 +2043,36 @@ pub fn compile(source: &[u8], o: &Options) -> Result<Outcome> {
     Ok(Outcome { log: p.log, tree, errors: errors + (!complete && errors == 0) as u32, lines: p.n_lines })
 }
 
+/// Pass 1 for the compiler port (`mesac::adapter`): enter the hash names
+/// `prefilled` (HTIndex 1, 2, ...), parse `source`, and return what pass 1
+/// made, each table in creation order: (log, errors, source lines, complete,
+/// hash names from HTIndex 0, literals (words), string literals (one per
+/// occurrence), tree nodes from node 1 as (name, attrs, info, nSons, sons),
+/// root). A link is (tag, value): 0 subtree (node number, 0 null), 1 hash, 2
+/// symbol (0 UNSPECIFIED, 1 INTEGER, 2 LOCK), 3 literal, 4 string, 5 end mark.
+#[allow(clippy::type_complexity)]
+pub fn export_pass1(source: &[u8], prefilled: &[String]) -> Result<(String, u32, u32, bool, Vec<String>, Vec<Vec<u16>>,
+        Vec<Vec<u8>>, Vec<(u32, [bool; 3], i32, u32, Vec<(u8, u32)>)>, (u8, u32))> {
+    fn link(l: &Link) -> (u8, u32) {
+        match l {
+            Link::Subtree(i) => (0, *i as u32),
+            Link::Hash(h) => (1, *h),
+            Link::Symbol(s) => (2, match *s { "UNSPECIFIED" => 0, "INTEGER" => 1, _ => 2 }),
+            Link::Word(i) => (3, *i),
+            Link::Str(i) => (4, *i),
+            Link::End => (5, 0),
+        }
+    }
+    let mut p = P1::new(source.to_vec());
+    for id in prefilled { p.enter_string(id); }
+    let (complete, errors) = p.parse()?;
+    let root = if complete && errors == 0 { link(&p.tree.pop()) } else { (0, 0) };
+    let nodes = p.tree.nodes.iter().skip(1)
+        .map(|n| (n.name as u32, n.attr, n.info, n.n_sons as u32, n.sons.iter().map(link).collect())).collect();
+    Ok((p.log, errors, p.n_lines, complete, p.hash, p.lits.into_iter().map(|l| l.words).collect(),
+        p.strings.iter().map(|s| s.chars().map(|c| c as u8).collect()).collect(), nodes, root))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
