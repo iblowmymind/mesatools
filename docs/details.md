@@ -390,19 +390,23 @@ GlobalView PC File Access keeps NS files on the PC in NSInterop
 ("interoperability") format: a 512-byte header, then the serialized NS file.
 
 ```
-mesatools unpcfa FILE.VP [OUT] [--no-meta]
+mesatools unpcfa FILE.VP [OUT] [--no-meta] [--keep-applications]
 mesatools pcfa DIR-OR-FILE [OUT.VP] [--application | --type N] [--no-meta]
 ```
 
 - `unpcfa` writes a file's data segment as a host file and a folder as a
   host directory, recursively. An application (a folder whose NSFile type
-  is 4387, 0x1123) becomes a plain directory. The default output is the
-  item's NS name in the current directory. Modification times are set from
+  is 4387, 0x1123) becomes a plain directory, and by default its sidecar
+  records it as a folder, so `pcfa` packs it back as a folder.
+  `--keep-applications` records it as an application instead, so `pcfa`
+  packs it as an application again. The default output is the item's NS
+  name in the current directory. Modification times are set from
   modifiedOn.
 - `pcfa` packs a host file as one NS file (type 0 unless `--type`), or a
   directory as an NSFile folder with its contents mapped recursively.
-  `--application` makes the top folder an application. The default output
-  is the input's name with `.VP` added.
+  `--application` makes the top folder an NSFile application instead. This
+  is the only way to make an application outside ViewPoint. The default
+  output is the input's name with `.VP` added.
 - Names are XString; on the host they use the text form of `unmsg` (JIS X
   0208 characters as Unicode, `\x2F` for `/`).
 

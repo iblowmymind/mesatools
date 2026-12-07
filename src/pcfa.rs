@@ -556,18 +556,28 @@ pub struct Unpacked {
 /// host file, a folder or application as a host directory.  With `meta`,
 /// what the host cannot hold (the header, other segments, the attribute
 /// block, the order of a folder's children) goes to sidecars so that pcfa
-/// can rebuild the interop file exactly.
-pub fn unpack(i: &Interop, out: &Path, meta: bool) -> Result<Unpacked> {
+/// can rebuild the interop file exactly.  An application becomes a plain
+/// folder: its sidecar records it as a folder, so pcfa packs it as one
+/// (unless `pcfa --application` is asked for).  With `keep_apps` the sidecar
+/// keeps the application type instead, and pcfa packs it as an application
+/// again.
+pub fn unpack(i: &Interop, out: &Path, meta: bool, keep_apps: bool) -> Result<Unpacked> {
     if out.exists() { bail!("{} already exists", out.display()); }
     let mut u = Unpacked::default();
-    unpack_node(&i.root, i.outer.as_deref(), out, meta, &mut u)?;
+    unpack_node(&i.root, i.outer.as_deref(), out, meta, keep_apps, &mut u)?;
     Ok(u)
 }
 
-fn unpack_node(n: &Node, outer: Option<&[u8]>, out: &Path, meta: bool, u: &mut Unpacked) -> Result<()> {
-    let e = &n.entry;
+fn unpack_node(n: &Node, outer: Option<&[u8]>, out: &Path, meta: bool, keep_apps: bool, u: &mut Unpacked) -> Result<()> {
+    let mut folder;
+    let mut e = &n.entry;
+    if e.is_dir() && e.ns_type() == TYPE_APPLICATION && !keep_apps {
+        folder = e.clone();
+        folder.set_type(TYPE_FOLDER);
+        e = &folder;
+    }
     if e.is_dir() {
-        if e.ns_type() == TYPE_APPLICATION { u.applications += 1 } else { u.folders += 1 }
+        if n.entry.ns_type() == TYPE_APPLICATION { u.applications += 1 } else { u.folders += 1 }
         std::fs::create_dir(out).with_context(|| format!("creating {}", out.display()))?;
         let mut used = HashSet::new();
         let mut order = String::new();
@@ -582,7 +592,7 @@ fn unpack_node(n: &Node, outer: Option<&[u8]>, out: &Path, meta: bool, u: &mut U
             used.insert(name.clone());
             order.push_str(&name);
             order.push('\n');
-            unpack_node(c, None, &out.join(&name), meta, u)?;
+            unpack_node(c, None, &out.join(&name), meta, keep_apps, u)?;
         }
         if meta {
             let mut m = Vec::new();
@@ -827,7 +837,7 @@ mod tests {
         let back = parse(&bytes).unwrap();
         assert_eq!(back.to_bytes(), bytes);
         let out = tmp("out");
-        unpack(&back, &out, true).unwrap();
+        unpack(&back, &out, true, false).unwrap();
         compare_trees(&src, &out);
         // With the sidecars the second pcfa gives the same file.
         let again = pack(&out, &PackOptions::default()).unwrap();
@@ -843,7 +853,7 @@ mod tests {
         assert_eq!(be32(&big.entry.hdr, 0x18), 512);
         assert_eq!(be32(&big.entry.attr, 0x14), 5);
         let out2 = tmp("out2");
-        unpack(&changed, &out2, false).unwrap();
+        unpack(&changed, &out2, false, false).unwrap();
         compare_trees(&out, &out2);
         for p in [src, out, out2] { std::fs::remove_dir_all(p).unwrap(); }
     }
@@ -859,9 +869,18 @@ mod tests {
         assert_eq!(be32(&i.root.entry.attr, 0x34), TYPE_APPLICATION);
         // Without sidecars, unpcfa makes a plain folder of it.
         let out = tmp("appout");
-        unpack(&i, &out, false).unwrap();
+        unpack(&i, &out, false, false).unwrap();
         compare_trees(&src, &out);
         assert_eq!(pack(&out, &PackOptions::default()).unwrap().root.entry.ns_type(), TYPE_FOLDER);
+        // With sidecars: an application still comes back as a folder by
+        // default, and as an application when unpcfa was asked to keep it.
+        let app = parse(&i.to_bytes()).unwrap();
+        let out_meta = out.with_extension("meta");
+        unpack(&app, &out_meta, true, false).unwrap();
+        assert_eq!(pack(&out_meta, &PackOptions::default()).unwrap().root.entry.ns_type(), TYPE_FOLDER);
+        let out_keep = out.with_extension("keep");
+        unpack(&app, &out_keep, true, true).unwrap();
+        assert_eq!(pack(&out_keep, &PackOptions::default()).unwrap().root.entry.ns_type(), TYPE_APPLICATION);
         // A single file.
         let f = src.join("a.txt");
         let s = parse(&pack(&f, &PackOptions::default()).unwrap().to_bytes()).unwrap();
@@ -898,7 +917,7 @@ mod tests {
             };
             assert!(i.to_bytes() == d, "{} does not write back unchanged", f.display());
             let out = tmp("sample");
-            unpack(&i, &out, true).unwrap();
+            unpack(&i, &out, true, true).unwrap();
             let again = pack(&out, &PackOptions::default()).unwrap().to_bytes();
             assert!(again == d, "{}: unpcfa + pcfa differs", f.display());
             if out.is_dir() { std::fs::remove_dir_all(&out).unwrap() } else {

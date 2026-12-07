@@ -223,10 +223,6 @@ time and net/host from the processor ID. To reproduce an existing BCD byte for b
         /// Output listing (default: standard output)
         output: Option<PathBuf>,
     },
-    /// Turn a folder into a ViewPoint application (not implemented; use pcfa --application)
-    Applize { folder: PathBuf, output: Option<PathBuf> },
-    /// Turn a ViewPoint application into a folder (not implemented; use unpcfa)
-    Unapplize { app: PathBuf, output: Option<PathBuf> },
     /// Pack a host file or directory into a GlobalView PC File Access (NSInterop) file
     Pcfa {
         /// The file or directory (a directory becomes an NSFile folder)
@@ -252,6 +248,10 @@ time and net/host from the processor ID. To reproduce an existing BCD byte for b
         /// Do not write the .nsinterop sidecars that let pcfa rebuild the file exactly
         #[arg(long)]
         no_meta: bool,
+        /// Record applications as applications in the sidecars, so pcfa packs them as
+        /// applications again (by default an application becomes a plain folder)
+        #[arg(long)]
+        keep_applications: bool,
     },
 }
 
@@ -505,10 +505,6 @@ fn run(cmd: Cmd) -> Result<()> {
             println!("{}", out.display());
             Ok(())
         }
-        Cmd::Applize { .. } | Cmd::Unapplize { .. } => not_yet("applize/unapplize",
-            "An application is a folder whose NSFile type is changed; outside ViewPoint it only exists inside\n\
-             a PC File Access (NSInterop) file. Use 'mesatools pcfa --application DIR' to pack a directory as an\n\
-             application, and 'mesatools unpcfa FILE' to unpack an application into a directory."),
         Cmd::Pcfa { input, output, application, ns_type, no_meta } => {
             let ns_type = if application { Some(pcfa::TYPE_APPLICATION) } else { ns_type };
             let i = pcfa::pack(&input, &pcfa::PackOptions { ns_type, no_meta })?;
@@ -521,11 +517,11 @@ fn run(cmd: Cmd) -> Result<()> {
             println!("{}: {}", out.display(), pcfa::describe(&i));
             Ok(())
         }
-        Cmd::Unpcfa { input, output, no_meta } => {
+        Cmd::Unpcfa { input, output, no_meta, keep_applications } => {
             let d = std::fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
             let i = pcfa::parse(&d).with_context(|| input.display().to_string())?;
             let out = output.unwrap_or_else(|| PathBuf::from(pcfa::host_name(i.root.entry.name())));
-            let u = pcfa::unpack(&i, &out, !no_meta)?;
+            let u = pcfa::unpack(&i, &out, !no_meta, keep_applications)?;
             println!("{}: {} (written as files: {}, folders: {}, from applications: {})", out.display(),
                 pcfa::describe(&i), u.files, u.folders, u.applications);
             Ok(())
