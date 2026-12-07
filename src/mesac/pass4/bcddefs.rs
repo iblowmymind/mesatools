@@ -142,15 +142,17 @@ pub const PORT_INTERFACE: u32 = 1;
 
 /// IMPRecord [name, port (bit 0), namedInstance (bit 1), file, gfi].
 pub fn imp_words(name: u32, port: u32, named_instance: bool, file: u32, gfi: u32) -> [u16; 4] {
-    [name as u16, (((port & 1) << 15) | ((named_instance as u32) << 14)) as u16, file as u16, gfi as u16]
+    // namedInstance, the word's last field, fills bits 1-15
+    [name as u16, (((port & 1) << 15) | named_instance as u32) as u16, file as u16, gfi as u16]
 }
 
-/// The first two words of an EXPRecord [name, size (bits 0-7), port (8),
-/// namedInstance (9), typeExported (10), file]; its links follow.
+/// The first three words of an EXPRecord [name, size (bits 0-7), port (8),
+/// namedInstance (9), typeExported (10-15), file]; its links follow.
 pub fn exp_words(name: u32, size: u32, port: u32, named_instance: bool, type_exported: bool, file: u32) -> [u16; 3] {
     [
         name as u16,
-        (((size & 0xFF) << 8) | ((port & 1) << 7) | ((named_instance as u32) << 6) | ((type_exported as u32) << 5)) as u16,
+        // typeExported, the word's last field, fills bits 10-15
+        (((size & 0xFF) << 8) | ((port & 1) << 7) | ((named_instance as u32) << 6) | type_exported as u32) as u16,
         file as u16,
     ]
 }

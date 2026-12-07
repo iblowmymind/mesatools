@@ -875,8 +875,9 @@ impl Binder {
         for (k, w) in rec.iter().enumerate() { self.tset(Tb::Imp, iti + k as u16, *w); }
         let nm = self.map_name(src, rec[0]);
         self.tset(Tb::Imp, iti, nm);
-        if copy_name && rec[1] & 0x4000 != 0 { self.copy_instance_name(src, 2, old, iti); }
-        else { self.tset(Tb::Imp, iti + 1, rec[1] & !0x4000); }
+        // namedInstance is the word's last field, so it fills bits 1-15
+        if copy_name && rec[1] & 0x7FFF != 0 { self.copy_instance_name(src, 2, old, iti); }
+        else { self.tset(Tb::Imp, iti + 1, rec[1] & 0x8000); }
         iti
     }
     fn exp_size(&self, src: Src, e: u16) -> u16 { self.rd(src, Tb::Exp, e + 1) >> 8 }
@@ -1930,7 +1931,7 @@ impl Binder {
     fn lookup_in(&self, hti: u16, cxi: usize) -> Option<usize> { self.cx[cxi].iter().copied().find(|&s| self.st[s].hti == hti) }
     fn lookup_instance(&self, iti: u16, r: &Rel) -> Option<usize> {
         let c = r.context?;
-        let name = if self.tget(Tb::Imp, iti + 1) & 0x4000 != 0 { self.instance_name(2, iti) } else { self.tget(Tb::Imp, iti) };
+        let name = if self.tget(Tb::Imp, iti + 1) & 0x7FFF != 0 { self.instance_name(2, iti) } else { self.tget(Tb::Imp, iti) };
         self.lookup_in(self.name_to_hti(name), c)
     }
     fn lookup_interface(&self, iti: u16, cxi: Option<usize>) -> Option<usize> {

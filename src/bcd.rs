@@ -226,7 +226,7 @@ impl Bcd {
         (0..l / 4).map(|k| {
             let i = k * 4;
             let w1 = self.tw(T::Imp, i + 1);
-            Import { off: i, name: self.tw(T::Imp, i), port_module: !bit(w1, 0), named_instance: bit(w1, 1),
+            Import { off: i, name: self.tw(T::Imp, i), port_module: !bit(w1, 0), named_instance: w1 & 0x7FFF != 0, // the last field fills the word
                 file: self.tw(T::Imp, i + 2), gfi: self.tw(T::Imp, i + 3) }
         }).collect()
     }
@@ -240,7 +240,7 @@ impl Bcd {
             let size = bits(w1, 0, 7);
             let links = (0..size).map(|k| Link { w0: self.tw(T::Exp, i + 3 + 2 * k), w1: self.tw(T::Exp, i + 4 + 2 * k) }).collect();
             v.push(Export { off: i, name: self.tw(T::Exp, i), port_module: !bit(w1, 8), named_instance: bit(w1, 9),
-                type_exported: bit(w1, 10), file: self.tw(T::Exp, i + 2), links });
+                type_exported: w1 & 0x3F != 0, file: self.tw(T::Exp, i + 2), links });
             i += 3 + 2 * size;
         }
         v
@@ -407,11 +407,11 @@ impl Builder {
     pub fn set_module_config(&mut self, mt: u16, ct: u16) { self.t[T::Mt as usize][mt as usize + 2] = ct; }
     pub fn add_import(&mut self, name: &str, port_module: bool, named: bool, file: u16, gfi: u16) -> u16 {
         let n = self.name(name);
-        self.push(T::Imp, &[n, (!port_module as u16) << 15 | (named as u16) << 14, file, gfi])
+        self.push(T::Imp, &[n, (!port_module as u16) << 15 | named as u16, file, gfi])
     }
     pub fn add_export(&mut self, name: &str, port_module: bool, named: bool, type_exported: bool, file: u16, links: &[Link]) -> u16 {
         let n = self.name(name);
-        let mut w = vec![n, (links.len() as u16) << 8 | (!port_module as u16) << 7 | (named as u16) << 6 | (type_exported as u16) << 5, file];
+        let mut w = vec![n, (links.len() as u16) << 8 | (!port_module as u16) << 7 | (named as u16) << 6 | type_exported as u16, file];
         for l in links { w.push(l.w0); w.push(l.w1); }
         self.push(T::Exp, &w)
     }
