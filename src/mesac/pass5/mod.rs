@@ -37,6 +37,7 @@ pub mod djumps;
 pub mod crossjump;
 pub mod outcode;
 pub mod driver;
+pub mod statement;
 mod pending;
 
 use super::symtab::*;
@@ -450,6 +451,7 @@ pub struct State {
     pub fin: final_::State,
     pub oc: outcode::State,
     pub drv: driver::State,
+    pub stmt: statement::State,
 }
 
 impl Compiler {
