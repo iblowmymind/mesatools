@@ -36,6 +36,7 @@ pub mod final_;
 pub mod djumps;
 pub mod crossjump;
 pub mod outcode;
+pub mod driver;
 mod pending;
 
 use super::symtab::*;
@@ -284,6 +285,35 @@ pub struct TempStateRecord {
     pub framesz: u32,
 }
 
+/// SDDefs: the system dispatch indexes pass 5 calls through (KFCB).
+pub mod sdd {
+    pub const S_SIGNAL_LIST: u32 = 0o40;
+    pub const S_SIGNAL: u32 = 0o41;
+    pub const S_ERROR_LIST: u32 = 0o42;
+    pub const S_ERROR: u32 = 0o43;
+    pub const S_RETURN_ERROR_LIST: u32 = 0o44;
+    pub const S_RETURN_ERROR: u32 = 0o45;
+    pub const S_UNNAMED_ERROR: u32 = 0o46;
+    pub const S_NARROW_FAULT: u32 = 0o47;
+    pub const S_STRING_INIT: u32 = 0o50;
+    pub const S_FORK: u32 = 0o52;
+    pub const S_JOIN: u32 = 0o53;
+    pub const S_COPY: u32 = 0o54;
+    pub const S_UN_NEW: u32 = 0o55;
+    pub const S_START: u32 = 0o56;
+    pub const S_RESTART: u32 = 0o57;
+}
+
+/// CatchFormat: the catch frame's sigOffset and msgOffset, and CatchAction.
+pub mod catchf {
+    pub const SIG_OFFSET: u32 = 1;
+    pub const MSG_OFFSET: u32 = 3;
+    pub const REJECT: u32 = 0;
+    pub const RESUME: u32 = 1;
+    pub const ENABLE: u32 = 2;
+    pub const EXIT: u32 = 3;
+}
+
 /// CodeDefs.CaseCVState.
 pub mod ccvs { pub const SINGLE: u32 = 0; pub const SINGLE_LOADED: u32 = 1; pub const MULTI: u32 = 2; pub const NONE: u32 = 3; }
 
@@ -419,6 +449,7 @@ pub struct State {
     pub peep: peepholeu::State,
     pub fin: final_::State,
     pub oc: outcode::State,
+    pub drv: driver::State,
 }
 
 impl Compiler {
