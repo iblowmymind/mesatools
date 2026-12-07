@@ -134,7 +134,7 @@ impl Compiler {
             self.p3xa_check_length(exp_list, 0);
             sei = ISE_NULL;
         } else {
-            self.p3_complete_record(record, 0);
+            self.p3_complete_record(record, closure::UNIT);
             if !self.p3xa_context_complete(self.own.rec_field_ctx(record)) {
                 if self.own.rec_private_fields(record) { self.log_error(ec::NO_ACCESS) }
                 sei = ISE_NULL;
@@ -359,7 +359,7 @@ impl Compiler {
         } else {
             type_ = self.own.under_type(self.own.type_root(type_));
             if self.own.cons_tag(type_) == tc::RECORD {
-                self.p3_complete_record(type_, 0);
+                self.p3_complete_record(type_, closure::UNIT);
                 let field_ctx = self.own.rec_field_ctx(type_);
                 if self.p3xa_context_complete(field_ctx) {
                     self.p3.implicit_record = type_;
