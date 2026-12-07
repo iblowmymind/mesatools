@@ -40,6 +40,7 @@ pub mod driver;
 pub mod statement;
 pub mod expression;
 pub mod address;
+pub mod store;
 mod pending;
 
 use super::symtab::*;
