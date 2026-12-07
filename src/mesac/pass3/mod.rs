@@ -363,3 +363,7 @@ impl Compiler {
         t
     }
 }
+
+/// `ctx IN Symbols.StandardContext`: [CTXNull+SIZE[simple CTXRecord] ..
+/// CTXNull+6*SIZE[simple CTXRecord]].
+pub fn standard_context(ctx: CTXIndex) -> bool { (SIZE_CTX_SIMPLE..=6 * SIZE_CTX_SIMPLE).contains(&ctx) }
