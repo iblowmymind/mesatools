@@ -1,8 +1,6 @@
 //! Procedures of pass 5 not yet ported (removed as the modules land).
 use super::*;
 impl Compiler {
-    pub fn p5_push_lex(&mut self, l: Lexeme) { todo!("PushLex {l:?}") }
-    pub fn p5_exp(&mut self, t: Link) -> Lexeme { todo!("Exp {t:?}") }
     pub fn p5_pret_lex(&mut self, nrets: u32, node: TreeIndex, sig: bool) -> Lexeme { todo!("PRetLex {nrets} {node} {sig}") }
     pub fn p5_build_arg_record(&mut self, t: Link, rsei: RecordSEIndex, sigerr: bool, ref_safe: bool) -> u32 { todo!("BuildArgRecord {t:?} {rsei} {sigerr} {ref_safe}") }
     pub fn p5_push_arg_record(&mut self, t: Link, rsei: RecordSEIndex, sigerr: bool, ref_safe: bool) -> u32 { todo!("PushArgRecord {t:?} {rsei} {sigerr} {ref_safe}") }
@@ -30,7 +28,6 @@ impl Compiler {
     pub fn p5_continue(&mut self) { todo!("continue") }
     pub fn p5_case_stmt_exp(&mut self, root_node: TreeIndex, is_exp: bool) -> Lexeme { todo!("CaseStmtExp {root_node} {is_exp}") }
     pub fn p5_bind_stmt_exp(&mut self, root_node: TreeIndex, is_exp: bool) -> Lexeme { todo!("BindStmtExp {root_node} {is_exp}") }
-    pub fn p5_push_rhs(&mut self, t: Link) { todo!("PushRhs {t:?}") }
     pub fn p5_sys_call(&mut self, alpha: Byte) { todo!("SysCall {alpha}") }
     pub fn p5_flow_tree(&mut self, t: Link, tf: bool, label: LabelCCIndex) { todo!("FlowTree {t:?} {tf} {label}") }
     pub fn p5_get_label_mark(&mut self) -> LabelInfoIndex { todo!("GetLabelMark") }
@@ -40,4 +37,26 @@ impl Compiler {
     pub fn p5_s_assign(&mut self, sei: ISEIndex) { todo!("SAssign {sei}") }
     pub fn p5_tt_assign(&mut self, t1: Link, t2: Link) { todo!("TTAssign {t1:?} {t2:?}") }
     pub fn p5_case_test(&mut self, t: Link, fail_label: LabelCCIndex) { todo!("CaseTest {t:?} {fail_label}") }
+    pub fn p5_assign_exp(&mut self, node: TreeIndex) -> Lexeme { todo!("AssignExp {node}") }
+    pub fn p5_extract_exp(&mut self, node: TreeIndex) -> Lexeme { todo!("ExtractExp {node}") }
+    pub fn p5_index(&mut self, node: TreeIndex) -> Lexeme { todo!("Index {node}") }
+    pub fn p5_dindex(&mut self, node: TreeIndex) -> Lexeme { todo!("DIndex {node}") }
+    pub fn p5_seq_index(&mut self, node: TreeIndex) -> Lexeme { todo!("SeqIndex {node}") }
+    pub fn p5_construct_exp(&mut self, t: Link, node: TreeIndex, options: StoreOptions) -> Lexeme { todo!("ConstructExp {t:?} {node} {options:?}") }
+    pub fn p5_construct(&mut self, t: Link, node: TreeIndex, options: StoreOptions) { todo!("Construct {t:?} {node} {options:?}") }
+    pub fn p5_row_cons(&mut self, t: Link, node: TreeIndex, options: StoreOptions) -> Lexeme { todo!("RowCons {t:?} {node} {options:?}") }
+    pub fn p5_all(&mut self, t: Link, node: TreeIndex, options: StoreOptions) -> Lexeme { todo!("All {t:?} {node} {options:?}") }
+    pub fn p5_body_init(&mut self, node: TreeIndex) -> Lexeme { todo!("BodyInit {node}") }
+    pub fn p5_string_init(&mut self, node: TreeIndex) -> Lexeme { todo!("StringInit {node}") }
+    pub fn p5_call_exp(&mut self, node: TreeIndex) -> Lexeme { todo!("CallExp {node}") }
+    pub fn p5_sig_exp(&mut self, node: TreeIndex) -> Lexeme { todo!("SigExp {node}") }
+    pub fn p5_err_exp(&mut self, node: TreeIndex) -> Lexeme { todo!("ErrExp {node}") }
+    pub fn p5_sys_err_exp(&mut self, node: TreeIndex) -> Lexeme { todo!("SysErrExp {node}") }
+    pub fn p5_start_exp(&mut self, node: TreeIndex) -> Lexeme { todo!("StartExp {node}") }
+    pub fn p5_new(&mut self, node: TreeIndex) -> Lexeme { todo!("New {node}") }
+    pub fn p5_create(&mut self, node: TreeIndex) -> Lexeme { todo!("Create {node}") }
+    pub fn p5_fork_exp(&mut self, node: TreeIndex) -> Lexeme { todo!("ForkExp {node}") }
+    pub fn p5_join_exp(&mut self, node: TreeIndex) -> Lexeme { todo!("JoinExp {node}") }
+    pub fn p5_narrow_exp(&mut self, node: TreeIndex) -> Lexeme { todo!("NarrowExp {node}") }
+    pub fn p5_flow_exp(&mut self, node: TreeIndex) -> Lexeme { todo!("FlowExp {node}") }
 }
