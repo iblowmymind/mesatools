@@ -6,3 +6,7 @@ impl Compiler {
     pub fn p5_gen_temp_lex(&mut self, n: u32) -> Lexeme { todo!("GenTempLex {n}") }
     pub fn p5_gen_anon_lex(&mut self, n: u32) -> Lexeme { todo!("GenAnonLex {n}") }
 }
+impl Compiler {
+    pub fn p5_load_component(&mut self, v: VarComponent) { todo!("LoadComponent {v:?}") }
+    pub fn p5_store_component(&mut self, v: VarComponent) { todo!("StoreComponent {v:?}") }
+}

@@ -22,6 +22,7 @@ pub mod optable;
 pub mod opparams;
 pub mod codedefs;
 pub mod cgenutil;
+pub mod stackimpl;
 mod pending;
 
 use super::symtab::*;
@@ -399,6 +400,7 @@ pub struct State {
     pub code_not_implemented: bool,
 
     pub cgu: cgenutil::State,
+    pub stk: stackimpl::State,
 }
 
 impl Compiler {
