@@ -333,7 +333,7 @@ impl World {
             let status = if cur.is_some_and(|(p, _)| p == psb) { "debugger".to_string() }
                 else if bit(w[1], 14) { "waiting CV".into() }
                 else if bit(w[0], 13) { "waiting ML".into() }
-                else if ready.contains(&psb) { if preempted || permanent { "ready".into() } else { "ready".into() } }
+                else if ready.contains(&psb) { "ready".into() }
                 else if let Some(f) = faults.get(&psb) { f.clone() }
                 else if state == "alive" { "running?".into() } else { state.to_string() };
             v.push(Process {
@@ -636,3 +636,60 @@ pub fn parse_num(s: &str) -> Result<u32> {
 }
 
 pub type Notes = BTreeMap<String, String>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    type Pages = Arc<Mutex<HashMap<u32, (u16, Vec<u16>)>>>;
+    struct Mock { pages: Pages, disk: Vec<(u32, Vec<u16>)> }
+    impl Target for Mock {
+        fn describe(&self) -> String { "mock".into() }
+        fn live(&self) -> bool { true }
+        fn fetch(&mut self, p: u32) -> Result<Option<(u16, Vec<u16>)>> { Ok(self.pages.lock().unwrap().get(&p).cloned()) }
+        fn store(&mut self, p: u32, fl: u16, d: &[u16]) -> Result<bool> {
+            Ok(self.pages.lock().unwrap().get_mut(&p).map(|x| *x = (fl, d.to_vec())).is_some())
+        }
+        fn disk_fetch(&mut self, p: u32, e: &[u16]) -> Result<Option<Vec<u16>>> {
+            let (page, count) = (long(e[0], e[1]), (e[2] >> 4) as u32);
+            Ok(self.disk.iter().find(|(dp, _)| *dp == long(e[4], e[5]) + p - page && p < page + count).map(|x| x.1.clone()))
+        }
+    }
+
+    #[test]
+    fn map_log_and_write_back() {
+        let pages: Pages = Arc::new(Mutex::new(HashMap::new()));
+        let put = |p: u32, fl: u16, f: &dyn Fn(&mut Vec<u16>)| { let mut d = vec![0u16; 256]; f(&mut d); pages.lock().unwrap().insert(p, (fl, d)); };
+        put(0x100, flags::CLEAN, &|d| { d[3] = 0x0200; d[4] = 1; });                      // PDA: ESV at 10200
+        put(0x102, flags::CLEAN, &|d| { d[0] = 1055; d[5] = 0x0300; d[6] = 1; d[13] = 3; }); // map log at 10300
+        put(0x103, flags::CLEAN, &|d| { d[0] = MAPLOG_VERSION; d[1] = 0x104; d[3] = 1 << 4 | 1; d[8] = 7; d[10] = 70; });
+        put(0x104, flags::CLEAN, &|d| { d[0] = 0x500; d[2] = 2 << 4 | 1; d[4] = 1000; });      // pages 500, 501 on disk 1000, 1001
+        put(0x200, flags::WRITE_PROTECTED, &|d| d[0] = 7);
+        let mock = Mock { pages: pages.clone(), disk: vec![(1001, vec![0o777; 256])] };
+        let mut w = World::new(Box::new(mock)).unwrap();
+        assert_eq!(w.esv.as_ref().unwrap().map_log(), 0x10300);
+        assert_eq!(w.read(0x50110).unwrap(), 0o777);
+        assert!(w.read(0x50010).is_err()); // in the log, but the disk has no page 1000
+        assert!(w.read(0x60000).is_err());
+        assert!(w.write(0x50110, 1).is_err());
+        w.write(0x10000 + 0x10, 5).unwrap();
+        w.write(0x20000, 8).unwrap();
+        w.set_reason(reason::PROCEED).unwrap();
+        assert_eq!(w.flush().unwrap(), 3);
+        let p = pages.lock().unwrap();
+        assert_eq!(p[&0x100], (flags::DIRTY, { let mut d = vec![0u16; 256]; d[3] = 0x200; d[4] = 1; d[0x10] = 5; d }));
+        assert_eq!(p[&0x200].0, flags::WRITE_PROTECTED);
+        assert_eq!(p[&0x200].1[0], 8);
+        assert_eq!(p[&0x102].1[30] & 0x1F, reason::PROCEED);
+    }
+
+    #[test]
+    fn numbers() {
+        assert_eq!(parse_num("777B").unwrap(), 511);
+        assert_eq!(parse_num("0x1F").unwrap(), 31);
+        assert_eq!(parse_num("12").unwrap(), 12);
+        assert_eq!(oct(8), "10B");
+        assert_eq!(entry_for_pc(&[8, 40, 20], 30), Some((2, 20)));
+    }
+}
