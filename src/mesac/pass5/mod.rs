@@ -23,6 +23,8 @@ pub mod opparams;
 pub mod codedefs;
 pub mod cgenutil;
 pub mod stackimpl;
+pub mod temp;
+pub mod counting;
 mod pending;
 
 use super::symtab::*;
@@ -266,9 +268,9 @@ pub struct TempStateRecord {
     pub templist: ISEIndex,
     pub heaplist: ISEIndex,
     pub tempctxlvl: u32,
-    pub first_temp: i32,
-    pub tempstart: i32,
-    pub framesz: i32,
+    pub first_temp: u32,
+    pub tempstart: u32,
+    pub framesz: u32,
 }
 
 /// CodeDefs.CaseCVState.
@@ -401,6 +403,7 @@ pub struct State {
 
     pub cgu: cgenutil::State,
     pub stk: stackimpl::State,
+    pub tmp: temp::State,
 }
 
 impl Compiler {
