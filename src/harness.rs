@@ -118,11 +118,10 @@ pub fn needs(bcd_bytes: &[u8]) -> Result<Needs> {
         mdi += SIZE_MD;
     }
     let mut switches = Vec::new();
-    if !b.definitions() {
-        switches.push(('b', flags.contains(&"boundsChecks")));
-        switches.push(('n', flags.contains(&"nilChecks")));
-        switches.push(('j', flags.contains(&"crossJumped")));
-    }
+    // Pass4B sets these three flags from the switches in definitions too
+    switches.push(('b', flags.contains(&"boundsChecks")));
+    switches.push(('n', flags.contains(&"nilChecks")));
+    switches.push(('j', flags.contains(&"crossJumped")));
     // Pass4B: initial = ~/s; spare = OldMesaModule under /o, else NewMesaModule (bit 12)
     switches.push(('s', !flags.contains(&"initial")));
     switches.push(('o', m.flags & 0x0008 == 0));
