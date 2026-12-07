@@ -863,25 +863,42 @@ mod tests {
         eprintln!("{ok} identical, {} different", bad.len());
     }
 
-    #[test]
-    fn rewrite_iz_bcd() {
-        let Some((bytes, words, bcd, start)) = read(IZ) else { return };
+    /// Write a DEFINITIONS module's whole file again: the BCD by Pass4B, the
+    /// symbol segment by TableOut, the fixups by EndObjectFile. The module
+    /// id is the root body's; the DIRECTORY items are the other ids of the
+    /// directory context, in order.
+    fn check_definitions(path: &str) -> Result<(), String> {
+        let Some((bytes, words, bcd, start)) = read(path) else { return Ok(()) };
+        if !bcd.definitions() || bcd.n_modules() != 1 {
+            return Ok(());
+        }
         let mut c = compiler_for(&words[start..]);
-        c.data.source_file = "IZ.mesa".to_string();
-        c.data.switches = super::super::sequencer::default_switches();
-
-        // The module's id list (IZ) and DIRECTORY (IT).
-        let id = |c: &Compiler, name: &[u8]| {
-            let mut sei = c.own.first_ctx_se(c.data.module_ctx);
-            while sei != ISE_NULL && c.own.ht_bytes(c.own.id_hash(sei)) != name {
-                sei = c.own.next_se(sei);
+        c.data.source_file = bcd.file_name(bcd.source_file());
+        // The switches the file was compiled with, as its MTRecord shows them.
+        use super::super::pass4::bcddefs as b;
+        let flags = bcd.modules()[0].flags;
+        for (ch, on) in [
+            ('s', flags & b::MF_INITIAL == 0),
+            ('b', flags & b::MF_BOUNDS_CHECKS != 0),
+            ('n', flags & b::MF_NIL_CHECKS != 0),
+            ('j', flags & b::MF_CROSS_JUMPED != 0),
+            ('o', flags & b::MF_NEW_MESA == 0),
+        ] {
+            c.data.set_switch(ch, on);
+        }
+        let module = c.own.bb_id(ROOT_BTI);
+        let ids = Link::symbol(module);
+        let mut n = 0;
+        let mut sei = c.own.first_ctx_se(c.data.module_ctx);
+        while sei != ISE_NULL {
+            if sei != module {
+                c.own.push_tree(Link::symbol(sei));
+                c.own.push_node(nn::ITEM, 1);
+                n += 1;
             }
-            assert_ne!(sei, ISE_NULL);
-            sei
-        };
-        let ids = Link::symbol(id(&c, b"IZ"));
-        c.own.push_tree(Link::symbol(id(&c, b"IT")));
-        c.own.push_node(nn::ITEM, 1);
+            sei = c.own.next_se(sei);
+        }
+        c.own.push_list(n);
         let directory = c.own.pop_tree();
 
         c.start_object_file();
@@ -904,14 +921,43 @@ mod tests {
         }
         let out = &out;
         if let Some(i) = first_diff(out, &bytes) {
-            panic!(
-                "first difference at byte {i} (word {}): wrote {:?}, IZ.bcd has {:?} (lengths {} and {})",
+            let j = i & !1;
+            return Err(format!(
+                "{path}: first difference at byte {i} (word {}): wrote {:?}, file has {:?} (lengths {} and {})",
                 i / 2,
-                &out[i & !1..(i & !1) + 8.min(out.len() - (i & !1))],
-                &bytes[i & !1..(i & !1) + 8.min(bytes.len() - (i & !1))],
+                &out[j.min(out.len())..(j + 8).min(out.len())],
+                &bytes[j.min(bytes.len())..(j + 8).min(bytes.len())],
                 out.len(),
                 bytes.len()
-            );
+            ));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rewrite_iz_bcd() {
+        check_definitions(IZ).unwrap();
+    }
+
+    /// The whole file of every DEFINITIONS BCD named in
+    /// $MESAC_DEFS_FILES (one path a line): `cargo test definitions_many
+    /// -- --ignored`.
+    #[test]
+    #[ignore]
+    fn definitions_many() {
+        let Ok(list) = std::env::var("MESAC_DEFS_FILES") else { return };
+        let files = std::fs::read_to_string(list).unwrap();
+        let (mut ok, mut bad) = (0, Vec::new());
+        for f in files.lines() {
+            match std::panic::catch_unwind(|| check_definitions(f)) {
+                Ok(Ok(())) => ok += 1,
+                Ok(Err(e)) => bad.push(e),
+                Err(_) => bad.push(format!("{f}: panicked")),
+            }
+        }
+        for e in &bad {
+            eprintln!("{e}");
+        }
+        eprintln!("{ok} identical (or skipped), {} different", bad.len());
     }
 }
