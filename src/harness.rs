@@ -181,6 +181,8 @@ pub fn test_one(index: &Index, source: &Path, bcd_path: &Path, work: &Path) -> V
         Ok(Err(e)) => return Verdict::Errors(format!("{e:#}")),
         Err(p) => return Verdict::Panic(panic_text(&*p)),
     };
+    // MESAC_LOG=1 prints the whole compiler log
+    if std::env::var_os("MESAC_LOG").is_some() { eprint!("{}", out.log) }
     let Some(obj) = out.object else {
         let first = out.log.lines().find(|l| !l.trim().is_empty()).unwrap_or("").to_string();
         return Verdict::Errors(format!("{} error(s): {first}", out.errors))
