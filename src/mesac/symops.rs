@@ -13,6 +13,7 @@ pub fn hash_value(s: &[u8]) -> usize {
     ((v ^ n.wrapping_mul(0o17)) as usize) % HV_LENGTH
 }
 
+/// SymbolOps.PackedSize, indexed by PackedBitCount [1..ByteLength]: use `PACKED_SIZE[n - 1]`.
 pub const PACKED_SIZE: [u32; 8] = [1, 2, 4, 4, 8, 8, 8, 8];
 
 /// BitAddress: word and bit offset, packed as an Unspec (wd 12 bits, bd 4 bits).
@@ -163,14 +164,15 @@ impl SymTab {
     }
     pub fn bits_per_element(&self, typ: SEIndex, packed: bool) -> u32 {
         let n_bits = self.bits_for_type(typ);
-        if packed && n_bits <= BYTE_LENGTH { PACKED_SIZE[n_bits as usize] }
+        if packed && n_bits <= BYTE_LENGTH { PACKED_SIZE[(n_bits.max(1) - 1) as usize] }
         else { (n_bits + (WORD_LENGTH - 1)) / WORD_LENGTH * WORD_LENGTH }
     }
     pub fn cardinality(&self, typ: SEIndex) -> u32 {
         let sei = self.under_type(typ);
         match self.cons_tag(sei) {
             tc::ENUMERATED => self.enum_n_values(sei),
-            tc::SUBRANGE => if self.sub_empty(sei) { 0 } else { self.sub_range(sei) + 1 },
+            // range+1 is CARDINAL arithmetic in Mesa: a full range wraps to 0.
+            tc::SUBRANGE => if self.sub_empty(sei) { 0 } else { (self.sub_range(sei) + 1) & 0xFFFF },
             tc::BASIC => if self.basic_code(sei) == CODE_CHAR { 256 } else { 0 },
             tc::RELATIVE => self.cardinality(self.rel_offset_type(sei)),
             _ => 0,

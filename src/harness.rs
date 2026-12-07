@@ -116,6 +116,9 @@ pub fn needs(bcd_bytes: &[u8]) -> Result<Needs> {
         switches.push(('b', flags.contains(&"boundsChecks")));
         switches.push(('n', flags.contains(&"nilChecks")));
         switches.push(('j', flags.contains(&"crossJumped")));
+        // Pass4B: initial = ~/s; spare = OldMesaModule under /o, else NewMesaModule (bit 12)
+        switches.push(('s', !flags.contains(&"initial")));
+        switches.push(('o', m.flags & 0x0008 == 0));
     }
     Ok(Needs { module, source, object: stamp(b.version()), files, switches })
 }
@@ -201,6 +204,16 @@ fn first_diff(ours: &[u16], theirs: &[u16], skip: &std::ops::Range<usize>) -> Op
     }
 }
 
+/// A StringBody region (length, maxlength, text): the byte after odd-length
+/// text is whatever was in memory, so clear it before comparing.
+fn mask_pad(mut v: Vec<u16>) -> Vec<u16> {
+    if let Some(&len) = v.first() {
+        let i = 2 + len as usize / 2;
+        if len % 2 == 1 && i < v.len() { v[i] &= 0xFF00 }
+    }
+    v
+}
+
 /// The differences of our BCD from theirs, by region.
 pub fn compare(ours: &[u8], theirs: &[u8], module: &str) -> Vec<String> {
     let mut d = Vec::new();
@@ -212,7 +225,8 @@ pub fn compare(ours: &[u8], theirs: &[u8], module: &str) -> Vec<String> {
         x.w.get((o as usize).min(x.w.len())..(o as usize + l as usize).min(x.w.len())).unwrap_or(&[]).to_vec()
     };
     for (k, t) in TABLES.iter().enumerate() {
-        if let Some(s) = first_diff(&tw(&a, *t), &tw(&b, *t), &(0..0)) { d.push(format!("bcd table {}: {s}", TABLE_NAMES[k])) }
+        let (x, y) = if TABLE_NAMES[k] == "ss" { (mask_pad(tw(&a, *t)), mask_pad(tw(&b, *t))) } else { (tw(&a, *t), tw(&b, *t)) };
+        if let Some(s) = first_diff(&x, &y, &(0..0)) { d.push(format!("bcd table {}: {s}", TABLE_NAMES[k])) }
     }
     // code segment: the module's code
     let code = |x: &Bcd| -> Vec<u16> {
@@ -234,7 +248,8 @@ pub fn compare(ours: &[u8], theirs: &[u8], module: &str) -> Vec<String> {
                     let (o, n) = (x.get(13 + 2 * k).copied().unwrap_or(0) as usize, x.get(14 + 2 * k).copied().unwrap_or(0) as usize);
                     x.get(o.min(x.len())..(o + n).min(x.len())).unwrap_or(&[]).to_vec()
                 };
-                if let Some(s) = first_diff(&blk(&sa), &blk(&sb), &(0..0)) { d.push(format!("symbols {name}: {s}")) }
+                let (x, y) = if *name == "ss" { (mask_pad(blk(&sa)), mask_pad(blk(&sb))) } else { (blk(&sa), blk(&sb)) };
+                if let Some(s) = first_diff(&x, &y, &(0..0)) { d.push(format!("symbols {name}: {s}")) }
             }
         }
         (None, Some(_)) => d.push("symbols: ours has none".into()),
@@ -267,7 +282,8 @@ pub fn run(target: &Path, search: &[PathBuf]) -> Result<String> {
     let index = Index::build(&root);
     let work = std::env::temp_dir().join(format!("mesac-harness-{}", std::process::id()));
     let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
+    // MESAC_PANICS=1 keeps the default panic message (and RUST_BACKTRACE).
+    if std::env::var_os("MESAC_PANICS").is_none() { std::panic::set_hook(Box::new(|_| {})); }
     let mut r = String::new();
     let (mut pass, mut fail, mut errors, mut panics, mut skipped) = (0, 0, 0, 0, 0);
     for (src, bcd) in sources(target) {
