@@ -66,7 +66,15 @@ impl Session {
         let Some(cmd) = a.first() else { return Ok(Reply::new(String::new(), Value::Null)) };
         let rest = &a[1..];
         let arg = |i: usize| rest.get(i).map(|s| s.as_str());
-        match cmd.to_ascii_lowercase().as_str() {
+        let c = cmd.to_ascii_lowercase();
+        if self.resumed {
+            match c.as_str() {
+                "help" | "?" | "wait" | "interrupt" => {}
+                "status" | "esv" => return Ok(Reply::new(format!("{}\nrunning: `wait` for it to call the debugger again\n", self.w.t.describe()), json!({ "target": self.w.t.describe(), "running": true }))),
+                _ => bail!("the debuggee is running: `wait` for it to call the debugger again"),
+            }
+        }
+        match c.as_str() {
             "help" | "?" => Ok(Reply::new(HELP.to_string(), json!({ "help": HELP }))),
             "status" | "esv" => self.status(),
             "processes" | "ps" | "list" => self.processes(arg(0) == Some("all")),

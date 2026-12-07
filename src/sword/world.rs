@@ -19,7 +19,7 @@ use super::teledebug::{flags, PAGE_WORDS};
 use crate::bcd::{Bcd, Module, HEADER_WORDS};
 use crate::words::{bit, bits};
 use anyhow::{anyhow, bail, Context, Result};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 pub const PDA: u32 = 0o200000;
@@ -634,8 +634,6 @@ pub fn parse_num(s: &str) -> Result<u32> {
         else { t.parse() };
     r.map_err(|_| anyhow!("{s:?} is not a number (use 123B for octal, 0x7B for hex)"))
 }
-
-pub type Notes = BTreeMap<String, String>;
 
 #[cfg(test)]
 mod tests {

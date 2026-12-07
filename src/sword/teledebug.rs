@@ -238,12 +238,12 @@ impl Client {
 
     fn proceed(&mut self, first: u16) -> Result<()> {
         self.exchange(&null_buffer(first), rq::NULL, size::NULL)?;
-        // the second packet is not answered; send it twice in case one is lost
+        // The second packet is not answered and is sent once, as Sword does: a
+        // copy could reach the debuggee's next teledebug session and resume it
+        // at once.  If it is lost, the debuggee goes on by itself after 60 s.
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
         self.send(&null_buffer(first + 1), id)?;
-        std::thread::sleep(Duration::from_millis(50));
-        let _ = self.send(&null_buffer(first + 1), id);
         Ok(())
     }
 

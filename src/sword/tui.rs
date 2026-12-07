@@ -31,10 +31,10 @@ fn refresh(s: &mut Session, app: &mut App) {
         Ok(r) => r.text.lines().take(3).collect::<Vec<_>>().join("  |  "),
         Err(e) => format!("{e:#}"),
     };
-    app.procs = match s.w.processes(false) {
+    app.procs = if s.resumed { vec![] } else { match s.w.processes(false) {
         Ok(ps) => ps.iter().map(|p| (p.psb, format!("{:>5} {} {:<10} {}", oct(p.psb as u32), p.priority, p.status, oct(p.frame as u32)))).collect(),
         Err(_) => vec![],
-    };
+    } };
     if app.sel.selected().is_none_or(|i| i >= app.procs.len()) { app.sel.select(if app.procs.is_empty() { None } else { Some(0) }); }
 }
 

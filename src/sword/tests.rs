@@ -157,12 +157,23 @@ fn teledebug_over_nethub() {
     std::thread::spawn(move || net::run_hub(l));
     let host = 0x0000_AA00_1234u64;
     let img = ImageTarget::open(&x.file).unwrap();
+    let (x_esv, x_receptacle, x_patch) = (x.esv, x.receptacle, x.patch);
     let mut dev = net::NetHub::connect(&hub).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
     let server = std::thread::spawn(move || {
         let mut s = Server::new(img, host);
         s.mayday_interval = Duration::from_millis(200);
         let end = s.run(&mut dev, Some(Duration::from_secs(120))).unwrap();
-        (end, s.mem, s.requests)
+        // what Sword wrote before the debuggee ran
+        let mut mem = s.mem;
+        let m: &mut dyn Target = &mut mem;
+        let snap: Vec<u16> = [x_esv + 30, x_receptacle, x_patch, x_esv + 49].iter().map(|&a| word(m, a)).collect();
+        tx.send((end, snap, s.requests)).unwrap();
+        // the debuggee calls the debugger again
+        let mut s2 = Server::new(mem, host);
+        s2.mayday_interval = Duration::from_millis(200);
+        let end2 = s2.run(&mut dev, Some(Duration::from_secs(120))).unwrap();
+        (end2, s2.mem)
     });
     // find the debuggee by its mayday, as Sword does without --host
     let t = RemoteTarget::connect(Box::new(net::NetHub::connect(&hub).unwrap()), 0x0200_5E00_5D05, None, 0, Duration::from_secs(10), None).unwrap();
@@ -181,20 +192,30 @@ fn teledebug_over_nethub() {
     s.exec_line(&format!("write {} 4321B", x.esv + 49)).unwrap();
     let r = s.exec_line("proceed").unwrap();
     assert_eq!(r.json["resumed"], "proceed");
-    let (end, mut mem, requests) = server.join().unwrap();
+    let (end, snap, requests) = rx.recv().unwrap();
     assert_eq!(end, Some(ServeEnd::Resumed));
     assert!(requests > 10);
+    // written back before go: swap reason, the break byte for the broken instruction, the patches, the write
+    assert_eq!(snap[0] & 0x1F, reason::PROCEED);
+    assert_eq!(snap[1], old_a);
+    assert_eq!(snap[2], 2);
+    assert_eq!(snap[3], 0o4321);
+    assert_ne!(old_b, BRK);
+    // while it runs, only wait (and help/status) make sense
+    assert!(s.exec_line("processes").is_err());
+    assert_eq!(s.exec_line("status").unwrap().json["running"], true);
+    let r = s.exec_line("wait 10").unwrap();
+    assert_eq!(r.json["called"], true, "{}", r.text);
+    assert_eq!(s.exec_line("status").unwrap().json["esv"]["reason"], "proceed");
+    assert_eq!(s.exec_line(&format!("read {} 1", x.patch)).unwrap().json["words"][0], 2);
+    s.exec_line("boot").unwrap();
+    let (end2, mut mem) = server.join().unwrap();
+    assert_eq!(end2, Some(ServeEnd::Booted));
     let m: &mut dyn Target = &mut mem;
-    // written back before go: swap reason, the break byte for the broken instruction, BRKs and patches, the write
-    assert_eq!(word(m, x.esv + 30) & 0x1F, reason::PROCEED);
-    assert_eq!(word(m, x.receptacle), old_a);
     assert_eq!(code_byte(m, x.codebase, x.pc_a), BRK);
     assert_eq!(code_byte(m, x.codebase, x.pc_b), BRK);
-    assert_eq!(word(m, x.patch), 2);
     let e = x.patch + 2 + 3;
     assert_eq!(word(m, e) as u32 | (word(m, e + 1) as u32) << 16, x.codebase + x.pc_b as u32 / 2);
-    assert_eq!(word(m, x.esv + 49), 0o4321);
-    assert_ne!(old_b, BRK);
     let _ = flags::CLEAN;
     let _ = std::fs::remove_file(&x.file);
 }
