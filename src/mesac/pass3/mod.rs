@@ -250,7 +250,7 @@ pub struct State {
     pub mdi_map: Vec<MDIndex>,
     // Pass3D: the catch phrases for its signals, innermost last
     pub check_type_loop: Vec<pass3d::TypeLoopHandler>,
-    pub log_type_loop: Vec<TreeIndex>,
+    pub log_type_loop: Vec<pass3d::LogTypeLoopHandler>,
     pub find_link_type: Vec<CSEIndex>,
     // Pass3I
     pub ref_stack: Vec<pass3i::RefItem>,
