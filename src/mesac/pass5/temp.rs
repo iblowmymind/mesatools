@@ -186,6 +186,11 @@ impl Compiler {
             self.own.set_id_extended(sei, false);
             self.own.set_id_link_space(sei, false);
             self.own.set_id_immutable(sei, true);
+            // Mesa's MakeCtxSe leaves `public` unspecified and Temp.mesa never
+            // sets it, so a Xerox temp's public bit is whatever an earlier
+            // compilation in the same compiler session left in that table page
+            // (Alloc.Reset keeps the pages).  A fresh session's pages are zero.
+            self.own.set_id_public(sei, false);
             self.own.set_id_ctx(sei, tc);
             self.own.set_id_type(sei, TYPE_ANY);
         }

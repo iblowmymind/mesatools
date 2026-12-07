@@ -224,6 +224,19 @@ fn mask_pad(mut v: Vec<u16>) -> Vec<u16> {
     v
 }
 
+/// A pass 5 temporary's public bit (word 0, 04000) is uninitialized in the
+/// Xerox compiler: MakeCtxSe leaves it unspecified and Temp.mesa never sets
+/// it, so it holds whatever an earlier compilation in the same session left
+/// in that table page.  Take theirs where ours is a temp (an id with no name
+/// and type TYPE_ANY) and the two differ only in that bit.
+fn mask_temp_public(ours: &[u16], theirs: &mut [u16]) {
+    for i in 0..ours.len().min(theirs.len()) {
+        if ours[i] ^ theirs[i] != 0o4000 || ours[i] & 0x2000 != 0 { continue }
+        let (Some(&ty), Some(&hash)) = (ours.get(i + 1), ours.get(i + 4)) else { continue };
+        if ty & 0x3FFF == crate::mesac::symtab::TYPE_ANY as u16 && hash >> 3 == 0 { theirs[i] = ours[i] }
+    }
+}
+
 /// The differences of our BCD from theirs, by region.
 pub fn compare(ours: &[u8], theirs: &[u8], module: &str) -> Vec<String> {
     let mut d = Vec::new();
@@ -258,7 +271,8 @@ pub fn compare(ours: &[u8], theirs: &[u8], module: &str) -> Vec<String> {
                     let (o, n) = (x.get(13 + 2 * k).copied().unwrap_or(0) as usize, x.get(14 + 2 * k).copied().unwrap_or(0) as usize);
                     x.get(o.min(x.len())..(o + n).min(x.len())).unwrap_or(&[]).to_vec()
                 };
-                let (x, y) = if *name == "ss" { (mask_pad(blk(&sa)), mask_pad(blk(&sb))) } else { (blk(&sa), blk(&sb)) };
+                let (x, mut y) = if *name == "ss" { (mask_pad(blk(&sa)), mask_pad(blk(&sb))) } else { (blk(&sa), blk(&sb)) };
+                if *name == "se" { mask_temp_public(&x, &mut y) }
                 if let Some(s) = first_diff(&x, &y, &(0..0)) { d.push(format!("symbols {name}: {s}")) }
             }
         }
