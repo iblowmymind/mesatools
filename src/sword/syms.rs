@@ -114,7 +114,8 @@ pub fn proc_body(st: &SymTab, e: u16) -> Option<u32> {
 
 /// Variables of a procedure: its own context and its blocks' (not nested procedures').
 pub fn proc_vars(st: &SymTab, bti: u32) -> Vec<Var> {
-    let mut v = ctx_vars(st, st.bb_local_ctx(bti));
+    // the module body's own context holds the globals, which are in the global frame
+    let mut v = if bti == ROOT_BTI { vec![] } else { ctx_vars(st, st.bb_local_ctx(bti)) };
     let size = st.a.t[alloc::BODY].len() as u32;
     let mut stack = vec![st.bb_first_son(bti)];
     let mut guard = 0;

@@ -438,18 +438,23 @@ impl Session {
             let end = to.min(code.len());
             let mut pc = from;
             let mut n = 0;
+            let mut noops = 0;
             while pc < end && n < count {
+                // a procedure of packaged code ends where padding starts
+                if count == usize::MAX && noops >= 4 { let _ = writeln!(t, "           ..."); break; }
                 if let Some(name) = names.get(&(pc as u16)) {
                     let _ = writeln!(t, "{name}:  (entry pc {}, fsi {})", oct(pc as u32), code[pc]);
                     pc += 1;
                     continue;
                 }
                 let i = crate::disasm::decode(&code, pc);
+                noops = if i.name == "NOOP" { noops + 1 } else { 0 };
+                let note = octal_note(&i.note);
                 let here = if mark == Some(pc as u16) { "=>" } else { "  " };
                 let bp = bpcs.iter().any(|b| b.0 as usize == pc);
                 let ops: Vec<String> = i.operands.iter().map(|b| format!("{b}")).collect();
-                let _ = writeln!(t, "{here}{}{:>7}  {:<10} {:<10} {}", if bp { "*" } else { " " }, oct(pc as u32), i.name, ops.join(","), i.note);
-                arr.push(json!({ "pc": pc, "name": i.name, "operands": i.operands, "note": i.note, "break": bp, "current": here == "=>" }));
+                let _ = writeln!(t, "{here}{}{:>7}  {:<10} {:<10} {}", if bp { "*" } else { " " }, oct(pc as u32), i.name, ops.join(","), note);
+                arr.push(json!({ "pc": pc, "name": i.name, "operands": i.operands, "note": note, "break": bp, "current": here == "=>" }));
                 pc += i.len.max(1);
                 n += 1;
             }
@@ -529,3 +534,29 @@ impl Session {
     }
 }
 
+
+/// The disassembler's notes with hex numbers in Mesa octal, like the pcs.
+fn octal_note(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find("0x") {
+        out.push_str(&rest[..i]);
+        let h: String = rest[i + 2..].chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+        match u32::from_str_radix(&h, 16) {
+            Ok(v) => out.push_str(&oct(v)),
+            Err(_) => out.push_str("0x"),
+        }
+        rest = &rest[i + 2 + h.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn notes_in_octal() {
+        assert_eq!(super::octal_note("if 1 -> 0x12"), "if 1 -> 22B");
+        assert_eq!(super::octal_note("0x6cd1"), "66321B");
+    }
+}

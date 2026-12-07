@@ -226,3 +226,15 @@ fn json_commands() {
     assert_eq!(parse_json_command(r#"["read", 4096, 2]"#).unwrap(), vec!["read", "4096", "2"]);
     assert!(parse_json_command(r#"{"args":[]}"#).is_err());
 }
+
+#[test]
+#[ignore]
+fn show_synthesized() {
+    let Some(b) = boot() else { return };
+    let x = synthesize(&b, "show");
+    let mut s = Session::new(World::new(Box::new(ImageTarget::open(&x.file).unwrap())).unwrap(), SymPath::new(vec![pilot_symbols()]));
+    for c in ["status", "processes", "stack vars", &format!("dis frame {}", x.lf_a)] {
+        println!("> {c}\n{}", s.exec_line(c).unwrap().text);
+    }
+    let _ = std::fs::remove_file(&x.file);
+}
