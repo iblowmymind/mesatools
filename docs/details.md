@@ -103,33 +103,90 @@ The loadmap is a short summary, not MakeBoot's listing.
 
 ## compile
 
-`compile` is a port of the front end of the Mesa 14 compiler
-(AMesa/14.0/Compiler): the Scanner, the LALR Parser with its error
-recovery, and Pass1T, whose 256 reduction rules build the parse tree. It is
-driven by the compiler's own parse tables. `src/mesatab.bin` holds the table
-words of MesaTab.bcd, which PGS generated from MesaTab.grammar, so it accepts
-exactly the language the compiler accepted.
+`compile` is a port of the whole Mesa 14 compiler (AMesa/14.0/Compiler). It
+turns one `.mesa` module into a module BCD with its code and symbol segment,
+as the original wrote it.
 
-- Syntax errors are printed as the compiler printed them: the source line, a
-  `↑` under the error, then `Syntax Error [index]` and the text the
-  recovery deleted or inserted. After 25 errors it prints `... Parse
-  abandoned.`. Scanner errors such as `invalid number` follow the same
-  format.
-- `--tree` prints the tree in Debug.PrintTree's format. Node numbers follow
-  the compiler's chunk allocator, so they should match the original's. The
-  exception is predeclared type symbols such as `INTEGER`, which pass 1 gets
-  from the symbol table. They print as `INTEGER[?]`.
+```
+mesatools compile Foo.mesa --search ../bcds --search ../more -o Foo.bcd
+mesatools compile FooDefs.mesa --switches "-b" --header-text COPYRIGHT.txt
+mesatools compile Foo.mesa --tree            # pass 1 only: print the parse tree
+mesatools compile Foo.mesa --debug-pass 3    # tree and symbols after pass 3 on
+```
 
-It was tested on 2,567 `.mesa` files from mesa-archive and the FX sources.
-Of these, 2,562 parse with no
-errors. The other 5 contain real syntax errors: ErrorTab.mesa is missing a
-comma, ExecServer.mesa a `THEN`, and the two Java DataStream files spell
-`UNCOUNTED` as `UNCOUTED`. No output was compared against the original
-compiler, because none was available to run.
+- Pass 1 (`src/compile.rs`) is the Scanner, the LALR Parser with its error
+  recovery, and Pass1T. It is driven by the compiler's own parse tables:
+  `src/mesatab.bin` holds the table words of MesaTab.bcd, which PGS
+  generated from MesaTab.grammar.
+- Passes 2 to 5 (`src/mesac`) are Pass2, the symbol copier that reads the
+  DIRECTORY's interface BCDs, Pass3 (declarations, types, expressions,
+  inline expansion), Pass4 (layout, constants, the BCD tables) and Pass5
+  (code generation, the peephole optimizer, cross jumping and the final
+  code), then ObjectOut and TableOut. Every Mesa module is an `impl
+  Compiler` block with the same procedures, and the tables keep their word
+  layouts, so the symbol segment is the original's word for word.
+- Interfaces are found by file name in the `--search` directories (the
+  source's directory first). A missing one, or one of the wrong version, is
+  reported as the compiler reported it.
+- Errors and warnings print in the compiler's format: the message, then
+  `at Proc[index]:` and the source line.
+- `--switches` takes Mesa's compiler switches (`b` bounds checks, `n` nil
+  checks, `j` cross jumping, `s`, `o`, `w` and the rest; `-` before a letter
+  turns it off).
+- `--header-text` puts a text file right after the BCD header, as Xerox's
+  builds did with their copyright notice.
 
-Passes 2 to 5 are not ported: declarations and type checking, code
-generation, the symbol table and the BCD writer. So `compile` checks syntax
-and shows the tree, but it does not produce a BCD.
+### Tested
+
+The test compiles each source of AMesa/14.0 that has its BCD next to it,
+against the interface BCDs that BCD names, and compares the result with
+the original BCD word for word: the header, every BCD table, the code and
+every block of the symbol segment.
+
+```
+cargo build --release
+./target/release/mesatools compile --archive-test SOURCE.mesa-OR-DIRECTORY
+```
+
+Each interface is found anywhere under the archive (`MESA_ARCHIVE`, by
+default `../yokwe/mesa-archive/Source` as set in `src/harness.rs`) by file
+name and version stamp. Our source and object version stamps, switches and
+object file name are taken from the original. `MESAC_KEEP=DIR` keeps our
+BCD, `MESAC_LOG=1` prints the whole compiler log and `MESAC_PANICS=1` keeps
+panic messages.
+
+Of the 785 sources with a BCD, 208 can't be tested because an interface
+BCD of the right version isn't in the archive. Of the other 577, **570
+compile to the original BCD word for word** (December 2026). The other
+seven:
+
+- `DaybreakMicrocodeTools/Private/CPSymbolImpl` and `CPEvalImpl`: their
+  BCDs were compiled before the edits logged at the end of the sources
+  (May 1985, CP renamed to CPDefs and so on), so the sources name
+  interfaces the BCDs never used. Not a compiler problem.
+- `MesaBasics/Private/CommandPack`: cross jumping keeps the earlier of two
+  identical code sequences where the original kept the later one.
+- `Adobe/Private/AdobeToolsA`: a wrong "cannot be updated" error on a field
+  of a variant record selected by `WITH ... SELECT` through a sequence
+  element.
+- `PilotTools/Private/Script8`, `Script9` and `ScriptGenericCopy`: the
+  compiler panics in pass 5 (CloseItem, GetNode and OutChunks).
+
+The original compiler left a few fields uninitialized, so they hold
+whatever an earlier compilation in the same session left in that table
+page. The test takes the original's value for these, and only these:
+
+- the public bit of pass 5 temporaries and of the implicit imports that
+  Pass3B's SetDefaultImport makes (MakeCtxSe leaves it unspecified);
+- the entryIndex, frameSize and frameOffset of INLINE procedure bodies;
+- the relOffset of block bodies that got no code (inside an INLINE
+  procedure, or dead code like `IF FALSE AND ...`);
+- the pad byte after odd-length strings.
+
+Some interface BCDs in the archive were written with records that lie past
+the end of their table: BcdOpsExtras' inline bodies point to a block body
+that its body table left out. The original compiler read those words from
+the rest of the symbol segment, and so does the port.
 
 ## unboot
 
@@ -366,10 +423,11 @@ two-frame stack in PilotControl). They debug it offline, and over teledebug
 through a NetHub on localhost: stack, variables, breakpoints, patch table,
 writes, and proceed with the original instruction byte.
 
-Not tested against a live machine or a real outload file: no outload files
-are in the archive, and no emulator here runs a teledebug server. The packet
-layouts come from the BCD symbols of TeledebugProtocol and the sources. The
-tests don't cover pcap.
+Sword was also run against a live GlobalView 2.2 world in gvwin-port,
+over a NetHub: status, modules and configurations. The packet layouts come
+from the BCD symbols of TeledebugProtocol and the sources. No real outload
+file has been tried, since none are in the archive, and the tests don't
+cover pcap.
 
 Not done:
 

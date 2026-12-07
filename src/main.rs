@@ -126,7 +126,7 @@ time and net/host from the processor ID. To reproduce an existing BCD byte for b
         #[arg(long)]
         split: bool,
     },
-    /// Build a Pilot boot file from a bound BCD and a MakeBoot parameter file (not yet implemented)
+    /// Build a Pilot boot file from a bound BCD and MakeBoot parameter files (the Mesa 14 MakeBoot)
     Makeboot {
         /// The main bound configuration .bcd
         bcd: PathBuf,
