@@ -20,9 +20,11 @@ pub struct SgRecord {
     pub class: u8,
 }
 
-/// SymbolSegment.FGTEntry: index into source, then the code byte delta or step.
+/// SymbolSegment.FGTEntry: one word, normal [deltaObject (bits 1-7),
+/// deltaSource (bits 8-15)] with tag bit 0 clear, or step [which (bit 1:
+/// source 0, object 1), delta (bits 2-15)] with tag bit 0 set.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct FgtEntry { pub word0: u16, pub word1: u16 }
+pub struct FgtEntry(pub u16);
 
 #[derive(Clone, Debug, Default)]
 pub struct ComData {
@@ -104,7 +106,6 @@ pub struct ComData {
     pub mt_root: Vec<u16>,
     pub mt_root_size: u32,
     /// Word offset in the object file of the fixup area.
-    pub fixup_loc: u32,
 }
 
 impl ComData {
