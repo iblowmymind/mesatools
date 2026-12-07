@@ -41,6 +41,7 @@ pub mod statement;
 pub mod expression;
 pub mod address;
 pub mod store;
+pub mod calls;
 mod pending;
 
 use super::symtab::*;
