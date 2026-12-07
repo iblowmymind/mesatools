@@ -3,7 +3,7 @@
 
 use super::super::alloc;
 use super::super::log::ec;
-use super::super::stubs::c as types;
+use super::super::types;
 use super::super::symops::BitAddress;
 use super::super::symtab::*;
 use super::super::treeops::H;

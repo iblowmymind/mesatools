@@ -30,11 +30,9 @@ pub mod pass3xc;
 #[cfg(test)]
 mod tests;
 
-// Types that agent A's Copier and Types interfaces declare; they come from
-// the stubs until the merge (then: `super::copier::{SEToken, NULL_SE_TOKEN}`
-// and `super::types::Handle`).
-pub use super::stubs::b::types::Handle as TypesHandle;
-pub use super::stubs::b::{SEToken, NULL_SE_TOKEN};
+// Types that the Copier and Types interfaces declare.
+pub use super::types::Handle as TypesHandle;
+pub use super::copier::{SEToken, NULL_SE_TOKEN};
 
 /// A Types.Handle on the compiler's own table (`[syms, sei]`).
 pub fn th(sei: CSEIndex) -> TypesHandle { TypesHandle { stb: super::H::Own, sei } }

@@ -79,7 +79,6 @@ pub mod pass4;
 pub mod objout;
 pub mod ieee;
 pub mod pass5;
-pub mod stubs;
 
 #[allow(unused_imports)]
 pub use symtab::{nn, Link, L, SymTab};

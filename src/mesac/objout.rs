@@ -576,7 +576,7 @@ impl Compiler {
             self.objout_write_words(&fg);
             self.objout_write_words(&text);
             // SymbolSegment.FGTEntry is one word.
-            let entries: Vec<u16> = self.data.fg_table.iter().map(|e| e.word0).collect();
+            let entries: Vec<u16> = self.data.fg_table.iter().map(|e| e.0).collect();
             self.objout_write_words(&entries);
         }
     }
@@ -829,7 +829,7 @@ mod tests {
         c.data.source_file = String::from_utf8(name).unwrap();
         c.data.fg_table = fg[fg[0] as usize..][..fg[1] as usize]
             .iter()
-            .map(|&w| super::super::comdata::FgtEntry { word0: w, word1: 0 })
+            .map(|&w| super::super::comdata::FgtEntry(w))
             .collect();
         fg[2] as usize
     }

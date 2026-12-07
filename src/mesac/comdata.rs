@@ -106,6 +106,7 @@ pub struct ComData {
     pub mt_root: Vec<u16>,
     pub mt_root_size: u32,
     /// Word offset in the object file of the fixup area.
+    pub fixup_loc: u32,
 }
 
 impl ComData {
