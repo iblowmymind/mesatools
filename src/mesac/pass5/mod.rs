@@ -25,6 +25,9 @@ pub mod cgenutil;
 pub mod stackimpl;
 pub mod temp;
 pub mod counting;
+pub mod varutils;
+pub mod varbasics;
+pub mod varmove;
 mod pending;
 
 use super::symtab::*;
@@ -323,6 +326,10 @@ pub struct StatementStateRecord {
 
 // ---------------------------------------------------------------- signals
 
+/// Unwind payload of Code.CodeNotImplemented.
+#[derive(Clone, Copy, Debug)]
+pub struct CodeNotImplemented;
+
 /// The catch phrases for P5.LogHeapFree (SIGNAL [calltree] RETURNS [BOOLEAN,
 /// se Lexeme]) that are enabled, innermost last. Each is one of the handlers
 /// the Mesa code wrote; the fields a handler sets in its caller's frame are
@@ -396,14 +403,11 @@ pub struct State {
     pub cc_info: u32,
     /// The LogHeapFree catch phrases that are enabled.
     pub hf: Vec<Hf>,
-    /// CodeNotImplemented is caught (Statement's ProcInit) while this is
-    /// nonzero; a raise then sets `code_not_implemented`.
-    pub catch_not_implemented: u32,
-    pub code_not_implemented: bool,
 
     pub cgu: cgenutil::State,
     pub stk: stackimpl::State,
     pub tmp: temp::State,
+    pub vu: varutils::State,
 }
 
 impl Compiler {
@@ -415,12 +419,11 @@ impl Compiler {
     /// Code.P5Error: ERROR CodePassError[n].
     pub fn p5_error(&mut self, n: u32) -> ! { panic!("CodePassError[{n}]") }
 
-    /// SIGNAL Code.CodeNotImplemented. When a catch phrase is enabled
-    /// (Statement's ProcInit), it is recorded and the caller unwinds to it;
-    /// otherwise it is an uncaught signal.
-    pub fn p5_code_not_implemented(&mut self) {
-        if self.p5.catch_not_implemented == 0 { panic!("CodeNotImplemented") }
-        self.p5.code_not_implemented = true;
+    /// SIGNAL Code.CodeNotImplemented. Its only catch phrase (Statement's
+    /// StatementTree, unless switch 'd') unwinds the statement, so the raise
+    /// unwinds (without the panic hook) to `p5_catch_not_implemented`.
+    pub fn p5_code_not_implemented(&mut self) -> ! {
+        std::panic::resume_unwind(Box::new(CodeNotImplemented))
     }
 
     /// SIGNAL Code.StackNotEmptyAtStatement (never caught; resumed by the
