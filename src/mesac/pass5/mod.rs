@@ -46,6 +46,8 @@ pub mod flow;
 pub mod flowexp;
 pub mod selection;
 pub mod constructor;
+#[cfg(test)]
+mod tests;
 
 use super::symtab::*;
 use super::Compiler;
