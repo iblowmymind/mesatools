@@ -83,6 +83,9 @@ pub struct Needs {
     pub switches: Vec<(char, bool)>,
     /// The text between the BCD header and its segment table, if any.
     pub header_text: Vec<u8>,
+    /// The object file's name as the compiler was given it (its own module
+    /// entry's file name, spelled as typed: MLoaderimpl.bcd, say).
+    pub object_name: String,
 }
 
 pub fn needs(bcd_bytes: &[u8]) -> Result<Needs> {
@@ -107,6 +110,7 @@ pub fn needs(bcd_bytes: &[u8]) -> Result<Needs> {
     // without symbols (a TableCompiler module, say) the DIRECTORY is unknown
     let (_, words) = read_symbol_segment(bcd_bytes, module.as_bytes()).context("no symbol segment")?;
     let st = symtab_from_segment(&words);
+    let object_name = String::from_utf8_lossy(&st.ht_bytes(st.md_file_id(0))).into_owned();
     let mut mdi = SIZE_MD; // skip OwnMdi
     while mdi < st.md_limit {
         let name = String::from_utf8_lossy(&st.ht_bytes(st.md_file_id(mdi))).into_owned();
@@ -125,7 +129,7 @@ pub fn needs(bcd_bytes: &[u8]) -> Result<Needs> {
     // a copyright notice between the header and the segment table
     let (sg, _) = b.table(bcd::T::Sg);
     let header_text = bcd_bytes.get(bcd::HEADER_WORDS * 2..(sg as usize * 2).max(bcd::HEADER_WORDS * 2)).unwrap_or(&[]).to_vec();
-    Ok(Needs { module, source, object: stamp(b.version()), files, switches, header_text })
+    Ok(Needs { module, source, object: stamp(b.version()), files, switches, header_text, object_name })
 }
 
 /// Make `dir` a directory of links to the interfaces, named as the compiler
@@ -165,7 +169,7 @@ pub fn test_one(index: &Index, source: &Path, bcd_path: &Path, work: &Path) -> V
         switches: n.switches.clone(),
         search: vec![work.to_path_buf()],
         source_name: n.source.0.clone(),
-        object_name: bcd_path.file_name().unwrap().to_string_lossy().into_owned(),
+        object_name: if n.object_name.is_empty() { bcd_path.file_name().unwrap().to_string_lossy().into_owned() } else { n.object_name.clone() },
         source_version: n.source.1,
         object_version: n.object,
         header_text: n.header_text.clone(),
