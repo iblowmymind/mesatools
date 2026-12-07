@@ -631,3 +631,284 @@ fn sort_pack_info(a: &mut [OuterPack], l: u32, u: u32) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! Write IZ.bcd (Sword, a DEFINITIONS module the Mesa 14.0 compiler made)
+    //! again from its own tables: the symbol segment's blocks are loaded into
+    //! the compiler's tables, Pass4B writes the BCD, TableOut the symbol
+    //! segment and EndObjectFile the fixups; the file must be byte-identical.
+    use super::super::{alloc, symtab::*, Compiler, Options};
+    use super::{INNER_PACK_SIZE, OUTER_PACK_SIZE, ST_HEADER_SIZE};
+    use crate::bcd::Bcd;
+
+    const IZ: &str = "/home/claude/yokwe/mesa-archive/Source/AMesa/14.0/Sword/Private/IZ.bcd";
+
+    fn load(c: &mut Compiler, table: usize, words: &[u16]) {
+        let base = c.own.a.words(table, words.len() as u32);
+        for (i, &w) in words.iter().enumerate() {
+            c.own.set_word(table, base + i as u32, w);
+        }
+    }
+
+    fn first_diff(a: &[u8], b: &[u8]) -> Option<usize> {
+        (0..a.len().max(b.len())).find(|&i| a.get(i) != b.get(i))
+    }
+
+    /// The words of a file, and those of its first module's symbol segment.
+    fn read(path: &str) -> Option<(Vec<u8>, Vec<u16>, Bcd, usize)> {
+        let bytes = std::fs::read(path).ok()?;
+        let words: Vec<u16> = bytes.chunks(2).map(|p| ((p[0] as u16) << 8) | *p.get(1).unwrap_or(&0) as u16).collect();
+        let bcd = Bcd::parse(&words).unwrap();
+        let m = &bcd.modules()[0];
+        let sg = bcd.segment(m.sseg).unwrap();
+        let start = (sg.base as usize - 1) * 256;
+        Some((bytes, words, bcd, start))
+    }
+
+    /// A compiler whose tables and ComData are those the symbol segment
+    /// `seg` was written from.
+    fn compiler_for(seg: &[u16]) -> Compiler {
+        let h = &seg[..ST_HEADER_SIZE as usize];
+        let block = |at: u32| {
+            let (o, n) = (h[at as usize] as usize, h[at as usize + 1] as usize);
+            &seg[o..o + n]
+        };
+        let mut c = Compiler::new(Vec::new(), Options::default());
+        c.own.a.chunkify(alloc::TREE);
+        c.own.tree_initialize();
+        // The trees WriteExtension wrote, each node allocated again as the
+        // compiler allocates it (a chunk of at least three words), with the
+        // links to its sons relocated; writing them again puts each node
+        // where it was written.
+        let mut map = std::collections::HashMap::new();
+        let reloc = |map: &std::collections::HashMap<u32, u32>, w: u16| match Link(w).kind() {
+            L::Subtree(i) if i != 0 && Link(w) != END_MARK => Link::subtree(map[&i]).0,
+            _ => w,
+        };
+        if h[sth::EXT as usize + 1] != 0 {
+            let tree = block(sth::TREE);
+            assert_eq!(&c.own.a.bounds(alloc::TREE)[..SIZE_TREE_NODE as usize], &tree[..SIZE_TREE_NODE as usize], "the null tree node");
+            let mut p = SIZE_TREE_NODE as usize;
+            while p < tree.len() {
+                let w0 = tree[p];
+                let mut nw = SIZE_TREE_NODE as usize + (w0 & 7) as usize;
+                if ((w0 >> 7) & 0xFF) as u32 == nn::LIST && w0 & 7 == 0 {
+                    nw = SIZE_TREE_NODE as usize + 1 + tree[p + 2..].iter().position(|&w| w == END_MARK.0).unwrap();
+                }
+                let q = c.own.a.get_chunk(nw as u32, alloc::TREE);
+                for k in 0..nw {
+                    let v = if k < SIZE_TREE_NODE as usize { tree[p + k] } else { reloc(&map, tree[p + k]) };
+                    c.own.set_word(alloc::TREE, q + k as u32, v);
+                }
+                map.insert(p as u32, q);
+                p += nw;
+            }
+        }
+        c.own.hash_vec.copy_from_slice(block(sth::HV));
+        load(&mut c, alloc::HT, block(sth::HT));
+        load(&mut c, alloc::SS, block(sth::SS));
+        load(&mut c, alloc::SE, block(sth::SE));
+        load(&mut c, alloc::CTX, block(sth::CTX));
+        load(&mut c, alloc::MD, block(sth::MD));
+        let body_top = (h[sth::EP_MAP as usize] - h[sth::BODY as usize]) as usize;
+        load(&mut c, alloc::BODY, &seg[h[sth::BODY as usize] as usize..][..body_top]);
+        load(&mut c, alloc::LT, block(sth::LIT));
+        // The written literals' links are LTIndexes from the compile's litBias
+        // (its whole literal table); pad the table to that size so that the
+        // copies TableOut makes land where they did.
+        let mut last = [None; LIT_HV_LENGTH];
+        let (mut lti, mut bias) = (0, None);
+        while lti < c.own.a.top(alloc::LT) {
+            let (hv, size) = if c.own.lt_kind(lti) == lit::SHORT {
+                (c.own.lt_value(lti) as usize % LIT_HV_LENGTH, SIZE_LT_SHORT)
+            } else {
+                let n = c.own.lt_length(lti);
+                let v = (0..n).fold(0u16, |v, k| v.wrapping_add(c.own.lt_long_value(lti, k)));
+                (v as usize % LIT_HV_LENGTH, SIZE_LT_LONG + n)
+            };
+            if c.own.lt_link(lti) != LT_NULL {
+                let b = c.own.lt_link(lti) - last[hv].expect("a literal's link");
+                assert!(bias.map_or(true, |x| x == b), "litBias");
+                bias = Some(b);
+            }
+            last[hv] = Some(lti);
+            lti += size;
+        }
+        if let Some(b) = bias {
+            let pad = b - c.own.a.top(alloc::LT);
+            c.own.a.words(alloc::LT, pad);
+        }
+        load(&mut c, alloc::EXT, block(sth::EXT));
+        for exti in (0..c.own.a.top(alloc::EXT)).step_by(SIZE_EXT as usize) {
+            let w = c.own.word(alloc::EXT, exti + 1);
+            c.own.set_word(alloc::EXT, exti + 1, reloc(&map, w));
+        }
+        c.data.def_body_limit = h[sth::BODY as usize + 1] as u32;
+        c.data.interface = sth_definitions_file(h);
+        c.data.module_ctx = sth_directory_ctx(h);
+        c.data.import_ctx = h[sth::IMPORT_CTX as usize] as u32;
+        c.data.main_ctx = h[sth::OUTER_CTX as usize] as u32;
+        c.own.main_ctx = c.data.main_ctx;
+        c.data.object_version = Stamp::from_words(&h[1..4]);
+        c.data.compiler_version = Stamp::from_words(&h[4..7]);
+        c.data.source_version = Stamp::from_words(&h[7..10]);
+        c.data.switches = super::super::sequencer::default_switches();
+        c
+    }
+
+    /// TableOut for a PROGRAM: the package tables, the constant tables and
+    /// the fine grain table, after the BCD and code pages (copied from the
+    /// file). What pass 5 left in ComData is read back from the segment.
+    /// A DEFINITIONS module's segment is written the same way, without these.
+    fn check_table_out(path: &str) -> Result<(), String> {
+        let Some((bytes, words, _, start)) = read(path) else { return Ok(()) };
+        let seg = &words[start..];
+        let mut c = compiler_for(seg);
+        let h = &seg[..ST_HEADER_SIZE as usize];
+        let fg_at = (start + h[sth::FG_REL_PG_BASE as usize] as usize * 256) * 2;
+        let mut fg_name_len = 0;
+        if !c.data.interface {
+            fg_name_len = program_data(&mut c, seg);
+        }
+        c.obj.bytes = bytes[..start * 2].to_vec();
+        c.obj.pos = start * 2;
+        c.table_out();
+        if c.data.sym_seg.base as usize != start / 256 + 1 {
+            return Err(format!("{path}: symbols at page {}", c.data.sym_seg.base));
+        }
+        // As in the BCD's name strings, the pad byte after an odd-length
+        // source file name is heap garbage in some files; it is not compared.
+        let pad = fg_at + 8 + fg_name_len;
+        if fg_name_len % 2 == 1 && pad < c.obj.bytes.len() {
+            c.obj.bytes[pad] = bytes[pad];
+        }
+        if let Some(i) = first_diff(&c.obj.bytes, &bytes) {
+            let w = |b: &[u8], j: usize| -> Vec<u16> { b[j.min(b.len())..(j + 16).min(b.len())].chunks(2).map(|p| u16::from_be_bytes([p[0], *p.get(1).unwrap_or(&0)])).collect() };
+            let j = i & !1;
+            return Err(format!(
+                "{path}: first difference at symbol segment word {}: wrote {:?}, file has {:?}",
+                (i - start * 2) / 2,
+                w(&c.obj.bytes, j),
+                w(&bytes, j)
+            ));
+        }
+        Ok(())
+    }
+
+    /// What pass 5 left in ComData for a PROGRAM, read back from its symbol
+    /// segment; returns the length of the source file name.
+    fn program_data(c: &mut Compiler, seg: &[u16]) -> usize {
+        let h = &seg[..ST_HEADER_SIZE as usize];
+        let n = h[sth::INNER_PACK as usize + 1] as u32;
+        c.data.n_inner_bodies = n / INNER_PACK_SIZE;
+        let (o, n) = (h[sth::OUTER_PACK as usize] as usize, h[sth::OUTER_PACK as usize + 1] as usize);
+        c.data.n_bodies = (n as u32 / OUTER_PACK_SIZE) - 1 + c.data.n_inner_bodies;
+        for r in seg[o..o + n].chunks(3) {
+            if (r[2] & 0xFF) as u32 == c.data.n_bodies {
+                c.data.catch_bytes = r[1] as u32;
+            }
+        }
+        let mut k = h[sth::CONST as usize] as usize;
+        let nc = seg[k] as usize * 2;
+        load(c, alloc::CONST, &seg[k + 1..k + 1 + nc]);
+        k += 1 + nc;
+        let n = seg[k] as usize;
+        c.data.code_offset_list = seg[k + 1..k + 1 + n].iter().map(|&w| w as u32).collect();
+        k += 1 + n;
+        let n = seg[k] as usize;
+        c.data.code_byte_offset_list = seg[k + 1..k + 1 + n].iter().map(|&w| w as u32).collect();
+        k += 1 + n;
+        let n = seg[k] as usize;
+        c.data.jump_indirect_list = (0..n).map(|i| (seg[k + 1 + 2 * i] as u32, seg[k + 2 + 2 * i] as u32)).collect();
+        let fg = &seg[h[sth::FG_REL_PG_BASE as usize] as usize * 256..];
+        let name: Vec<u8> = fg[4..].iter().flat_map(|w| w.to_be_bytes()).take(fg[2] as usize).collect();
+        c.data.source_file = String::from_utf8(name).unwrap();
+        c.data.fg_table = fg[fg[0] as usize..][..fg[1] as usize]
+            .iter()
+            .map(|&w| super::super::comdata::FgtEntry { word0: w, word1: 0 })
+            .collect();
+        fg[2] as usize
+    }
+
+    #[test]
+    fn table_out_programs() {
+        const A: &str = "/home/claude/yokwe/mesa-archive/Source/AMesa/14.0/";
+        for f in ["SymTool/Private/FopNames.bcd", "Tajo/Private/VersionImpl.bcd", "Compiler/Private/Calls.bcd", "Compiler/Private/CgenUtil.bcd"] {
+            check_table_out(&format!("{A}{f}")).unwrap();
+        }
+    }
+
+    /// TableOut over every PROGRAM BCD named in $MESAC_TABLEOUT_FILES
+    /// (one path a line): `cargo test table_out_many -- --ignored`.
+    #[test]
+    #[ignore]
+    fn table_out_many() {
+        let Ok(list) = std::env::var("MESAC_TABLEOUT_FILES") else { return };
+        let files = std::fs::read_to_string(list).unwrap();
+        let (mut ok, mut bad) = (0, Vec::new());
+        for f in files.lines() {
+            match std::panic::catch_unwind(|| check_table_out(f)) {
+                Ok(Ok(())) => ok += 1,
+                Ok(Err(e)) => bad.push(e),
+                Err(_) => bad.push(format!("{f}: panicked")),
+            }
+        }
+        for e in &bad {
+            eprintln!("{e}");
+        }
+        eprintln!("{ok} identical, {} different", bad.len());
+    }
+
+    #[test]
+    fn rewrite_iz_bcd() {
+        let Some((bytes, words, bcd, start)) = read(IZ) else { return };
+        let mut c = compiler_for(&words[start..]);
+        c.data.source_file = "IZ.mesa".to_string();
+        c.data.switches = super::super::sequencer::default_switches();
+
+        // The module's id list (IZ) and DIRECTORY (IT).
+        let id = |c: &Compiler, name: &[u8]| {
+            let mut sei = c.own.first_ctx_se(c.data.module_ctx);
+            while sei != ISE_NULL && c.own.ht_bytes(c.own.id_hash(sei)) != name {
+                sei = c.own.next_se(sei);
+            }
+            assert_ne!(sei, ISE_NULL);
+            sei
+        };
+        let ids = Link::symbol(id(&c, b"IZ"));
+        c.own.push_tree(Link::symbol(id(&c, b"IT")));
+        c.own.push_node(nn::ITEM, 1);
+        let directory = c.own.pop_tree();
+
+        c.start_object_file();
+        c.p4_init_bcd(ids);
+        c.p4_assign_imports(TREE_NULL);
+        c.p4_process_directory(directory);
+        c.p4_process_imports(TREE_NULL);
+        c.p4_process_exports(TREE_NULL);
+        c.p4_finish_bcd(ids);
+        c.table_out();
+        c.end_object_file(true);
+
+        // The pad byte after an odd-length name string is whatever the
+        // compiler's heap held there ('o' in IZ.bcd); it is not compared.
+        let mut out = c.obj.bytes.clone();
+        let ss = bcd.table(crate::bcd::T::Ss).0 as usize * 2;
+        let n = ((bytes[ss] as usize) << 8) | bytes[ss + 1] as usize;
+        if n % 2 == 1 && ss + 4 + n < out.len() {
+            out[ss + 4 + n] = bytes[ss + 4 + n];
+        }
+        let out = &out;
+        if let Some(i) = first_diff(out, &bytes) {
+            panic!(
+                "first difference at byte {i} (word {}): wrote {:?}, IZ.bcd has {:?} (lengths {} and {})",
+                i / 2,
+                &out[i & !1..(i & !1) + 8.min(out.len() - (i & !1))],
+                &bytes[i & !1..(i & !1) + 8.min(bytes.len() - (i & !1))],
+                out.len(),
+                bytes.len()
+            );
+        }
+    }
+}

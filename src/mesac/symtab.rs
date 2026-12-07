@@ -566,14 +566,14 @@ flags!(alloc::BODY;
     bb_resident, set_bb_resident: 10, 0, 1;
     bb_entry, set_bb_entry: 10, 1, 1;
     bb_internal, set_bb_internal: 10, 2, 1;
-    bb_safe, set_bb_safe: 10, 11, 1;
-    bb_arg_updated, set_bb_arg_updated: 10, 12, 1;
-    bb_name_safe, set_bb_name_safe: 10, 13, 1;
-    bb_needs_fixup, set_bb_needs_fixup: 10, 14, 1;
+    bb_safe, set_bb_safe: 10, 12, 1;
+    bb_arg_updated, set_bb_arg_updated: 10, 13, 1;
+    bb_name_safe, set_bb_name_safe: 10, 14, 1;
+    bb_needs_fixup, set_bb_needs_fixup: 10, 15, 1;
 );
 fields!(alloc::BODY;
-    bb_link_which, set_bb_link_which: 0, 0, 1;   // sibling 0, parent 1
-    bb_link_index, set_bb_link_index: 0, 1, 15;
+    bb_link_which, set_bb_link_which: 0, 1, 1;   // sibling 0, parent 1 (BodyLink is 15 bits, right-justified)
+    bb_link_index, set_bb_link_index: 0, 2, 14;
     bb_first_son, set_bb_first_son: 1, 0, 16;
     bb_type, set_bb_type: 2, 0, 16;
     bb_local_ctx, set_bb_local_ctx: 3, 0, 11;
@@ -590,7 +590,7 @@ fields!(alloc::BODY;
     bb_id, set_bb_id: 8, 2, 14;
     bb_io_type, set_bb_io_type: 9, 0, 14;
     bb_entry_index, set_bb_entry_index: 10, 3, 8;
-    bb_hints, set_bb_hints: 10, 11, 4;
+    bb_hints, set_bb_hints: 10, 12, 4;            // bit 11 is a gap (archive BCDs)
     bb_nesting, set_bb_nesting: 11, 0, 2;         // Outer 0, Inner 1, Catch 2
     bb_frame_offset, set_bb_frame_offset: 11, 2, 14;
     bb_catch_index, set_bb_catch_index: 12, 0, 16;
