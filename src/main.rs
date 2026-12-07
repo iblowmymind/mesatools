@@ -15,6 +15,7 @@ mod makeboot;
 mod messages;
 mod opcodes;
 mod symbols;
+mod sword;
 mod tip;
 mod unbind;
 mod words;
@@ -169,8 +170,8 @@ time and net/host from the processor ID. To reproduce an existing BCD byte for b
         #[arg(long)]
         tree: bool,
     },
-    /// Teledebug a remote Pilot machine like Sword (not yet implemented)
-    Sword { host: String },
+    /// Debug a Pilot world like Xerox's Sword: a machine over teledebug (NetHub or pcap), or a boot/outload image
+    Sword(sword::SwordArgs),
     /// Compile a TIP table (.TIP) into its compiled form (.TIPC)
     Tip {
         /// The .TIP source
@@ -377,7 +378,7 @@ fn run(cmd: Cmd) -> Result<()> {
             eprintln!("{name}: pass 1 complete, {} lines, no errors. Passes 2-5 (semantics, code, symbols, BCD) are not implemented.", r.lines);
             Ok(())
         }
-        Cmd::Sword { .. } => not_yet("sword", "See README.md, 'Status'."),
+        Cmd::Sword(a) => sword::run(a),
         Cmd::Tip { source, output, opaque, expand } => {
             let src = std::fs::read(&source).with_context(|| format!("reading {}", source.display()))?;
             if expand {
