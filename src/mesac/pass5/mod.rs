@@ -32,6 +32,10 @@ pub mod peepholeu;
 pub mod peepholez;
 pub mod peepholea;
 pub mod peepholeq;
+pub mod final_;
+pub mod djumps;
+pub mod crossjump;
+pub mod outcode;
 mod pending;
 
 use super::symtab::*;
@@ -413,6 +417,8 @@ pub struct State {
     pub tmp: temp::State,
     pub vu: varutils::State,
     pub peep: peepholeu::State,
+    pub fin: final_::State,
+    pub oc: outcode::State,
 }
 
 impl Compiler {
