@@ -12,6 +12,5 @@ impl Compiler {
     pub fn p5_all(&mut self, t: Link, node: TreeIndex, options: StoreOptions) -> Lexeme { todo!("All {t:?} {node} {options:?}") }
     pub fn p5_new(&mut self, node: TreeIndex) -> Lexeme { todo!("New {node}") }
     pub fn p5_narrow_exp(&mut self, node: TreeIndex) -> Lexeme { todo!("NarrowExp {node}") }
-    pub fn p5_flow_exp(&mut self, node: TreeIndex) -> Lexeme { todo!("FlowExp {node}") }
     pub fn p5_variant_construct(&mut self, t1: Link, t2: Link, options: StoreOptions) { todo!("VariantConstruct {t1:?} {t2:?} {options:?}") }
 }

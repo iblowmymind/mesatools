@@ -43,6 +43,7 @@ pub mod address;
 pub mod store;
 pub mod calls;
 pub mod flow;
+pub mod flowexp;
 mod pending;
 
 use super::symtab::*;
