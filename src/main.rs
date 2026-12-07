@@ -15,6 +15,7 @@ mod keys;
 mod makeboot;
 mod messages;
 mod opcodes;
+mod pcfa;
 mod symbols;
 mod tip;
 mod unbind;
@@ -221,14 +222,44 @@ time and net/host from the processor ID. To reproduce an existing BCD byte for b
         /// Output listing (default: standard output)
         output: Option<PathBuf>,
     },
-    /// Turn a folder into a ViewPoint application (not yet implemented)
+    /// Turn a folder into a ViewPoint application (not implemented; use pcfa --application)
     Applize { folder: PathBuf, output: Option<PathBuf> },
-    /// Turn a ViewPoint application into a folder (not yet implemented)
+    /// Turn a ViewPoint application into a folder (not implemented; use unpcfa)
     Unapplize { app: PathBuf, output: Option<PathBuf> },
-    /// Serialize a directory into GlobalView PC File Access form (not yet implemented)
-    Pcfa { input: PathBuf, output: Option<PathBuf> },
-    /// Deserialize GlobalView PC File Access form into a directory (not yet implemented)
-    Unpcfa { input: PathBuf, output: Option<PathBuf> },
+    /// Pack a host file or directory into a GlobalView PC File Access (NSInterop) file
+    Pcfa {
+        /// The file or directory (a directory becomes an NSFile folder)
+        input: PathBuf,
+        /// The interop file (default: the input's name with .VP added)
+        output: Option<PathBuf>,
+        /// Make the top folder an NSFile application instead of a folder
+        #[arg(long, conflicts_with = "ns_type")]
+        application: bool,
+        /// NSFile type for the top item (a number, decimal or 0x hex)
+        #[arg(long = "type", value_parser = parse_number)]
+        ns_type: Option<u32>,
+        /// Ignore the .nsinterop sidecars unpcfa writes (make every attribute afresh)
+        #[arg(long)]
+        no_meta: bool,
+    },
+    /// Unpack a GlobalView PC File Access (NSInterop) file into a host file or directory
+    Unpcfa {
+        /// The interop file
+        input: PathBuf,
+        /// The file or directory to create (default: the item's NS name, in the current directory)
+        output: Option<PathBuf>,
+        /// Do not write the .nsinterop sidecars that let pcfa rebuild the file exactly
+        #[arg(long)]
+        no_meta: bool,
+    },
+}
+
+fn parse_number(s: &str) -> std::result::Result<u32, String> {
+    match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(h) => u32::from_str_radix(h, 16),
+        None => s.parse(),
+    }
+    .map_err(|e| format!("{s:?}: {e}"))
 }
 
 fn main() {
@@ -475,9 +506,28 @@ fn run(cmd: Cmd) -> Result<()> {
         }
         Cmd::Applize { .. } | Cmd::Unapplize { .. } => not_yet("applize/unapplize",
             "An application is a folder whose NSFile type is changed; outside ViewPoint it only exists inside\n\
-             a PC File Access (NSInterop) file, whose format is not yet known (see 'pcfa'). See README.md, 'Status'."),
-        Cmd::Pcfa { .. } | Cmd::Unpcfa { .. } => not_yet("pcfa/unpcfa",
-            "PC File Access stores files in NSInterop format (a 512-byte header, then the serialized NS file).\n\
-             Only the NSInterop interface is available, not its implementation or sample files. See README.md, 'Status'."),
+             a PC File Access (NSInterop) file. Use 'mesatools pcfa --application DIR' to pack a directory as an\n\
+             application, and 'mesatools unpcfa FILE' to unpack an application into a directory."),
+        Cmd::Pcfa { input, output, application, ns_type, no_meta } => {
+            let ns_type = if application { Some(pcfa::TYPE_APPLICATION) } else { ns_type };
+            let i = pcfa::pack(&input, &pcfa::PackOptions { ns_type, no_meta })?;
+            let out = output.unwrap_or_else(|| {
+                let mut n = input.file_name().map(|n| n.to_os_string()).unwrap_or_else(|| "out".into());
+                n.push(".VP");
+                input.with_file_name(n)
+            });
+            std::fs::write(&out, i.to_bytes()).with_context(|| format!("writing {}", out.display()))?;
+            println!("{}: {}", out.display(), pcfa::describe(&i));
+            Ok(())
+        }
+        Cmd::Unpcfa { input, output, no_meta } => {
+            let d = std::fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
+            let i = pcfa::parse(&d).with_context(|| input.display().to_string())?;
+            let out = output.unwrap_or_else(|| PathBuf::from(pcfa::host_name(i.root.entry.name())));
+            let u = pcfa::unpack(&i, &out, !no_meta)?;
+            println!("{}: {} (written as files: {}, folders: {}, from applications: {})", out.display(),
+                pcfa::describe(&i), u.files, u.folders, u.applications);
+            Ok(())
+        }
     }
 }
