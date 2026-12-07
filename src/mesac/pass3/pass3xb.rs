@@ -24,7 +24,7 @@ enum AttrClass { Short, Long, Real }
 
 /// The selection driver of SelectExp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Driver { Case, Discrimination }
+pub(super) enum Driver { Case, Discrimination }
 
 impl Compiler {
     pub fn p3_pass3xb_init(&mut self) {
