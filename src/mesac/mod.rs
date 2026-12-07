@@ -33,6 +33,30 @@
 //!   `SymTab::fill_ctx_se`) or a field the handler sets; an ERROR that is
 //!   never caught is a `panic!`.
 //! * Records written with omitted fields are zeroed first, then filled.
+//! * A SymbolTable.Handle parameter that is the compiler's own table
+//!   (dataPtr.ownSymbols, the usual `syms`/`h`) is dropped. One that names a
+//!   table the Copier read from another module's BCD is a `usize` index into
+//!   `self.ext` (and `H::Ext(i)` where `treeops` takes an `H`).
+//! * TreeOps Decode*/Encode* and SymbolOps To*/From* are identity casts here
+//!   (everything is `u32`), so just use the value; ToBitAddr/FromBitAddr are
+//!   `BitAddress::from_unspec`/`to_unspec`.
+//! * STRING, LONG STRING and String.SubString parameters are `&[u8]`; a
+//!   string result is `Vec<u8>`.
+//! * A record type an interface declares (P3.Attr, P4.Attr, P4.Prop, P5's
+//!   Lexeme and Var, ...) is a Rust struct (Copy, Clone, Default, Debug) of
+//!   the same CamelCase name in that interface's module (`pass3`, `pass4`,
+//!   `pass5`, ...), with snake_case fields. A Mesa enumeration is a set of
+//!   `u32` constants in a submodule named after it in snake case.
+//! * Several results become a tuple, in order; VAR or POINTER TO results
+//!   become results too.
+//! * Copier signals (FileProblem, FileVersion, FileVersionMix,
+//!   TableRelocated, CopyingInline, UnknownModule) are handled inside the
+//!   Copier the way Pass3 and Pass3B handled them (log, then resume), and
+//!   their callers ignore them.
+//! * Each port agent writes only its own modules. A call into a procedure
+//!   another agent owns that does not exist yet gets a `todo!()` body with the
+//!   signature these rules give it in `stubs/<agent>.rs`; the stubs are
+//!   deleted when the work is merged.
 
 pub mod alloc;
 pub mod symtab;
@@ -55,6 +79,7 @@ pub mod pass4;
 pub mod objout;
 pub mod ieee;
 pub mod pass5;
+pub mod stubs;
 
 #[allow(unused_imports)]
 pub use symtab::{nn, Link, L, SymTab};

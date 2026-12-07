@@ -108,6 +108,8 @@ impl SymTab {
     pub fn next_level(&self, cl: u32) -> (u32, bool) {
         if cl < LAST_CONTEXT_LEVEL { (cl + 1, false) } else { (cl, true) }
     }
+    /// SymbolOps.BlockLevel.
+    pub fn block_level(cl: u32) -> u32 { if cl == LG { LL } else { cl } }
     fn circular(&self, ctx: CTXIndex) -> bool {
         self.ctx_tag(ctx) == ctx_tag::INCLUDED && !self.ctx_reset(ctx)
     }
