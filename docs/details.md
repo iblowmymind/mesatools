@@ -253,4 +253,142 @@ Not implemented. Teledebugging also requires XNS/PUP over Npcap or Dodo NetHub. 
   
 ## pcfa and unpcfa
 
-Not implemented. GlobalView PC File Access stores files in NSInterop "interoperability" format: a 512-byte header (stored date, sizes, NS type, dates, name, version, copy level, client data), then the serialized NS file. An application is a folder whose NSFile type has been changed. Outside ViewPoint it only exists inside such an interop file, so unpcfa should convert application -> folder by default and pcfa should normally convert folders to NSFile folders (and their contents should be mapped too) but have a command line argument that converts a folder into a NSFile application.
+GlobalView PC File Access keeps NS files on the PC in NSInterop
+("interoperability") format: a 512-byte header, then the serialized NS file.
+
+```
+mesatools unpcfa FILE.VP [OUT] [--no-meta]
+mesatools pcfa DIR-OR-FILE [OUT.VP] [--application | --type N] [--no-meta]
+```
+
+- `unpcfa` writes a file's data segment as a host file and a folder as a
+  host directory, recursively. An application (a folder whose NSFile type
+  is 4387, 0x1123) becomes a plain directory. The default output is the
+  item's NS name in the current directory. Modification times are set from
+  modifiedOn.
+- `pcfa` packs a host file as one NS file (type 0 unless `--type`), or a
+  directory as an NSFile folder with its contents mapped recursively.
+  `--application` makes the top folder an application. The default output
+  is the input's name with `.VP` added.
+- Names are XString; on the host they use the text form of `unmsg` (JIS X
+  0208 characters as Unicode, `\x2F` for `/`).
+
+### Sidecars
+
+What a host file system cannot hold goes into hidden sidecars, unless you
+pass `--no-meta`. That covers createdOn, the header, the attribute block,
+the other segments of a document and the order of a folder's children.
+
+- A file `F` gets `.F.nsinterop` next to it. It holds the file's interop
+  entry without the data segment's bytes.
+- A folder `D` gets `D/.nsinterop`, which holds:
+  - the folder's own entry;
+  - for the top folder of a file, the container header;
+  - the host names of its children, in order, one per line.
+
+When a sidecar is present, `pcfa` uses it and updates only what changed on
+the host:
+- the data, with its sizes;
+- modifiedOn, when the host time differs;
+- the name, when the host file was renamed;
+- the children and their count.
+
+New items get a fresh attribute block in the form GlobalView writes. The
+user name is GlobalView's default `BWS:BWS:CatalogImpl`. File IDs are
+numbered from 1.
+
+### Format
+
+This comes from GlobalView's own NSInterop modules in the GVWin boot file,
+checked against the archive's installation media. The modules are
+NSInteropHeaderImpl, NSInteropAttrImpl, NSInteropTarImpl and
+NSTranslateImpl. Numbers are big-endian, and times are Xerox seconds since
+1901 (Unix + 2177452800; 0x7E059280 means "none").
+
+Header fields:
+
+| offset | field |
+|---|---|
+| 0x00 | seal 0x17EE (0x0A65 for type 0x1100), header version 1 |
+| 0x04 | stored date |
+| 0x08 | entry size, header included (the whole file for a container) |
+| 0x0C | NSFile type |
+| 0x10 | createdOn |
+| 0x14 | modifiedOn |
+| 0x18 | stored size (each segment rounded up to 512, summed; 0 for a folder) |
+| 0x1C | name (100 bytes), length at 0x80, XString context at 0x82 |
+| 0x86 | NSFile version |
+| 0x88 | copy level: 0 = folder tree follows, 1 = one file follows |
+| 0x89 | isDirectory |
+| 0x8A | number of children |
+| 0x92 | client data length (≤ 360), data at 0x96 |
+| 0x1FE | 0xFFFF |
+
+A file (copy level 1) is followed by:
+- a segment table: length, attribute block length, then (length, ID) for
+  each segment;
+- the attribute block (1024 or 2048 bytes);
+- the segments.
+
+Segment 0 is the data; documents have more segments.
+
+A folder or application (copy level 0) is followed by tar entries. Each
+entry is a tar header followed by a copy-level-1 entry. The tar header has
+the name made PC-safe, a blank checksum and type `0`:
+- `:`, `=` and `@` are doubled;
+- bytes from 0xC0 up become `=` plus a code letter, and 0x80 to 0xBF become
+  `@` plus a code letter;
+- control characters and ``space!"$&'()*-/;<>?[\]^`{|}~`` become `:` plus a
+  code letter.
+
+The entries are the folder itself, then everything in it, in pre-order; each
+folder's child count gives the nesting.
+
+The attribute block starts with a fixed part:
+
+| offset | field |
+|---|---|
+| 0x0C | file ID |
+| 0x14 | size in bytes |
+| 0x24 | version |
+| 0x2C | parent ID |
+| 0x34 | type |
+| 0x3C | createdOn |
+| 0x40 | (another time, usually modifiedOn) |
+| 0x44 | modifiedOn |
+| 0x4C | number of children |
+
+After the fixed part comes a directory at 0x8A of (type, flags and end
+offset) entries, followed by their values:
+- the name;
+- createdBy, filedBy and modifiedBy (Clearinghouse names);
+- readBy;
+- the access lists;
+- an internal record;
+- application-defined attributes.
+
+### Tested
+
+- Unit tests round-trip files and nested folders, including JIS names, an
+  empty folder and an empty file:
+  - `pcfa` then `unpcfa` gives the same tree and times;
+  - with sidecars, a second `pcfa` gives the identical file;
+  - changed and added files are picked up.
+- With `PCFA_SAMPLES` set to a directory of interop files, `cargo test
+  pcfa` reads every one and writes it back byte for byte, then runs
+  `unpcfa` and `pcfa` and checks that the result is identical. The 117
+  sample files in the archive's media pass, including:
+  - folders;
+  - two applications inside a folder;
+  - documents with four segments;
+  - a 2048-byte attribute block;
+  - files from an older writer.
+
+### Limits
+
+- 104 installation files in the media use a folder container that is not
+  GlobalView's tar layout (possibly compressed or split over disks).
+  `unpcfa` reports them as unsupported.
+- The meaning of several fixed attribute fields, the internal record and the
+  directory flags is not known. A freshly made attribute block copies
+  GlobalView's values, but it has not been tried in GlobalView itself.
