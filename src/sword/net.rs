@@ -76,14 +76,28 @@ impl NetDevice for NetHub {
 
 /// A minimal NetHub: relay every frame to all other clients.  Runs until
 /// the listener fails.
+/// How long the hub keeps a debuggee's mayday for debuggers that join later.
+/// A debuggee broadcasts one when it stops and then every 30 s, but none once
+/// a debugger has talked to it; Sword probes each replayed sender, so an old
+/// one costs a fraction of a second.
+pub const MAYDAY_KEEP: Duration = Duration::from_secs(600);
+
 pub fn run_hub(l: TcpListener) {
     let clients: Arc<Mutex<Vec<(usize, TcpStream)>>> = Arc::new(Mutex::new(Vec::new()));
+    // the last mayday from each debuggee, newest last
+    let maydays: Arc<Mutex<Vec<(u64, std::time::Instant, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
     for (id, s) in l.incoming().enumerate() {
         let Ok(s) = s else { break };
         let _ = s.set_nodelay(true);
-        let Ok(w) = s.try_clone() else { continue };
+        let Ok(mut w) = s.try_clone() else { continue };
+        {
+            let mut m = maydays.lock().unwrap();
+            m.retain(|(_, t, _)| t.elapsed() < MAYDAY_KEEP);
+            for (_, _, b) in m.iter().rev() { let _ = w.write_all(b); }
+        }
         clients.lock().unwrap().push((id, w));
         let clients = clients.clone();
+        let maydays = maydays.clone();
         std::thread::spawn(move || {
             let mut s = s;
             let mut len = [0u8; 2];
@@ -92,6 +106,11 @@ pub fn run_hub(l: TcpListener) {
                 if s.read_exact(&mut f).is_err() { break; }
                 let mut b = len.to_vec();
                 b.extend_from_slice(&f);
+                if let Some(h) = super::teledebug::mayday_sender(&f) {
+                    let mut m = maydays.lock().unwrap();
+                    m.retain(|(mh, _, _)| *mh != h);
+                    m.push((h, std::time::Instant::now(), b.clone()));
+                }
                 for (cid, c) in clients.lock().unwrap().iter_mut() {
                     if *cid != id { let _ = c.write_all(&b); }
                 }
@@ -288,5 +307,31 @@ mod tests {
         a.send(&[7; 20]).unwrap();
         assert_eq!(b.recv(Duration::from_secs(5)).unwrap(), Some(vec![7; 20]));
         assert_eq!(a.recv(Duration::from_millis(50)).unwrap(), None);
+    }
+
+    #[test]
+    fn hub_replays_the_last_mayday() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("127.0.0.1:{}", l.local_addr().unwrap().port());
+        std::thread::spawn(move || run_hub(l));
+        let mut a = NetHub::connect(&addr).unwrap();
+        let mayday = |host| super::super::teledebug::Server::new(NoMem, host).mayday();
+        a.send(&mayday(0x0200_0000_0042)).unwrap();
+        a.send(&mayday(0x0200_0000_0042)).unwrap();
+        a.send(&[7; 20]).unwrap();
+        a.send(&mayday(0x0200_0000_0043)).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        // one per debuggee, newest first, and nothing else
+        let mut b = NetHub::connect(&addr).unwrap();
+        let sender = |f: Option<Vec<u8>>| f.and_then(|f| super::super::teledebug::mayday_sender(&f));
+        assert_eq!(sender(b.recv(Duration::from_secs(5)).unwrap()), Some(0x0200_0000_0043));
+        assert_eq!(sender(b.recv(Duration::from_secs(5)).unwrap()), Some(0x0200_0000_0042));
+        assert_eq!(b.recv(Duration::from_millis(100)).unwrap(), None);
+    }
+
+    struct NoMem;
+    impl super::super::teledebug::DebuggeeMemory for NoMem {
+        fn fetch(&mut self, _: u32) -> Option<(u16, Vec<u16>)> { None }
+        fn store(&mut self, _: u32, _: u16, _: &[u16]) -> bool { false }
     }
 }

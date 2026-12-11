@@ -195,7 +195,7 @@ fn teledebug_over_nethub() {
         (end2, s2.mem)
     });
     // find the debuggee by its mayday, as Sword does without --host
-    let t = RemoteTarget::connect(Box::new(net::NetHub::connect(&hub).unwrap()), 0x0200_5E00_5D05, None, 0, Duration::from_secs(10), None).unwrap();
+    let t = RemoteTarget::connect(Box::new(net::NetHub::connect(&hub).unwrap()), 0x0200_5E00_5D05, None, None, 0, Duration::from_secs(10), None).unwrap();
     assert_eq!(t.client.peer.unwrap().host, host);
     let mut s = Session::new(World::new(Box::new(t)).unwrap(), SymPath::new(vec![pilot_symbols()]));
     let r = s.exec_line("status").unwrap();

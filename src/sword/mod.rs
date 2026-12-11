@@ -108,7 +108,8 @@ fn open(a: &SwordArgs) -> Result<Opened> {
         let saved = state_guess.as_deref().and_then(read_state);
         let first_id = saved.as_ref().and_then(|s| s["exchange_id"].as_u64()).map(|v| v as u32);
         let last = std::env::temp_dir().join("mesatools-sword-last-host");
-        let mut t = target::RemoteTarget::connect(dev, me, host, netn, Duration::from_secs(a.wait), first_id).map_err(|e| {
+        let hint = std::fs::read_to_string(&last).ok().and_then(|h| xns::parse_host(h.trim()).ok()).filter(|&h| h != 0);
+        let mut t = target::RemoteTarget::connect(dev, me, host, hint, netn, Duration::from_secs(a.wait), first_id).map_err(|e| {
             match std::fs::read_to_string(&last) {
                 // a debuggee stops broadcasting once a debugger has talked to it
                 Ok(h) if host.is_none() => anyhow!("{e:#}\nthe last debuggee was --host {}", h.trim()),
