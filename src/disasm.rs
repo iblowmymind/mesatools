@@ -66,6 +66,16 @@ pub fn decode(code: &[u8], pc: usize) -> Inst {
     Inst { pc, len: end - pc, name, operands, note }
 }
 
+/// The full length of the instruction at `pc`, even where `code` ends
+/// before it does (`decode` clips it there).
+pub fn full_len(code: &[u8], pc: usize) -> usize {
+    match code[pc] {
+        0o370 => 2,
+        0o371 => 3,
+        op => (MOP[op as usize].1 as usize).max(1),
+    }
+}
+
 /// The link index an instruction uses, if any.
 fn link_operand(i: &Inst) -> Option<usize> {
     let n = i.name.as_str();
@@ -229,6 +239,7 @@ pub fn disassemble_module(out: &mut String, b: &Bcd, m: &Module, code: &ModuleCo
     let _ = writeln!(out, "-- code: {} at word {:#x} of segment {}; global fsi {}, {} code links, main body pc {:#x}, catch code pc {:#x}{}",
         if packed { "packaged (length not recorded)".to_string() } else { format!("{length} bytes") }, code.base, m.sgi, w0 >> 8, w0 & 0xFF, main_pc, catch_pc, if w1 & 0x8000 != 0 { ", stops" } else { "" });
     let _ = writeln!(out, "-- frame size {} words; {} entries; {} links", m.framesize, entries.len(), links.len());
+    if opts.octal { let _ = writeln!(out, "-- operands in octal"); }
     if !links.is_empty() {
         let _ = writeln!(out, "-- links (as used by EFCn/EFCB/LLKB/RKIB):");
         for k in 0..links.len() {
@@ -287,7 +298,8 @@ pub fn disassemble_module(out: &mut String, b: &Bcd, m: &Module, code: &ModuleCo
         let mut last_const: Option<u16> = None;
         while pc < length && kind[pc] == ByteKind::Unknown {
             let ins = decode(&bytes, pc);
-            if ins.len == 0 || pc + ins.len > length { break; }
+            // an instruction cut off by the end of the code is data
+            if ins.len == 0 || pc + full_len(&bytes, pc) > length { break; }
             if (pc + 1..pc + ins.len).any(|i| kind[i] != ByteKind::Unknown) { break; }
             kind[pc] = ByteKind::InstStart;
             for i in pc + 1..pc + ins.len { kind[i] = ByteKind::InstRest; }

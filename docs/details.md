@@ -419,7 +419,69 @@ code reachable from the module's entries.
 - External calls (`EFCn`, `EFCB`, `LLKB`, and so on) are labeled with their
   link: `Interface[item]` or `Module.entry`.
 - Procedure names come from symbol segments (STHeader 8140/8100).
+- An instruction cut off by the end of the code is listed as data.
+- `--octal` listings say so in a `-- operands in octal` line, for `assemble`.
 - Checked against Xerox Lister `.cl` listings.
+
+## assemble
+
+`assemble` turns a listing that `disassemble` wrote back into code. Edit the
+listing (change an instruction, an operand or a data byte), then assemble it
+into the BCD it was made from:
+
+```
+mesatools dis Foo.bcd Foo.dis
+mesatools asm Foo.dis Foo.bcd -o FooPatched.bcd
+mesatools asm Foo.dis --raw -o Foo.bin     # the code bytes alone
+```
+
+- A listing holds a module's code, but not its links, entry vector, frame
+  size or symbols. So `assemble` writes a copy of the BCD with the new code
+  in place. The copy keeps the BCD's version stamp, so its symbols still
+  match.
+- Each line goes at the pc it is listed at. Nothing is relocated: an
+  instruction that gets longer has to take the bytes of the lines after
+  it (delete those lines), and one that gets shorter leaves the old bytes
+  behind it unless you write `NOOP`s there. Two lines that write the same
+  byte are an error.
+- The mnemonic and operands are what count. The raw byte column is only
+  used to check that the listing belongs to the BCD: if it disagrees with
+  the BCD's code for many instructions, or the `-- code:` line gives
+  another length, `assemble` stops (`--force` goes on anyway).
+- Operands are decimal, or octal in a `--octal` listing (it says
+  `-- operands in octal`, and `--octal` forces it). `0x` hex, `0o` octal and
+  Mesa's `17B` and `10D` work anywhere. A two-byte operand can be one word
+  (`LIW 0x1234`). A jump can give its target pc instead of a displacement:
+  `JB -> 0x35f`, `JEBB 7 -> 0x1e`, `JEP 3 -> 0x26`; `J2`..`J8`, `JZ3` and the
+  rest must then land where they jump.
+- Undefined opcodes are written as the listing writes them: `?76` (octal),
+  `ESC123B` and `ESC123B/L`.
+- Data lines are hex bytes followed by their `|text|` column; a hand-written
+  data line needs at least the `|`.
+- Bytes the listing leaves out keep the BCD's values. That covers the
+  "bytes not reached" runs of packaged code and any line you delete.
+- Lines past the end of a module's code make the code longer (a patch
+  area: jump there, do the work, jump back), up to the end of the module's
+  code segment, and not into another module's code. The module table's
+  code length is updated. A segment is not given more pages.
+- Code kept in a separate code file (the Binder's `code:` option) can't be
+  assembled; the disassembler can't list it either.
+- `--raw` writes one module's code bytes from pc 0. Without the BCD, the
+  listing has to cover every byte, which it does for an unpackaged module.
+
+### Tested
+
+```
+./target/release/mesatools assemble --archive-test ../yokwe/mesa-archive/Source
+```
+
+disassembles every BCD under the directory, in decimal and in octal,
+assembles each listing back into its BCD and compares the result with the
+original file word for word. It also rebuilds each unpackaged module's code
+from its listing alone. On the archive (December 2026): all 2785 BCDs with
+code (13015 modules, 5170 of them packaged, about 15.8 million instruction
+lines) come back word for word, and all 7839 unpackaged modules (with a
+unique name in their BCD) are rebuilt byte for byte from the listing alone.
 
 ## tip and untip
 

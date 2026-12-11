@@ -1,6 +1,7 @@
 //! mesatools: a multi-tool for Xerox Mesa / Pilot object files.
 #![allow(dead_code)]
 
+mod asm;
 mod bcd;
 mod bind;
 mod boot;
@@ -199,6 +200,42 @@ time and net/host from the processor ID. To reproduce an existing BCD byte for b
         #[arg(long, default_value_t = 14, value_parser = clap::value_parser!(u32).range(11..=15))]
         mesa: u32,
         /// Hidden: compile archive sources and compare with their BCDs (a directory or one .mesa); see harness.rs
+        #[arg(long, hide = true)]
+        archive_test: bool,
+    },
+    /// Assemble a disassembly listing (.dis) back into code: patch it into the BCD it was made from
+    #[command(long_about = "Assemble a disassembly listing (as `disassemble` writes it) back into PrincOps code.\n\n\
+The listing holds a module's code but not its links, entry vector, frame size or symbols, so the\n\
+code goes into a copy of the BCD the listing was made from, keeping its version stamp. Each line is\n\
+put at the pc it is listed at; nothing moves. The mnemonic and operands are what count (the raw\n\
+byte column only checks that the listing belongs to the BCD); a jump may give its target as\n\
+`-> 0x1a`, and a two-byte operand may be one word (`LIW 0x1234`). Data lines need their |text|\n\
+column. Bytes the listing leaves out keep the BCD's values. Lines past the end of a module's code\n\
+make it longer, up to the end of its code segment.")]
+    #[command(visible_alias = "asm")]
+    Assemble {
+        /// The listing (.dis)
+        listing: PathBuf,
+        /// The BCD the listing was made from
+        bcd: Option<PathBuf>,
+        /// The output (default: the listing's name with .bcd, or .bin with --raw; never the input BCD,
+        /// which becomes NAME.assembled.bcd)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Only this module of the listing (by name)
+        #[arg(short, long)]
+        module: Option<String>,
+        /// Write the module's code bytes alone instead of a BCD (the BCD is then optional, but
+        /// fills in what the listing leaves out)
+        #[arg(long)]
+        raw: bool,
+        /// Plain operands are octal (`disassemble --octal` listings say so themselves)
+        #[arg(long)]
+        octal: bool,
+        /// Assemble even if the listing seems to be of another version of the BCD
+        #[arg(long)]
+        force: bool,
+        /// Hidden: disassemble and reassemble every BCD under a directory and compare
         #[arg(long, hide = true)]
         archive_test: bool,
     },
@@ -439,6 +476,38 @@ fn run_compile(source: PathBuf, output: Option<PathBuf>, search: Vec<PathBuf>, s
     Ok(())
 }
 
+fn run_assemble(listing: PathBuf, bcd: Option<PathBuf>, output: Option<PathBuf>, module: Option<String>, raw: bool,
+        octal: bool, force: bool) -> Result<()> {
+    let text = std::fs::read_to_string(&listing).with_context(|| format!("reading {}", listing.display()))?;
+    let name = listing.display().to_string();
+    let b = match &bcd { Some(p) => Some(bcd::Bcd::read(p)?), None => None };
+    let opts = asm::Options { module, octal, force };
+    if raw {
+        let (bytes, report) = asm::assemble_raw(b.as_ref(), &text, &name, &opts)?;
+        let out = output.unwrap_or_else(|| listing.with_extension("bin"));
+        std::fs::write(&out, &bytes).with_context(|| format!("writing {}", out.display()))?;
+        print!("{report}");
+        println!("{} bytes -> {}", bytes.len(), out.display());
+        return Ok(());
+    }
+    let (Some(b), Some(bcd)) = (b, bcd) else {
+        bail!("give the BCD {} was made from (or --raw for the code bytes alone)", listing.display());
+    };
+    let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) { (Ok(x), Ok(y)) => x == y, _ => a == b };
+    let out = output.unwrap_or_else(|| {
+        let o = listing.with_extension("bcd");
+        if same(&o, &bcd) {
+            let stem = bcd.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            bcd.with_file_name(format!("{stem}.assembled.bcd"))
+        } else { o }
+    });
+    let a = asm::assemble_into(&b, &text, &name, &opts)?;
+    std::fs::write(&out, words::to_bytes(&a.file)).with_context(|| format!("writing {}", out.display()))?;
+    print!("{}", a.report);
+    println!("{} byte{} changed -> {}", a.changed, if a.changed == 1 { "" } else { "s" }, out.display());
+    Ok(())
+}
+
 fn not_yet(what: &str, why: &str) -> Result<()> {
     bail!("{what} is not implemented yet.\n{why}")
 }
@@ -493,6 +562,13 @@ fn run(cmd: Cmd) -> Result<()> {
                 return Ok(());
             }
             run_compile(source, output, search, switches, tree, debug_pass, header_text, mesa)
+        }
+        Cmd::Assemble { listing, bcd, output, module, raw, octal, force, archive_test } => {
+            if archive_test {
+                print!("{}", asm::archive_test(&listing)?);
+                return Ok(());
+            }
+            run_assemble(listing, bcd, output, module, raw, octal, force)
         }
         Cmd::Sword(a) => sword::run(a),
         Cmd::Tip { source, output, opaque, expand } => {

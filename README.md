@@ -1,6 +1,6 @@
 # MesaTools
 
-A command-line multi-tool for compiling/disassembling, binding/unbinding, makebooting/unbooting Xerox Mesa/Pilot code (and utilities for working with TIP and message files) + a reimplementation of the Sword debugger.
+A command-line multi-tool for compiling/disassembling/assembling, binding/unbinding, makebooting/unbooting Xerox Mesa/Pilot code (and utilities for working with TIP and message files) + a reimplementation of the Sword debugger.
 
 Supports the formats of Mesa 11 to 15; XDE, ViewPoint and GlobalView (BCD version 6103, BootFile version 103 and PrincOps 4.0)
 
@@ -25,6 +25,7 @@ cargo build --release
 | `bind CONFIG [-o OUT] [-I DIR]... [-s SWITCHES] [--symbols FILE] [--code FILE] [--like OLD.bcd]` | Binds module and configuration BCDs into a bound BCD by a C/Mesa `.config`, as the Mesa 14 Binder does. |
 | `makeboot BCD [-b BCD]... [-p PARM.bootmesa]... [-o OUT] [-I DIR]... [-s SWITCHES] [--mesa N] [--like OLD.boot]` | Loads bound BCDs into a Pilot boot file, as the Mesa 14 MakeBoot does. `--mesa 12` (or 11, 13) builds as the MakeBoots before 14 did, for Star OS 5.2 and the earlier Pilots. 34 of the 35 boot files in the archive and Star OS 5.2's PrometheusDlion.boot rebuild from `unboot`'s output byte for byte. |
 | `compile SOURCE.mesa [-o OUT] [--search DIR]... [--switches S] [--header-text FILE] [--mesa N] [--tree] [--debug-pass N]` | Compiles a Mesa module into a BCD, as the Mesa 14 compiler does: all five passes, with the compiler's own error messages. Interfaces are read from the BCDs in the `--search` directories. 570 of the 577 testable sources in the archive compile to their original BCD word for word. `--mesa 13` (or 11, 12) compiles as the compilers before Mesa 14 did, the ones Star and the earlier Pilots were built with. |
+| `assemble LISTING.dis BCD [-o OUT] [-m MODULE] [--raw]` | Assembles a `disassemble` listing back into code and puts it into the BCD the listing was made from, so you can edit instructions in the listing and rebuild. Jumps can name their target (`JB -> 0x35f`), and lines past the end of a module's code make it longer, into its code segment's free space. Every BCD with code in the archive (2785) comes back word for word. `--raw` writes the code bytes alone. |
 | `sword TARGET [COMMAND]...` | A Sword-style debugger for a Pilot world: a live machine over teledebug (Dodo's NetHub, or Ethernet through libpcap/Npcap), or a boot or outload file. Processes, stacks, variables with symbols, memory, disassembly, breakpoints, patching and proceed, as a TUI, text lines or JSON. |
 | `pcfa INPUT [OUT] [--application] [--type N]` | Packs a host file or folder into a GlobalView PC File Access (NSInterop) file. A folder becomes an NSFile folder, or an application with `--application`. |
 | `unpcfa FILE [OUT] [--keep-applications]` | Unpacks a PC File Access file into a host file or folder, with `.nsinterop` sidecars so `pcfa` can rebuild it exactly. |
@@ -43,6 +44,8 @@ mesatools msg cl.txt ContainerList.3.2a.US.messages
 mesatools untip Scrollbar.TIPC Scrollbar.TIP
 mesatools tip Scrollbar.TIP
 mesatools compile WSToolImpl.mesa --search ../bcds -o WSToolImpl.bcd
+mesatools dis Fetch.bcd Fetch.dis      # edit Fetch.dis, then
+mesatools asm Fetch.dis Fetch.bcd -o FetchPatched.bcd
 mesatools sword nethub:localhost status
 mesatools sword TajoDuke.boot modules
 mesatools pcfa Tetris --application
@@ -56,6 +59,7 @@ mesatools unpcfa Tetris.VP
 | `src/bcd.rs` | BCD reader and writer (`Builder`) |
 | `src/info.rs` | `info` and link naming |
 | `src/disasm.rs`, `src/opcodes.rs` | Disassembler |
+| `src/asm.rs` | `assemble` |
 | `src/symbols.rs` | Symbol segments |
 | `src/bind.rs` | `bind`, a port of the Binder |
 | `src/unbind.rs`, `src/config.rs` | `unbind` and `.config` reconstruction |
