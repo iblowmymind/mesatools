@@ -338,9 +338,19 @@ swapped-out pages with `diskFetch`, using the map log that Pilot keeps for the
 debugger. It resumes the machine with `go` and `goReply`, and boots it with
 `remoteDestruct`.
 
-Without `--host`, Sword waits up to `--wait` seconds (default 35) for a mayday.
-Once a debugger has talked to it, the machine stops broadcasting. Give
-`--host` from then on. Sword prints the last host when it can't find one.
+The machine broadcasts its first mayday the moment it stops. Once a debugger
+has talked to it, it broadcasts no more. So without `--host`, Sword finds it in
+this order, and asks each candidate for a page before it adopts it:
+
+1. The machine of the previous run (Sword keeps it in
+   `mesatools-sword-last-host` in the temp directory).
+2. The maydays that `mesatools sword hub` kept for debuggers that join later.
+   The hub keeps the last one from each machine for ten minutes.
+3. The next mayday, waiting up to `--wait` seconds (default 35).
+
+A machine that doesn't answer is passed over, so a mayday from a machine that
+has since gone on running costs a fraction of a second. Sword prints the last
+host when it finds none.
 Exchange IDs must keep increasing between runs. They start from the clock, and
 the state file keeps the next one. Before the machine runs again, Sword writes
 back the swap reason and every page it changed.

@@ -123,6 +123,19 @@ pub struct Client {
     pub tries: u32,
     pub trace: Option<Box<dyn FnMut(&str) + Send>>,
     pub exchanges: u64,
+    /// Senders of maydays that came in while we waited for something else.
+    heard: Vec<Addr>,
+}
+
+/// How long a probe waits for an answer, and how often it asks.
+pub const PROBE_TIMEOUT: Duration = Duration::from_millis(400);
+pub const PROBE_TRIES: u32 = 2;
+
+/// The sender of a teledebug mayday in an Ethernet frame, if the frame is one.
+pub fn mayday_sender(frame: &[u8]) -> Option<u64> {
+    let (_, p) = decode_frame(frame).ok()?;
+    if p.client != PEX_TELEDEBUG || p.src.socket != TELEDEBUG_SOCKET || p.data.len() < 4 { return None; }
+    (bytes_to_words(&p.data)[0] == pt::MAYDAY).then_some(p.src.host)
 }
 
 /// A time-based first exchange ID, so that the IDs of successive runs keep
@@ -140,7 +153,7 @@ impl Client {
         let socket = 0x4000 | (std::process::id() as u16 & 0x3FFF);
         Client {
             dev, me: Addr { net: 0, host: me_host, socket }, peer: None, next_id: initial_exchange_id(),
-            timeout: Duration::from_millis(1500), tries: 8, trace: None, exchanges: 0,
+            timeout: Duration::from_millis(1500), tries: 8, trace: None, exchanges: 0, heard: Vec::new(),
         }
     }
 
@@ -168,6 +181,9 @@ impl Client {
             let w = bytes_to_words(&p.data);
             match id {
                 Some(id) => {
+                    if w[0] == pt::MAYDAY && p.src.socket == TELEDEBUG_SOCKET && !self.heard.iter().any(|a| a.host == p.src.host) {
+                        self.heard.push(p.src);
+                    }
                     if ether_dst != self.me.host || p.dst.socket != self.me.socket || p.id != id { continue; }
                     if let Some(peer) = self.peer { if p.src.host != peer.host { continue; } }
                 }
@@ -182,15 +198,44 @@ impl Client {
     }
 
     /// Wait for a debuggee's mayday (it broadcasts one every 30 s); adopt it as the peer.
+    /// A mayday can be old (a hub replays the last one to a debugger that joins
+    /// late), so its sender must also answer a probe.
     pub fn wait_mayday(&mut self, timeout: Duration) -> Result<Option<Addr>> {
         let deadline = Instant::now() + timeout;
-        match self.receive(None, deadline)? {
-            Some((src, _)) => {
-                self.peer = Some(Addr { net: src.net, host: src.host, socket: TELEDEBUG_SOCKET });
-                Ok(self.peer)
-            }
-            None => Ok(None),
+        let fixed = self.peer;
+        let mut tried: Vec<u64> = Vec::new();
+        loop {
+            let src = if self.heard.is_empty() {
+                match self.receive(None, deadline)? { Some((src, _)) => src, None => break }
+            } else {
+                self.heard.remove(0)
+            };
+            if tried.contains(&src.host) || fixed.is_some_and(|f| f.host != src.host) { continue; }
+            tried.push(src.host);
+            let a = Addr { net: src.net, host: src.host, socket: TELEDEBUG_SOCKET };
+            if self.probe(a, PROBE_TIMEOUT, PROBE_TRIES)? { return Ok(self.peer); }
+            self.peer = fixed;
         }
+        Ok(None)
+    }
+
+    /// Ask `peer` for a page, with a short timeout. True when it answers: it is
+    /// in its teledebug server now, waiting for a debugger. The peer stays
+    /// `peer` only then.
+    pub fn probe(&mut self, peer: Addr, timeout: Duration, tries: u32) -> Result<bool> {
+        let old = self.peer.replace(peer);
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        let req = core_fetch_req(0);
+        for _ in 0..tries {
+            self.send(&req, id)?;
+            let deadline = Instant::now() + timeout;
+            while let Some((_, w)) = self.receive(Some(id), deadline)? {
+                if w[0] == pt::ACK || w[0] == pt::NAK { self.exchanges += 1; self.heard.clear(); return Ok(true); }
+            }
+        }
+        self.peer = old;
+        Ok(false)
     }
 
     /// Send `req` until an answer with tag `want` (or a nak) comes back.
@@ -292,7 +337,8 @@ impl<M: DebuggeeMemory> Server<M> {
         }
     }
 
-    fn mayday(&self) -> Vec<u8> {
+    /// The broadcast frame that says this debuggee waits for a debugger.
+    pub fn mayday(&self) -> Vec<u8> {
         let p = Pex {
             dst: Addr { net: 0, host: BROADCAST, socket: TELEDEBUG_SOCKET }, src: self.me,
             id: initial_exchange_id(), client: PEX_TELEDEBUG, data: words_to_bytes(&null_buffer(pt::MAYDAY)),
@@ -452,6 +498,49 @@ mod tests {
         assert_eq!(disk_store_req(1, &[0; 7], &[0; PAGE_WORDS]).len(), size::DISK_STORE_REQ);
         // the whole of a disk fetch answer fits in one packet exchange packet
         assert!(size::DISK_FETCH_ACK * 2 <= 540 + 6);
+    }
+
+    #[test]
+    fn late_debuggers_find_the_debuggee_at_once() {
+        // the debuggee broadcasts once when it stops; the next would be 60 s on
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hub = format!("127.0.0.1:{}", l.local_addr().unwrap().port());
+        std::thread::spawn(move || super::super::net::run_hub(l));
+        let host = 0x0200_0000_0042;
+        let mut dev = super::super::net::NetHub::connect(&hub).unwrap();
+        let h = std::thread::spawn(move || {
+            let mut s = Server::new(Mem(HashMap::new()), host);
+            s.mayday_interval = Duration::from_secs(60);
+            s.run(&mut dev, Some(Duration::from_secs(60))).unwrap()
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let client = |me| Client::new(Box::new(super::super::net::NetHub::connect(&hub).unwrap()), me);
+        // a debugger that joins after the mayday gets it from the hub
+        let t = Instant::now();
+        let mut a = client(0x0200_0000_0001);
+        assert_eq!(a.wait_mayday(Duration::from_secs(5)).unwrap().unwrap().host, host);
+        assert_eq!(a.core_fetch(0x100).unwrap().flags, flags::VACANT);
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        drop(a);
+        // it has talked to a debugger, so it broadcasts no more: the replayed
+        // mayday and the last host still find it, and a mayday from a machine
+        // that has gone is passed over
+        let gone = Server::new(Mem(HashMap::new()), 0x0200_0000_0099);
+        super::super::net::NetHub::connect(&hub).unwrap().send(&gone.mayday()).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let t = Instant::now();
+        let mut b = client(0x0200_0000_0002);
+        assert_eq!(b.wait_mayday(Duration::from_secs(5)).unwrap().unwrap().host, host);
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        drop(b);
+        let t = Instant::now();
+        let mut c = client(0x0200_0000_0003);
+        assert!(c.probe(Addr { net: 0, host, socket: TELEDEBUG_SOCKET }, PROBE_TIMEOUT, PROBE_TRIES).unwrap());
+        assert!(!c.probe(Addr { net: 0, host: 0x0200_0000_0099, socket: TELEDEBUG_SOCKET }, PROBE_TIMEOUT, PROBE_TRIES).unwrap());
+        assert_eq!(c.peer.unwrap().host, host);
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        c.go().unwrap();
+        assert_eq!(h.join().unwrap(), Some(ServeEnd::Resumed));
     }
 
     #[test]

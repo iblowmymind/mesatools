@@ -93,7 +93,10 @@ pub struct RemoteTarget { pub client: Client }
 impl RemoteTarget {
     /// Talk to debuggee `host` over `dev`, or to the first one that sends a
     /// mayday within `wait` if `host` is None.
-    pub fn connect(dev: Box<dyn NetDevice>, me: u64, host: Option<u64>, net: u32, wait: Duration, first_id: Option<u32>) -> Result<RemoteTarget> {
+    /// Without `host`, `last` (the debuggee of the previous run) is asked first:
+    /// a machine that has talked to a debugger broadcasts no more maydays, and
+    /// one that has not broadcasts only every 30 s.
+    pub fn connect(dev: Box<dyn NetDevice>, me: u64, host: Option<u64>, last: Option<u64>, net: u32, wait: Duration, first_id: Option<u32>) -> Result<RemoteTarget> {
         let mut client = Client::new(dev, me);
         if let Some(id) = first_id {
             // keep increasing across runs, as the debuggee wants
@@ -102,7 +105,11 @@ impl RemoteTarget {
         match host {
             Some(h) => client.peer = Some(super::xns::Addr { net, host: h, socket: super::xns::TELEDEBUG_SOCKET }),
             None => {
-                if client.wait_mayday(wait)?.is_none() {
+                let known = match last {
+                    Some(h) => client.probe(super::xns::Addr { net, host: h, socket: super::xns::TELEDEBUG_SOCKET }, teledebug::PROBE_TIMEOUT, teledebug::PROBE_TRIES)?,
+                    None => false,
+                };
+                if !known && client.wait_mayday(wait)?.is_none() {
                     bail!("no debuggee called for a debugger within {} s on {} (give --host, or --wait longer: a debuggee broadcasts every 30 s)", wait.as_secs(), client.describe());
                 }
             }
