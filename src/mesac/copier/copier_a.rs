@@ -442,8 +442,15 @@ impl Compiler {
     fn sca_included_targets(&mut self, i_ctx: CTXIndex) -> (MDIndex, CTXIndex) {
         let old_mdi = self.ih().ctx_module(i_ctx);
         let (module_id, stamp, file_id) = { let ih = self.ih(); (ih.md_module_id(old_mdi), ih.md_stamp(old_mdi), ih.md_file_id(old_mdi)) };
-        let id = self.copier_map_hti(module_id);
-        let file = self.copier_map_hti(file_id);
+        // Mesa 14 enters an included module's name before its file's; the
+        // earlier compilers entered the file's first (it shows in the hash table)
+        let (id, file) = if self.opts.predates(crate::mesac::compilers::MESA_14) {
+            let file = self.copier_map_hti(file_id);
+            (self.copier_map_hti(module_id), file)
+        } else {
+            let id = self.copier_map_hti(module_id);
+            (id, self.copier_map_hti(file_id))
+        };
         let mdi = self.copier_find_md_entry(id, stamp, file);
         (mdi, self.ih().ctx_map(i_ctx))
     }

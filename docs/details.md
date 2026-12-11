@@ -112,6 +112,7 @@ mesatools compile Foo.mesa --search ../bcds --search ../more -o Foo.bcd
 mesatools compile FooDefs.mesa --switches "-b" --header-text COPYRIGHT.txt
 mesatools compile Foo.mesa --tree            # pass 1 only: print the parse tree
 mesatools compile Foo.mesa --debug-pass 3    # tree and symbols after pass 3 on
+mesatools compile Foo.mesa --mesa 13         # as the compilers before Mesa 14 did
 ```
 
 - Pass 1 (`src/compile.rs`) is the Scanner, the LALR Parser with its error
@@ -135,6 +136,10 @@ mesatools compile Foo.mesa --debug-pass 3    # tree and symbols after pass 3 on
   turns it off).
 - `--header-text` puts a text file right after the BCD header, as Xerox's
   builds did with their copyright notice.
+- `--mesa 11`, `12` or `13` compiles as the compilers before Mesa 14 did,
+  the ones Star OS 5.2 and the Pilots before 14 were built with (see Older
+  compilers below). `--mesa 14`, the default, and `15` are the Mesa 14
+  compiler.
 
 ### Tested
 
@@ -187,6 +192,48 @@ Some interface BCDs in the archive were written with records that lie past
 the end of their table: BcdOpsExtras' inline bodies point to a block body
 that its body table left out. The original compiler read those words from
 the rest of the symbol segment, and so does the port.
+
+### Older compilers
+
+The compilers before Mesa 14 differ from it in four ways that show in the
+BCD, and `--mesa 13` (or 11 or 12) makes all four:
+
+- Global frames live in the MDS, as `/o` gives in Mesa 14, so `/o` is on
+  and the module isn't marked as a new Mesa module.
+- LONG STRING is not a predefined type, so the symbol table has no entry
+  for it unless the module writes one.
+- An included module's file name is entered in the hash table before the
+  module's name.
+- A RECORD's parse tree has no son for a machine-dependent layout (4 tree
+  words per record), and MACHINE DEPENDENT on a record holds for the variant
+  parts, variants, sequences and enumerations written inside it, so their
+  records and enumerations are marked machine dependent too.
+
+The Mesa 14 compilers made between August 1986 and its release took these
+up one at a time, and `src/mesac/mod.rs` (`compilers`) lists when. The
+archive test reads the compiler from each BCD's creator stamp and follows
+it, so a BCD from any of them compiles as its own compiler made it.
+
+Over the whole archive (AMesa and APilot, December 2026), by the compiler
+in the BCD's creator stamp:
+
+| Compiler | Testable | Word for word | Before `--mesa` |
+| --- | --- | --- | --- |
+| Before Mesa 14 (1983 to July 1986) | 1305 | 917 | 1 |
+| Mesa 14 development (August 1986 to April 1987) | 283 | 249 | 146 |
+| Mesa 14 (from 24 April 1987) | 1850 | 1812 | 1812 |
+
+Most of the older modules that still miss were edited after they were
+compiled, so their sources no longer match their BCDs:
+
+- 297 differ first in a source index and start with a copyright line,
+  which was added later. 240 of them match word for word once that line is
+  taken out; the rest have other edits too.
+- Others have `--LOG` where the original had `LOG` after END (it shows in
+  the hash table), or an edited header comment.
+- 23 modules from one compiler of January 1987 number their included files
+  from where an earlier compilation in the same session left off (MD word
+  7), which a single compilation can't know.
 
 ## unboot
 

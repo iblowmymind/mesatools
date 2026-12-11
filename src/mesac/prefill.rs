@@ -111,6 +111,8 @@ fn addr(wd: u32, bd: u32) -> BitAddress { BitAddress { wd, bd } }
 
 impl Compiler {
     pub fn prefill_mesa_symbols(&mut self) -> CTXIndex {
+        // (made all the same when globals leave the MDS, since string literals there are LONG)
+        let long_string = self.opts.predefines_long_string() || !self.data.switch('o');
         let syms = &mut self.own;
         let d = &mut self.data;
         let mut outer_chain: ISEIndex;
@@ -215,7 +217,9 @@ impl Compiler {
             syms.p1_fill_variable(se_chain, Some("text"), t_sei, addr(2, 0), 0);
             syms.p1_fill_named_type(sei, "StringBody", r_sei);
             d.type_string = syms.p1_make_ref_type(sei, false, false);
-            d.type_long_string = syms.p1_make_long_type(d.type_string);
+            // Mesa 14 added LONG STRING as a predefined type; the earlier
+            // compilers made it where a module first wrote it.
+            if long_string { d.type_long_string = syms.p1_make_long_type(d.type_string) }
             syms.p1_fill_named_type(d.id_string, "STRING", d.type_string);
         }
         d.id_lock = next_outer_se(syms, &mut outer_chain);

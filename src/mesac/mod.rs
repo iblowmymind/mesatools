@@ -137,6 +137,43 @@ pub struct Options {
     /// Text written into the BCD right after its header, as Xerox's own builds
     /// did with a copyright notice (CR, notice, CR); padded to a whole word.
     pub header_text: Vec<u8>,
+    /// The compiler to imitate, by the time in its version stamp (Pilot
+    /// seconds, as a BCD's creator stamp holds it); 0 means Mesa 14's own.
+    /// The compilers Star and the Pilots before 14 were built with, and the
+    /// Mesa 14 compilers before its release, laid out symbol tables in ways
+    /// that `compilers` lists, and `predates` tells which apply.
+    pub compiler: u32,
+}
+
+/// The compilers at which the symbol tables a module compiles to changed, by
+/// the time in their version stamps.
+pub mod compilers {
+    /// 14-Aug-86, the first Mesa 14 compiler: global frames leave the MDS
+    /// unless /o asks for it, LONG STRING becomes a predefined type, and an
+    /// included module's name is entered in the hash table before its file's.
+    /// This one compiler also names the interface files in the BCD's file
+    /// table with ".bcd" on.
+    pub const MESA_14: u32 = 0xA10B_B1D0;
+    /// 9-Apr-87, the first compiler in the archive with machine-dependent
+    /// record layouts (MDRDefs); the one before it is of 5-Mar-87. A RECORD's
+    /// tree gains a son holding its layout, and MACHINE DEPENDENT no longer
+    /// passes from a record to the variants, sequences and enumerations
+    /// written inside it.
+    pub const MD_LAYOUTS: u32 = 0xA245_2F9A;
+    /// 16-Jun-86 and 19-Jul-86: Mesa 14 development compilers that already
+    /// predefine LONG STRING. (The Daisy tools' compiler of 8-Jul-86, between
+    /// them, is of the older line and doesn't.)
+    pub const EARLY_LONG_STRING: [u32; 2] = [0xA0BD_C8C5, 0xA0E8_2F50];
+}
+
+impl Options {
+    /// Whether the compiler to imitate is older than the one stamped `t`.
+    pub fn predates(&self, t: u32) -> bool { self.compiler != 0 && self.compiler < t }
+
+    /// Whether LONG STRING is a predefined type, as from Mesa 14 on.
+    pub fn predefines_long_string(&self) -> bool {
+        !self.predates(compilers::MESA_14) || compilers::EARLY_LONG_STRING.contains(&self.compiler)
+    }
 }
 
 /// The result of a compilation.
