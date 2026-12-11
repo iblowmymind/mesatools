@@ -1,0 +1,122 @@
+-- VMFindTrap.mesa: a software VMFIND instruction, for the Life demo's Dandelion boot.
+--
+-- The Pilot 15 kernel looks up its VM run table with opcode 277B (VMFIND, from
+-- MopcodesExtras2; VMDataInternal.Find is MACHINE CODE {zVMFIND}).  The Daybreak and Guam
+-- microcode have it.  The Dandelion microcode from ViewPoint 2.0 does not trap 277B: it
+-- runs code of its own there that does not do VMFIND, and Pilot stops in VMDataMapImpl.
+--
+-- So build.sh rewrites the kernel's 13 VMFIND instructions (patch_vmfind.py) into KFCB
+-- calls through two System Dispatch slots that only Cedar uses, and this module puts its
+-- procedures there: the binary search that Pilot used before the instruction existed
+-- (InitializeFind in VMDataUtilities.mesa).  VMFIND takes one byte and KFCB two, so the
+-- rewrite drops the push of the run table base, and the procedure reads the base from
+-- its caller's global frame, where the dropped instruction read it:
+--   LGD0; RKIB n; VMFIND           ->  RKIB n; KFCB sFindGlobal0  (VMDataMapImpl,
+--                                                                   VMDataUtilities)
+--   LGDB 4; LGB 28; VMFIND         ->  LGB 28; DUP; KFCB sFindGlobal4  (VMDataImpl)
+-- (The spare byte is a DUP, whose copy FindGlobal4 ignores, not a NOOP: on the Dandelion
+-- opcode 0 is the microcode's IB refill entry, and running one mid-stream skips a code word.)
+-- The caller's stack (page, pRunTop) is the call's arguments, and the results (found,
+-- pRun) are what VMFIND would have left.  (An ESC trap would do too, but the Dandelion
+-- does not always resume the trapee where its pc says.)
+--
+-- The slots have to be set before the kernel's first Find (InitializeVMDataA) and after
+-- ProcessorFace.Start.  The kernel calls RealMemoryExtras.PCBank in between
+-- (InitializeMStore), so this module stands in front of the heads' RealMemoryExtras and
+-- HeadStartChain and sets the slots from both.
+
+DIRECTORY
+  ESCAlpha USING [bROB],
+  HeadStartChain USING [Start],
+  Mopcodes USING [zACD, zAND, zESCL, zLA0, zLI0, zLI2, zLINB, zRDL0],
+  PageMap USING [RealPageNumber],
+  PrincOps USING [globalOffset, LocalFrameHandle, returnOffset],
+  RealMemoryExtras USING [PCBank],
+  SDDefs USING [SD, sFirstCedar],
+  VM USING [PageNumber],
+  VMDataInternal USING [PRun, pRunFirst, Run, RunBase];
+
+VMFindTrap: PROGRAM
+  IMPORTS Chain: HeadStartChain, HeadsRME: RealMemoryExtras
+  EXPORTS HeadStartChain, RealMemoryExtras =
+  BEGIN
+
+  PRun: TYPE = VMDataInternal.PRun;
+  Run: TYPE = VMDataInternal.Run;
+  RunBase: TYPE = VMDataInternal.RunBase;
+  pRunFirst: PRun = VMDataInternal.pRunFirst;
+
+  -- The two System Dispatch slots that patch_vmfind.py calls (140B and 141B).
+  sFindGlobal0: CARDINAL = SDDefs.sFirstCedar;
+  sFindGlobal4: CARDINAL = SDDefs.sFirstCedar + 1;
+
+  -- Where the caller keeps its run table base.
+  Global0: TYPE = MACHINE DEPENDENT RECORD [rBase(0): RunBase];
+  Global4: TYPE = MACHINE DEPENDENT RECORD [unused(0): ARRAY [0..4) OF WORD, rBase(4): RunBase];
+
+  -- Frame.GetReturnFrame, without importing Frame (nothing in this boot exports Frame).
+  GetReturnFrame: PROC RETURNS [PrincOps.LocalFrameHandle] = MACHINE CODE {
+    Mopcodes.zLA0; Mopcodes.zESCL, ESCAlpha.bROB, PrincOps.returnOffset};
+
+  -- A frame's global variables.  A local frame's global link is a GFT handle, and its
+  -- global frame is long: FrameExtras.ReadGlobalLink, then FrameExtras.GFTHandleToLongGF.
+  Globals: PROC [PrincOps.LocalFrameHandle] RETURNS [LONG POINTER] = MACHINE CODE {
+    Mopcodes.zESCL, ESCAlpha.bROB, PrincOps.globalOffset;
+    Mopcodes.zLINB, 374B; Mopcodes.zAND; Mopcodes.zLI0; Mopcodes.zLI2; Mopcodes.zACD;
+    Mopcodes.zRDL0};
+
+  Install: PROC = INLINE {
+    SDDefs.SD[sFindGlobal0] _ LOOPHOLE[FindGlobal0];
+    SDDefs.SD[sFindGlobal4] _ LOOPHOLE[FindGlobal4]};
+
+  PCBank: PUBLIC PROC RETURNS [
+    firstPCBankPage, lastPCBankPagePlusOne: PageMap.RealPageNumber] =
+    BEGIN
+    Install[];
+    [firstPCBankPage, lastPCBankPagePlusOne] _ HeadsRME.PCBank[];
+    END;
+
+  Start: PUBLIC PROC =
+    BEGIN Install[]; Chain.Start[]; Install[] END;
+
+  -- VMDataInternal.Find, as VMDataUtilities did it in software.
+  Find: PROC [page: VM.PageNumber, rBase: RunBase, pRunTop: PRun]
+    RETURNS [found: BOOLEAN, pRun: PRun] =
+    BEGIN
+    indexRunFirst: CARDINAL = (pRunFirst - FIRST[PRun])/SIZE[Run];
+    indexRun, indexRunLow, indexRunHigh: CARDINAL;
+    pageComp: VM.PageNumber;
+    indexRunLow _ indexRunFirst;
+    indexRunHigh _ (pRunTop - FIRST[PRun])/SIZE[Run];
+    DO
+      indexRun _ (indexRunLow + indexRunHigh)/2;
+      IF (pageComp _ rBase[FIRST[PRun] + indexRun*SIZE[Run]].interval.page) > page THEN
+        indexRunHigh _ indexRun - 1
+      ELSE IF page > pageComp THEN indexRunLow _ indexRun + 1
+      ELSE RETURN[TRUE, FIRST[PRun] + indexRun*SIZE[Run]];
+      IF indexRunHigh < indexRunLow THEN EXIT;
+      ENDLOOP;
+    IF indexRunLow = indexRunFirst THEN RETURN[FALSE, pRunFirst];
+    pRun _ FIRST[PRun] + indexRunHigh*SIZE[Run];
+    IF page < rBase[pRun].interval.page + rBase[pRun].interval.count THEN RETURN[TRUE, pRun];
+    RETURN[FALSE, pRun + SIZE[Run]];
+    END;
+
+  -- What the KFCBs call.
+  FindGlobal0: PROC [page: VM.PageNumber, pRunTop: PRun]
+    RETURNS [found: BOOLEAN, pRun: PRun] =
+    BEGIN
+    [found, pRun] _ Find[
+      page, LOOPHOLE[Globals[GetReturnFrame[]], LONG POINTER TO Global0].rBase, pRunTop];
+    END;
+
+  FindGlobal4: PROC [page: VM.PageNumber, pRunTop: PRun, unusedCopy: PRun]
+    RETURNS [found: BOOLEAN, pRun: PRun] =
+    BEGIN
+    [found, pRun] _ Find[
+      page, LOOPHOLE[Globals[GetReturnFrame[]], LONG POINTER TO Global4].rBase, pRunTop];
+    END;
+
+  Install[];
+
+  END.

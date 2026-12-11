@@ -33,9 +33,14 @@ guam)
 dlion)
   DLION=${DLION:?set DLION to the folder with DLionSpecific.bcd and its modules}
   cp "$DLION"/*.bcd .
-  cp "$here/NoDiskHead.mesa" "$here/LifeBootDLion.bootmesa" .
+  cp "$here/NoDiskHead.mesa" "$here/VMFindTrap.mesa" "$here/LifeBootDLion.bootmesa" .
+  # The Dandelion microcode does not trap the kernel's VMFIND (277B): turn those
+  # instructions into calls to VMFindTrap.
+  python3 "$here/patch_vmfind.py" UtilityPilotKernel.bcd UtilityPilotKernel.bcd
   cp "$here/LifeBootDLion.config" LifeBoot.config
   $M compile NoDiskHead.mesa --search "$FX/APilot" --search "$ARCHIVE/APilot/15.0.1/Faces/Friends" --search "$P15/Public"
+  $M compile VMFindTrap.mesa --search "$FX/APilot" --search "$ARCHIVE/APilot/15.0.1/Faces/Friends" \
+    --search "$P15/Public" --search "$P15/Private" --search "$ARCHIVE/APilot/15.0.1/Mesa/Friends"
   $M bind LifeBoot.config
   $M makeboot LifeBoot.bcd -p LifeBootDLion.bootmesa -s ud -o ../LIFEDL.boot
   ;;
