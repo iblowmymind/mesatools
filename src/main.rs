@@ -187,6 +187,12 @@ time and net/host from the processor ID. To reproduce an existing BCD byte for b
         /// copyright notice (line ends become CRs)
         #[arg(long)]
         header_text: Option<PathBuf>,
+        /// The Mesa release whose compiler to imitate: 14 (the default; 15 is the same compiler), or
+        /// 11, 12 or 13 for the compilers Star and the Pilots before 14 were built with. Those put
+        /// global frames in the MDS (as /o) and lay out symbol tables a little differently, so a
+        /// module compiles to the BCD they made
+        #[arg(long, default_value_t = 14, value_parser = clap::value_parser!(u32).range(11..=15))]
+        mesa: u32,
         /// Hidden: compile archive sources and compare with their BCDs (a directory or one .mesa); see harness.rs
         #[arg(long, hide = true)]
         archive_test: bool,
@@ -385,7 +391,7 @@ fn parse_switches(s: &str) -> Vec<(char, bool)> {
 }
 
 fn run_compile(source: PathBuf, output: Option<PathBuf>, search: Vec<PathBuf>, switches: String, tree: bool,
-        debug_pass: Option<u32>, header_text: Option<PathBuf>) -> Result<()> {
+        debug_pass: Option<u32>, header_text: Option<PathBuf>, mesa: u32) -> Result<()> {
     let text = std::fs::read(&source).with_context(|| format!("reading {}", source.display()))?;
     let header_text = match header_text {
         Some(p) => std::fs::read(&p).with_context(|| format!("reading {}", p.display()))?
@@ -409,6 +415,8 @@ fn run_compile(source: PathBuf, output: Option<PathBuf>, search: Vec<PathBuf>, s
         source_version: mesac::symtab::Stamp { net: 0, host: 0, time: mtime },
         debug_pass,
         header_text,
+        // any time before the first change (mesac::compilers) stands for them all
+        compiler: if mesa < 14 { 1 } else { 0 },
         ..Default::default()
     };
     let r = mesac::compile(&text, &opts)?;
@@ -473,13 +481,13 @@ fn run(cmd: Cmd) -> Result<()> {
             print!("{}", r.report);
             Ok(())
         }
-        Cmd::Compile { source, output, search, switches, tree, debug_pass, header_text, archive_test } => {
+        Cmd::Compile { source, output, search, switches, tree, debug_pass, header_text, mesa, archive_test } => {
             if archive_test {
                 let r = harness::run(&source, &search)?;
                 print!("{r}");
                 return Ok(());
             }
-            run_compile(source, output, search, switches, tree, debug_pass, header_text)
+            run_compile(source, output, search, switches, tree, debug_pass, header_text, mesa)
         }
         Cmd::Sword(a) => sword::run(a),
         Cmd::Tip { source, output, opaque, expand } => {

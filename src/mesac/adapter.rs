@@ -43,6 +43,34 @@ impl Compiler {
             let mut index: Vec<TreeIndex> = vec![0; nodes.len() + 1];
             let mut freed = vec![false; nodes.len() + 1];
             let reachable = Self::p1_reachable(&nodes, root);
+            // Mesa 14 gives each recordTC and monitoredTC a second son, an
+            // initlist node holding the machine-dependent layout options; the
+            // compilers before those layouts had neither (their tree indices
+            // show it). They also kept MACHINE DEPENDENT in one flag, so it held
+            // for every variant part, variant, sequence and enumeration written
+            // inside a machine-dependent record, where Mesa 14 leaves it off.
+            let mut dropped = vec![false; nodes.len() + 1];
+            let mut in_md_record = vec![false; nodes.len() + 1];
+            if self.opts.predates(super::compilers::MD_LAYOUTS) {
+                let mut parent = vec![0usize; nodes.len() + 1];
+                for (k0, (name, _, _, n_sons, sons)) in nodes.iter().enumerate() {
+                    for &(tag, j) in sons { if tag == 0 && j != 0 { parent[j as usize] = k0 + 1 } }
+                    if (*name == nn::RECORD_TC || *name == nn::MONITORED_TC) && *n_sons == 2 {
+                        if let Some(&(0, j)) = sons.get(1) {
+                            let (jn, _, _, jsons, _) = &nodes[j as usize - 1];
+                            if *jn == nn::INITLIST && *jsons == 0 { dropped[j as usize] = true }
+                        }
+                    }
+                }
+                // a node's parent is made after it, so parents come first going down
+                for k in (1..=nodes.len()).rev() {
+                    let p = parent[k];
+                    if p == 0 { continue }
+                    let (pn, pattr, ..) = &nodes[p - 1];
+                    in_md_record[k] = in_md_record[p]
+                        || ((*pn == nn::RECORD_TC || *pn == nn::MONITORED_TC) && pattr[0]);
+                }
+            }
             let d = &self.data;
             let map = |l: (u8, u32), index: &[TreeIndex]| -> Link {
                 match l.0 {
@@ -56,17 +84,30 @@ impl Compiler {
             };
             for (k0, (name, attr, info, n_sons, sons)) in nodes.iter().enumerate() {
                 let k = k0 + 1;
-                let long_list = *name == nn::LIST && *n_sons == 0;
-                let size = SIZE_TREE_NODE + if long_list { sons.len() as u32 + 1 } else { *n_sons };
-                let node = self.own.a.get_chunk(size, TREE);
-                index[k] = node;
-                self.own.set_tn_name(node, *name);
-                self.own.set_tn_n_sons(node, *n_sons);
-                self.own.set_tn_info(node, *info as u32 & 0xFFFF);
-                self.own.set_tn_shared(node, false);
-                for a in 0..3 { self.own.set_tn_attr(node, a as u32 + 1, attr[a]) }
-                for (i, &s) in sons.iter().enumerate() { let v = map(s, &index); self.own.set_son(node, i as u32 + 1, v) }
-                if long_list { self.own.set_son(node, sons.len() as u32 + 1, END_MARK) }
+                let drops_son = (*name == nn::RECORD_TC || *name == nn::MONITORED_TC)
+                    && matches!(sons.get(1), Some(&(0, j)) if dropped[j as usize]);
+                let (n_sons, sons) = if drops_son { (&1u32, &sons[..1]) } else { (n_sons, &sons[..]) };
+                if !dropped[k] {
+                    let long_list = *name == nn::LIST && *n_sons == 0;
+                    let size = SIZE_TREE_NODE + if long_list { sons.len() as u32 + 1 } else { *n_sons };
+                    let node = self.own.a.get_chunk(size, TREE);
+                    index[k] = node;
+                    self.own.set_tn_name(node, *name);
+                    self.own.set_tn_n_sons(node, *n_sons);
+                    self.own.set_tn_info(node, *info as u32 & 0xFFFF);
+                    self.own.set_tn_shared(node, false);
+                    let mut attr = *attr;
+                    if in_md_record[k] {
+                        match *name {
+                            nn::UNION_TC | nn::SEQUENCE_TC | nn::VARIANT_TC => attr[0] = true,
+                            nn::ENUMERATED_TC => attr[1] = true,
+                            _ => {}
+                        }
+                    }
+                    for a in 0..3 { self.own.set_tn_attr(node, a as u32 + 1, attr[a]) }
+                    for (i, &s) in sons.iter().enumerate() { let v = map(s, &index); self.own.set_son(node, i as u32 + 1, v) }
+                    if long_list { self.own.set_son(node, sons.len() as u32 + 1, END_MARK) }
+                }
                 // Pass1T production 46 frees the field list right after making the initlist node.
                 if *name == nn::INITLIST && *n_sons == 0 {
                     let candidate = (1..k).rev().find(|&j| {

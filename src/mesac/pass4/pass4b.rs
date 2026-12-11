@@ -130,6 +130,10 @@ impl Compiler {
         if s.len() > EXT.len() && s[s.len() - EXT.len()..].eq_ignore_ascii_case(EXT) {
             s.truncate(s.len() - EXT.len());
         }
+        // the first Mesa 14 compiler named the files with their extension
+        if self.opts.compiler == crate::mesac::compilers::MESA_14 && !s.contains(&b'.') {
+            s.extend_from_slice(EXT);
+        }
         self.p4b_enter_id(&s, true)
     }
 

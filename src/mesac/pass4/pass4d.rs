@@ -474,7 +474,9 @@ impl Compiler {
                 if attr1 {
                     let save_md_status = self.p4.md_status;
                     if !self.own.rec_linked(sei) {
-                        self.p4.md_status = self.p4d_get_md_status(self.own.son(node, 2));
+                        // before Mesa 14 there was no initlist son, and only the default layout
+                        self.p4.md_status = if self.own.tn_n_sons(node) < 2 { MdStatus::DEFAULT_MD }
+                            else { self.p4d_get_md_status(self.own.son(node, 2)) };
                     }
                     if !self.p4.md_status.machine_dep() {
                         panic!("TypeExp: machine dependent record without MDStatus");

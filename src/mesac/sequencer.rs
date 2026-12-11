@@ -27,6 +27,7 @@ impl Compiler {
         self.data.object_version = if o.object_version == Default::default() { o.source_version } else { o.object_version };
         self.data.compiler_version = COMPILER_VERSION;
         self.data.switches = default_switches();
+        if o.predates(super::compilers::MESA_14) { self.data.set_switch('o', true) }
         for &(c, v) in &o.switches { if c.is_ascii_lowercase() { self.data.set_switch(c, v) } }
         self.data.n_errors = 0;
         self.data.n_warnings = 0;

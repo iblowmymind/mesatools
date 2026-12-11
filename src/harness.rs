@@ -86,6 +86,9 @@ pub struct Needs {
     /// The object file's name as the compiler was given it (its own module
     /// entry's file name, spelled as typed: MLoaderimpl.bcd, say).
     pub object_name: String,
+    /// The time in the creator stamp, the compiler that made the BCD (for
+    /// `Options::compiler`).
+    pub compiler: u32,
 }
 
 pub fn needs(bcd_bytes: &[u8]) -> Result<Needs> {
@@ -128,7 +131,8 @@ pub fn needs(bcd_bytes: &[u8]) -> Result<Needs> {
     // a copyright notice between the header and the segment table
     let (sg, _) = b.table(bcd::T::Sg);
     let header_text = bcd_bytes.get(bcd::HEADER_WORDS * 2..(sg as usize * 2).max(bcd::HEADER_WORDS * 2)).unwrap_or(&[]).to_vec();
-    Ok(Needs { module, source, object: stamp(b.version()), files, switches, header_text, object_name })
+    Ok(Needs { module, source, object: stamp(b.version()), files, switches, header_text, object_name,
+        compiler: (b.creator().0[2] as u32) << 16 | b.creator().0[1] as u32 }) // low word first
 }
 
 /// Make `dir` a directory of links to the interfaces, named as the compiler
@@ -172,6 +176,7 @@ pub fn test_one(index: &Index, source: &Path, bcd_path: &Path, work: &Path) -> V
         source_version: n.source.1,
         object_version: n.object,
         header_text: n.header_text.clone(),
+        compiler: n.compiler,
         ..Default::default()
     };
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::mesac::compile(&text, &opts)));
