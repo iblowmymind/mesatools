@@ -11,7 +11,7 @@
 //! value had no effect.
 
 use crate::bcd::*;
-use crate::boot::{BootImage, LoadState};
+use crate::boot::{BootImage, FrameModel, LoadState};
 use crate::makeboot::{frame_heap_layout, AV, DEFAULT_FRAME_LIST_ENDS, FRAME_SIZE_MAP, LAST_AV_HEAP_SLOT, SD, S_BOOT, S_GFT_SIZE, S_LOCAL_FRAME_PAGES};
 use crate::words::WORDS_PER_PAGE;
 use anyhow::{bail, Context, Result};
@@ -106,9 +106,9 @@ pub fn reconstruct(img: &BootImage, ls: &LoadState, bcds: &[Option<(Bcd, String)
         let mut seg_page: HashMap<u16, u32> = HashMap::new();
         for m in b.modules() {
             let Some(&gfh) = ls.gft.get(&(lb.index as u16, b.module_gfi(m.off))) else { continue };
-            let cb = long(rd(GFT_BASE + gfh as u32 + 2), rd(GFT_BASE + gfh as u32 + 3));
+            let cb = ls.code_base(img, gfh).unwrap_or(0);
             if cb & 1 == 0 { no_trap.push(b.name(m.name)); }
-            if gfh.wrapping_add(3) == s_boot { wart = Some(b.name(m.name)); }
+            if ls.is_procedure_of(gfh, s_boot) { wart = Some(b.name(m.name)); }
             let start = ((cb & !1).wrapping_sub(m.code_offset as u32)) / PAGE;
             seg_page.entry(m.sgi).or_insert(start);
             code_pages.insert(start);
@@ -132,7 +132,7 @@ pub fn reconstruct(img: &BootImage, ls: &LoadState, bcds: &[Option<(Bcd, String)
         for fp in b.frame_packs() {
             let Some(&first) = fp.modules.first() else { continue };
             let Some(&gfh) = ls.gft.get(&(lb.index as u16, b.module_gfi(first))) else { continue };
-            let frame = long(rd(GFT_BASE + gfh as u32), rd(GFT_BASE + gfh as u32 + 1));
+            let frame = ls.global_frame(img, gfh).unwrap_or(0);
             let (st, boot_loaded) = state(frame / PAGE);
             let n = b.name(fp.name);
             match st {
@@ -171,16 +171,26 @@ pub fn reconstruct(img: &BootImage, ls: &LoadState, bcds: &[Option<(Bcd, String)
     let mut t = String::new();
     t.push_str("-- Rebuilt by mesatools unboot from the boot file: the values below lay the\n");
     t.push_str("-- image out as MakeBoot did. Comments, list order and grouping, and RESERVEDVM\n");
-    t.push_str("-- are not recorded in a boot file.\n\n");
+    t.push_str("-- are not recorded in a boot file.\n");
+    let gft = ls.model == FrameModel::Gft;
+    if !gft {
+        t.push_str("-- This boot file keeps each module's code base in its global frame, as\n");
+        t.push_str("-- Pilots before 14 did, so makeboot (which builds Pilot 14's global frame\n");
+        t.push_str("-- table) can't lay it out again: the values are a record. GFTBASE, GFT and\n");
+        t.push_str("-- LOCALFRAMEPAGES are left out: they are Pilot 14 system data.\n");
+    }
+    t.push('\n');
     match &wart {
         Some(w) => { let _ = writeln!(t, "WART: {w};\n"); }
         None => notes.push("no module's frame matches the boot procedure: WART left out".into()),
     }
     let _ = writeln!(t, "MDSBASE: {};", h[5]);
     if let Some(&c) = code_pages.iter().next() { let _ = writeln!(t, "CODEBASE: {c};  -- the lowest page holding code; the original may be lower"); }
-    let _ = writeln!(t, "GFTBASE: {};", GFT_BASE / PAGE);
-    let _ = writeln!(t, "GFT: {};", long(rd(mds + SD as u32 + 2 * S_GFT_SIZE as u32), rd(mds + SD as u32 + 2 * S_GFT_SIZE as u32 + 1)));
-    let _ = writeln!(t, "LOCALFRAMEPAGES: {};", long(rd(mds + SD as u32 + 2 * S_LOCAL_FRAME_PAGES as u32), rd(mds + SD as u32 + 2 * S_LOCAL_FRAME_PAGES as u32 + 1)));
+    if gft {
+        let _ = writeln!(t, "GFTBASE: {};", GFT_BASE / PAGE);
+        let _ = writeln!(t, "GFT: {};", long(rd(mds + SD as u32 + 2 * S_GFT_SIZE as u32), rd(mds + SD as u32 + 2 * S_GFT_SIZE as u32 + 1)));
+        let _ = writeln!(t, "LOCALFRAMEPAGES: {};", long(rd(mds + SD as u32 + 2 * S_LOCAL_FRAME_PAGES as u32), rd(mds + SD as u32 + 2 * S_LOCAL_FRAME_PAGES as u32 + 1)));
+    }
     let _ = writeln!(t, "PDAPAGES: {};", h[7]);
     let _ = writeln!(t, "PROCESSES: {};", h[4]);
     let _ = writeln!(t, "STATEVECTORSIZE: {};", h[13]);

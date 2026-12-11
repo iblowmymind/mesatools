@@ -194,8 +194,19 @@ the rest of the symbol segment, and so does the port.
 spaces, reads the load state (LoadStateFormat 6113), and copies each loaded
 BCD out of virtual memory.
 
-Each module's code is found through its global frame table entry. The code
-segment start is the codebase minus the module's code offset. Each code
+Each module's code is found through its code base. Boot files lay that out
+in one of two ways, and `unboot` takes the one under which the code bases
+land on pages the image holds:
+
+- Pilot 14 and later (the Mesa 14 MakeBoot): the load state holds global
+  frame table handles, and the table holds each module's global frame and
+  code base.
+- Earlier Pilots, such as Star OS 5.2's: the load state holds the
+  MDS-relative global frame itself, and the code base is in the frame's
+  overhead, two words before the frame (PrincOps.GlobalOverhead). The boot
+  procedure in the system data is then a [frame, pc] control link.
+
+The code segment start is the code base minus the module's code offset. Each code
 segment is copied back to the file page its segment record names, so the
 extracted BCD is the file MakeBoot read, and `makeboot` can rebuild the boot
 file from it. A segment that doesn't fit there is appended to the file and its
@@ -223,6 +234,11 @@ of `unboot.txt`:
   bound, so the original value may be lower (the Dove files' was 2000B). Both
   values lay the code out the same way.
 
+For a boot file of an earlier Pilot, `makeboot` can't rebuild the image,
+since it builds Pilot 14's global frame table. `BOOT.bootmesa` is then a
+record of the parameters, without GFTBASE, GFT and LOCALFRAMEPAGES, and
+`unboot.txt` says so in place of the command.
+
 The file rebuilds the same image, but it is not the original text. Comments,
 the order and grouping of the lists, RESERVEDVM, and parameters that had no
 effect are not recorded in a boot file. It was tested on three Dove boot
@@ -241,6 +257,22 @@ Tested on the BWSDove.boot of GlobalView 3.2.3.8 and of ViewPoint 2.0:
   because the Packager placed the procedures in a different order and a
   listing runs on to the next label; the instructions they share are
   identical.
+
+Tested on Star OS 5.2 for the 8010 (bitsavers' `star_os_5.2`, seven floppies).
+StarDLion.boot spans the three Workstation disks; the copy in its `raw` folder
+holds only the first 600 of its 4961 pages, so it has to be put together from
+the disks first.
+
+- StarDLion.boot: 11 configurations and 821 modules. Every module's code base
+  falls inside the segment its BCD names, in the same place as the other
+  modules of that segment, and its prefix agrees with its BCD on the number
+  of code links (the three table-compiled modules have no prefix). The boot
+  procedure is PilotControl's.
+- SetTimeDLion.boot and PrometheusDlion.boot: 1 configuration each, 93 and
+  106 modules.
+- All 11 configurations, and FDConversionConfig.autoload from the same
+  disks, unbind with `--split`.
+- The 35 boot files in the Mesa archive unboot to the same files as before.
 
 ## unbind
 

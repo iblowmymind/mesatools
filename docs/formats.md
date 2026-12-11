@@ -160,7 +160,9 @@ at `(parent.vmpage + base) × 256`.
 | 7 | bcdInfo offset |
 
 - ModuleInfo is 3 words: resolved (bit 0) with cgfi (bits 1–15; mt index + 1
-  in its BCD), the bcd index, and a GFTHandle.
+  in its BCD), the bcd index, and a GFTHandle. In the boot files of Pilots
+  before 14, such as Star OS 5.2's, the third word is the MDS-relative global
+  frame instead (see below).
 - BcdInfo is 4 words: exports, typeExported, and pages−1 (bits 2–15); the
   base (LONG); and the id.
 
@@ -169,6 +171,12 @@ at `(parent.vmpage + base) × 256`.
 The GFT is at virtual word 400000B. An item is 4 words: the global frame
 (LONG), then the codebase (LONG). Bit 15 of the codebase's low word is `out`,
 meaning not yet started.
+
+Pilots before 14 have no GFT. A global frame is MDS-relative and is preceded
+by its overhead (PrincOps.GlobalOverhead, 4 words): extra, the GlobalWord,
+then the codebase (LONG, same `out` bit), so the codebase is at frame − 2.
+Procedure control links are two words, [frame, pc], with the frame's low two
+bits as the tag (1 = procedure).
 
 ## .messages (reverse-engineered)
 
