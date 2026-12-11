@@ -1,0 +1,430 @@
+-- TetrisImpl.mesa: a game of Tetris for GlobalView 2.2 (BWS 4.6), built with mesatools.
+-- The Attention menu gets a "Tetris" command; it opens a window with the board,
+-- the next piece, the score and the high score. Keys: A and D move, W rotates,
+-- S moves down, Space drops, P pauses. The header has New Game and Pause.
+-- Every text comes from the Tetris.*.messages file named in Tetris.adf.
+-- score, topScore and nextPiece are globals, so a debugger can read and change them.
+
+DIRECTORY
+  ApplicationFolderExtra USING [InitMessages],
+  Attention USING [AddMenuItem, RemoveMenuItem],
+  Display USING [Black, White],
+  Event USING [AddDependencies, AgentProcedure, EventType],
+  Heap USING [systemZone],
+  Inline USING [BITAND, BITOR, BITSHIFT, LowHalf],
+  MenuData USING [CreateItem, CreateMenu, ItemHandle, MenuHandle, MenuProc],
+  NSFile USING [nullReference],
+  SimpleTextDisplay USING [StringIntoWindow],
+  StarDesktop USING [GetCurrentDesktopFile, logoff, logon],
+  StarWindowShell USING [
+    Create, CreateBody, Handle, noScrollData, nullHandle, Push,
+    SetPreferredDims, SetRegularCommands, TransitionProc],
+  String USING [AppendLongDecimal],
+  System USING [GetClockPulses],
+  TIP USING [
+    CancelPeriodicNotify, CreateCharTable, CreatePeriodicNotify, GetTable,
+    KeyToCharProc, NotifyProc, nullPeriodicNotify, PeriodicNotify, Results,
+    SetCharTranslator, SetInputFocus, SetTableAndNotifyProc, SetTableLink,
+    Table],
+  TIPStar USING [NormalTable],
+  Window USING [Box, Handle],
+  XChar USING [Character, Code, Make, Set],
+  XMessage USING [Get, Handle],
+  XString USING [AppendChar, First, FromSTRING, ReaderBody];
+
+TetrisImpl: PROGRAM
+  IMPORTS
+    ApplicationFolderExtra, Attention, Display, Event, Heap, Inline, MenuData,
+    SimpleTextDisplay, StarDesktop, StarWindowShell, String, System, TIP,
+    TIPStar, XChar, XMessage, XString =
+  BEGIN
+
+  -- The game
+
+  rows: CARDINAL = 20;
+  cols: CARDINAL = 10;
+  fullRow: CARDINAL = 1777B;  -- ten columns set
+
+  PieceKind: TYPE = {I, J, L, O, S, T, Z};
+  Rotation: TYPE = [0..4);
+
+  -- Each piece in each rotation is a 4 by 4 picture, one bit a cell, row by
+  -- row from the top left (100000B).
+  shapes: ARRAY PieceKind OF ARRAY Rotation OF CARDINAL = [
+    [7400B, 21042B, 360B, 42104B],  -- I
+    [42300B, 107000B, 62100B, 7040B],  -- J
+    [42140B, 7200B, 142100B, 27000B],  -- L
+    [146000B, 146000B, 146000B, 146000B],  -- O
+    [3300B, 106100B, 66000B, 43040B],  -- S
+    [7100B, 46100B, 47000B, 43100B],  -- T
+    [6140B, 46200B, 143000B, 23100B]];  -- Z
+
+  board: ARRAY [0..rows) OF CARDINAL _ ALL[0];  -- bit c of a row is column c
+
+  piece: PieceKind _ I;  -- the falling piece
+  rotation: Rotation _ 0;
+  pieceX, pieceY: INTEGER _ 0;  -- column and row of its 4 by 4 picture
+
+  nextPiece: PieceKind _ T;  -- shown under Next
+  score: LONG INTEGER _ 0;
+  topScore: LONG INTEGER _ 0;  -- the high score, kept while GlobalView runs
+  lines: CARDINAL _ 0;
+  level: CARDINAL _ 1;
+  gameOver: BOOLEAN _ TRUE;
+  paused: BOOLEAN _ FALSE;
+  ticks: CARDINAL _ 0;  -- ticks since the piece last fell
+  seed: CARDINAL _ 0;
+
+  tickMs: CARDINAL = 50;
+  lineScore: ARRAY [0..4] OF CARDINAL = [0, 100, 300, 500, 800];
+
+  -- What the window shows, so a move repaints only the cells that changed
+  shown: ARRAY [0..rows) OF CARDINAL _ ALL[0];
+  shownNext: CARDINAL _ 0;
+  shownScore, shownTop: LONG INTEGER _ -1;
+  shownLines, shownLevel: CARDINAL _ 177777B;
+  shownStatus: CARDINAL _ 177777B;
+  shownValid: BOOLEAN _ FALSE;
+
+  -- The window
+
+  zone: UNCOUNTED ZONE _ Heap.systemZone;
+  shell: StarWindowShell.Handle _ StarWindowShell.nullHandle;
+  body: Window.Handle _ NIL;
+  ticker: TIP.PeriodicNotify _ TIP.nullPeriodicNotify;
+  charTable: TIP.Table _ NIL;
+  menuItem: MenuData.ItemHandle _ NIL;
+  commands: MenuData.MenuHandle _ NIL;
+  buttons: ARRAY [0..2) OF MenuData.ItemHandle _ ALL[NIL];
+  menuAdded: BOOLEAN _ FALSE;
+
+  cell: INTEGER = 16;
+  boardX: INTEGER = 12;
+  boardY: INTEGER = 12;
+  panelX: INTEGER = 196;
+  nextY: INTEGER = 34;
+  bodyW: INTEGER = 360;
+  bodyH: INTEGER = 356;
+  valueW: INTEGER = 130;
+  lineH: INTEGER = 18;
+
+  -- Messages
+
+  MsgKey: TYPE = {
+    mMenu, mTitle, mNewGame, mPause, mNext, mScore, mHigh, mLines, mLevel,
+    mPaused, mGameOver, mHelp1, mHelp2, mHelp3};
+
+  messages: XMessage.Handle _ NIL;
+  fallback: ARRAY MsgKey OF LONG STRING = [
+    "Tetris"L, "Tetris"L, "New Game"L, "Pause"L, "Next"L, "Score"L,
+    "High Score"L, "Lines"L, "Level"L, "Paused"L, "Game Over"L,
+    "A, D: move   W: rotate"L, "S: down   Space: drop"L, "P: pause   N: new game"L];
+
+  Msg: PROC [key: MsgKey] RETURNS [XString.ReaderBody] = {
+    IF messages # NIL THEN RETURN[XMessage.Get[messages, LOOPHOLE[key, CARDINAL]]];
+    RETURN[XString.FromSTRING[fallback[key]]]};
+
+  -- Pieces and the board
+
+  Filled: PROC [mask: CARDINAL, r, c: INTEGER] RETURNS [BOOLEAN] = {
+    RETURN[Inline.BITAND[mask, Inline.BITSHIFT[100000B, -(r*4 + c)]] # 0]};
+
+  Fits: PROC [kind: PieceKind, rot: Rotation, x, y: INTEGER] RETURNS [BOOLEAN] = {
+    mask: CARDINAL = shapes[kind][rot];
+    FOR r: INTEGER IN [0..4) DO
+      FOR c: INTEGER IN [0..4) DO
+        IF Filled[mask, r, c] THEN {
+          cx: INTEGER = x + c;
+          cy: INTEGER = y + r;
+          IF cx < 0 OR cx >= cols OR cy >= rows THEN RETURN[FALSE];
+          IF cy >= 0 AND Inline.BITAND[board[cy], Inline.BITSHIFT[1, cx]] # 0 THEN
+            RETURN[FALSE]};
+        ENDLOOP;
+      ENDLOOP;
+    RETURN[TRUE]};
+
+  Random: PROC RETURNS [PieceKind] = {
+    seed _ seed*25173 + 13849;
+    RETURN[LOOPHOLE[(seed/256) MOD 7, PieceKind]]};
+
+  Spawn: PROC = {
+    piece _ nextPiece;
+    nextPiece _ Random[];
+    rotation _ 0;
+    pieceX _ 3;
+    pieceY _ 0;
+    ticks _ 0;
+    IF ~Fits[piece, rotation, pieceX, pieceY] THEN gameOver _ TRUE};
+
+  Lock: PROC = {
+    mask: CARDINAL = shapes[piece][rotation];
+    cleared: CARDINAL _ 0;
+    row: INTEGER _ rows - 1;
+    FOR r: INTEGER IN [0..4) DO
+      FOR c: INTEGER IN [0..4) DO
+        IF Filled[mask, r, c] THEN {
+          cy: INTEGER = pieceY + r;
+          IF cy < 0 THEN gameOver _ TRUE
+          ELSE board[cy] _ Inline.BITOR[board[cy], Inline.BITSHIFT[1, pieceX + c]]};
+        ENDLOOP;
+      ENDLOOP;
+    -- clear full rows, moving the rows above them down
+    WHILE row >= 0 DO
+      IF board[row] = fullRow THEN {
+        FOR k: INTEGER DECREASING IN [1..row] DO board[k] _ board[k - 1]; ENDLOOP;
+        board[0] _ 0;
+        cleared _ cleared + 1}
+      ELSE row _ row - 1;
+      ENDLOOP;
+    IF cleared > 0 THEN {
+      AddScore[LONG[lineScore[cleared]*MIN[level, 80]]];
+      lines _ lines + cleared;
+      level _ lines/10 + 1};
+    IF ~gameOver THEN Spawn[]};
+
+  AddScore: PROC [points: LONG INTEGER] = {
+    score _ score + points;
+    IF score > topScore THEN topScore _ score};
+
+  StepDown: PROC RETURNS [moved: BOOLEAN] = {
+    IF Fits[piece, rotation, pieceX, pieceY + 1] THEN {pieceY _ pieceY + 1; RETURN[TRUE]};
+    Lock[];
+    RETURN[FALSE]};
+
+  Move: PROC [dx: INTEGER] = {
+    IF Fits[piece, rotation, pieceX + dx, pieceY] THEN pieceX _ pieceX + dx};
+
+  Rotate: PROC = {
+    rot: Rotation = (rotation + 1) MOD 4;
+    kicks: ARRAY [0..5) OF INTEGER = [0, -1, 1, -2, 2];
+    FOR i: CARDINAL IN [0..5) DO
+      IF Fits[piece, rot, pieceX + kicks[i], pieceY] THEN {
+        rotation _ rot; pieceX _ pieceX + kicks[i]; RETURN};
+      ENDLOOP};
+
+  DropInterval: PROC RETURNS [CARDINAL] = {
+    -- ticks between falls: 500 ms at level 1, 50 ms from level 10
+    RETURN[IF level >= 10 THEN 1 ELSE 11 - level]};
+
+  NewGame: PROC = {
+    board _ ALL[0];
+    score _ 0;
+    lines _ 0;
+    level _ 1;
+    paused _ FALSE;
+    gameOver _ FALSE;
+    seed _ seed + Inline.LowHalf[LOOPHOLE[System.GetClockPulses[], LONG CARDINAL]];
+    nextPiece _ Random[];
+    Spawn[];
+    Show[]};
+
+  -- Drawing
+
+  CellBox: PROC [x, y: INTEGER] RETURNS [Window.Box] = {
+    RETURN[[[x + 1, y + 1], [cell - 2, cell - 2]]]};
+
+  PaintCell: PROC [x, y: INTEGER, on: BOOLEAN] = {
+    IF on THEN {
+      Display.Black[body, CellBox[x, y]];
+      Display.White[body, [[x + 5, y + 5], [cell - 10, cell - 10]]]}
+    ELSE Display.White[body, [[x, y], [cell, cell]]]};
+
+  Frame: PROC [box: Window.Box] = {
+    Display.Black[body, [[box.place.x - 2, box.place.y - 2], [box.dims.w + 4, box.dims.h + 4]]];
+    Display.White[body, box]};
+
+  PaintText: PROC [key: MsgKey, y: INTEGER] = {
+    rb: XString.ReaderBody _ Msg[key];
+    [] _ SimpleTextDisplay.StringIntoWindow[@rb, body, [panelX, y]]};
+
+  PaintNumber: PROC [n: LONG INTEGER, y: INTEGER] = {
+    s: LONG STRING _ [16];
+    rb: XString.ReaderBody;
+    String.AppendLongDecimal[s, n];
+    rb _ XString.FromSTRING[s];
+    Display.White[body, [[panelX, y], [valueW, lineH]]];
+    [] _ SimpleTextDisplay.StringIntoWindow[@rb, body, [panelX, y]]};
+
+  PaintStatus: PROC [status: CARDINAL, y: INTEGER] = {
+    Display.White[body, [[panelX, y], [valueW, lineH]]];
+    SELECT status FROM
+      1 => PaintText[mPaused, y];
+      2 => PaintText[mGameOver, y];
+      ENDCASE};
+
+  Composite: PROC [r: INTEGER] RETURNS [row: CARDINAL] = {
+    -- the board's row r with the falling piece on it
+    mask: CARDINAL = shapes[piece][rotation];
+    row _ board[r];
+    IF gameOver THEN RETURN;
+    FOR c: INTEGER IN [0..4) DO
+      IF r - pieceY IN [0..4) AND Filled[mask, r - pieceY, c] THEN
+        row _ Inline.BITOR[row, Inline.BITSHIFT[1, pieceX + c]];
+      ENDLOOP};
+
+  Show: PROC = {
+    -- bring the window up to date with the game
+    status: CARDINAL = IF gameOver THEN 2 ELSE IF paused THEN 1 ELSE 0;
+    nextMask: CARDINAL = shapes[nextPiece][0];
+    IF body = NIL THEN RETURN;
+    IF ~shownValid THEN {
+      Display.White[body, [[0, 0], [bodyW, bodyH]]];
+      Frame[[[boardX, boardY], [cols*cell, rows*cell]]];
+      Frame[[[panelX, nextY], [4*cell, 4*cell]]];
+      PaintText[mNext, boardY];
+      PaintText[mScore, 108];
+      PaintText[mHigh, 150];
+      PaintText[mLines, 192];
+      PaintText[mLevel, 234];
+      PaintText[mHelp1, 300];
+      PaintText[mHelp2, 316];
+      PaintText[mHelp3, 332]};
+    FOR r: INTEGER IN [0..rows) DO
+      row: CARDINAL = Composite[r];
+      IF ~shownValid OR row # shown[r] THEN {
+        FOR c: INTEGER IN [0..cols) DO
+          bit: CARDINAL = Inline.BITSHIFT[1, c];
+          IF ~shownValid OR Inline.BITAND[row, bit] # Inline.BITAND[shown[r], bit] THEN
+            PaintCell[boardX + c*cell, boardY + r*cell, Inline.BITAND[row, bit] # 0];
+          ENDLOOP;
+        shown[r] _ row};
+      ENDLOOP;
+    IF ~shownValid OR nextMask # shownNext THEN {
+      FOR r: INTEGER IN [0..4) DO
+        FOR c: INTEGER IN [0..4) DO
+          PaintCell[panelX + c*cell, nextY + r*cell, Filled[nextMask, r, c]];
+          ENDLOOP;
+        ENDLOOP;
+      shownNext _ nextMask};
+    IF ~shownValid OR score # shownScore THEN {PaintNumber[score, 126]; shownScore _ score};
+    IF ~shownValid OR topScore # shownTop THEN {PaintNumber[topScore, 168]; shownTop _ topScore};
+    IF ~shownValid OR lines # shownLines THEN {PaintNumber[lines, 210]; shownLines _ lines};
+    IF ~shownValid OR level # shownLevel THEN {PaintNumber[level, 252]; shownLevel _ level};
+    IF ~shownValid OR status # shownStatus THEN {PaintStatus[status, 276]; shownStatus _ status};
+    shownValid _ TRUE};
+
+  Repaint: PROC [window: Window.Handle] = {
+    IF window # body THEN RETURN;
+    shownValid _ FALSE;
+    Show[]};
+
+  -- Input
+
+  Key: PROC [char: XChar.Character] = {
+    ch: CHARACTER = IF XChar.Set[char] = 0 THEN LOOPHOLE[XChar.Code[char], CHARACTER] ELSE 0C;
+    SELECT ch FROM
+      'p, 'P => IF ~gameOver THEN paused _ ~paused;
+      'n, 'N => {NewGame[]; RETURN};
+      ENDCASE;
+    IF gameOver OR paused THEN {Show[]; RETURN};
+    SELECT ch FROM
+      'a, 'A => Move[-1];
+      'd, 'D => Move[1];
+      'w, 'W => Rotate[];
+      's, 'S => IF StepDown[] THEN {AddScore[1]; ticks _ 0};
+      40C => WHILE StepDown[] DO AddScore[2]; ENDLOOP;  -- space
+      ENDCASE;
+    Show[]};
+
+  -- The char table's own translator: the game keys by keystation, so WASD
+  -- sits under the left hand whatever the keyboard layout says.
+  Translate: TIP.KeyToCharProc = {
+    c: CHARACTER;
+    IF downUp # down THEN RETURN;
+    c _ SELECT key FROM
+      A => 'a, D => 'd, S => 's, W => 'w, N => 'n, P => 'p, Space => 40C,
+      ENDCASE => 0C;
+    IF c # 0C THEN XString.AppendChar[buffer, XChar.Make[0, c - 0C]]};
+
+  Notify: TIP.NotifyProc = {
+    FOR input: TIP.Results _ results, input.next UNTIL input = NIL DO
+      WITH z: input SELECT FROM
+        string => Key[XString.First[@z.rb]];
+        coords => TIP.SetInputFocus[w: window, takesInput: TRUE];
+        ENDCASE;
+      ENDLOOP};
+
+  Tick: TIP.NotifyProc = {
+    IF body = NIL OR gameOver OR paused THEN RETURN;
+    ticks _ ticks + 1;
+    IF ticks >= DropInterval[] THEN {ticks _ 0; [] _ StepDown[]; Show[]}};
+
+  -- Commands
+
+  NewGameCommand: MenuData.MenuProc = {
+    NewGame[];
+    IF body # NIL THEN TIP.SetInputFocus[w: body, takesInput: TRUE]};
+
+  PauseCommand: MenuData.MenuProc = {
+    IF ~gameOver THEN paused _ ~paused;
+    Show[];
+    IF body # NIL THEN TIP.SetInputFocus[w: body, takesInput: TRUE]};
+
+  Transition: StarWindowShell.TransitionProc = {
+    IF state = dead THEN {
+      IF ticker # TIP.nullPeriodicNotify THEN
+        ticker _ TIP.CancelPeriodicNotify[ticker];
+      body _ NIL;
+      shell _ StarWindowShell.nullHandle;
+      shownValid _ FALSE}};
+
+  OpenTetris: MenuData.MenuProc = {
+    title: XString.ReaderBody _ Msg[mTitle];
+    old: TIP.Table;
+    IF shell # StarWindowShell.nullHandle THEN RETURN;
+    shell _ StarWindowShell.Create[
+      transitionProc: Transition, name: @title,
+      scrollData: StarWindowShell.noScrollData];
+    StarWindowShell.SetRegularCommands[shell, commands];
+    StarWindowShell.SetPreferredDims[shell, [bodyW + 20, bodyH + 50]];
+    body _ StarWindowShell.CreateBody[
+      sws: shell, repaintProc: Repaint, bodyNotifyProc: Notify,
+      box: [[0, 0], [bodyW, bodyH]]];
+    old _ TIP.GetTable[body];
+    [] _ TIP.SetTableLink[charTable, IF old # NIL THEN old ELSE TIPStar.NormalTable[]];
+    TIP.SetTableAndNotifyProc[window: body, table: charTable, notify: Notify];
+    shownValid _ FALSE;
+    IF gameOver THEN NewGame[];
+    StarWindowShell.Push[newShell: shell];
+    TIP.SetInputFocus[w: body, takesInput: TRUE];
+    ticker _ TIP.CreatePeriodicNotify[
+      window: body, results: NIL, milliSeconds: tickMs, notifyProc: Tick]};
+
+  -- The Attention menu item, there while someone is logged on
+
+  AddMenu: PROC = {
+    IF ~menuAdded THEN {Attention.AddMenuItem[menuItem]; menuAdded _ TRUE}};
+
+  RemoveMenu: PROC = {
+    IF menuAdded THEN {Attention.RemoveMenuItem[menuItem]; menuAdded _ FALSE}};
+
+  Agent: Event.AgentProcedure = {
+    SELECT event FROM
+      StarDesktop.logon => AddMenu[];
+      StarDesktop.logoff => RemoveMenu[];
+      ENDCASE};
+
+  Init: PROC = {
+    internalName: XString.ReaderBody _ XString.FromSTRING["Tetris"L];
+    events: ARRAY [0..2) OF Event.EventType _ [StarDesktop.logon, StarDesktop.logoff];
+    name, newGame, pause: XString.ReaderBody;
+    messages _ ApplicationFolderExtra.InitMessages[@internalName];
+    name _ Msg[mMenu];
+    newGame _ Msg[mNewGame];
+    pause _ Msg[mPause];
+    menuItem _ MenuData.CreateItem[zone: zone, name: @name, proc: OpenTetris];
+    buttons[0] _ MenuData.CreateItem[zone: zone, name: @newGame, proc: NewGameCommand];
+    buttons[1] _ MenuData.CreateItem[zone: zone, name: @pause, proc: PauseCommand];
+    commands _ MenuData.CreateMenu[
+      zone: zone, title: MenuData.CreateItem[zone: zone, name: @name, proc: NIL],
+      array: DESCRIPTOR[buttons]];
+    charTable _ TIP.CreateCharTable[z: zone, buffered: FALSE];
+    [] _ TIP.SetCharTranslator[charTable, [proc: Translate, data: NIL]];
+    seed _ Inline.LowHalf[LOOPHOLE[System.GetClockPulses[], LONG CARDINAL]];
+    nextPiece _ Random[];
+    [] _ Event.AddDependencies[agent: Agent, myData: NIL, events: DESCRIPTOR[events]];
+    IF StarDesktop.GetCurrentDesktopFile[] # NSFile.nullReference THEN AddMenu[]};
+
+  Init[];
+
+  END.
