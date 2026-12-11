@@ -71,6 +71,7 @@ mesatools unpcfa Tetris.VP
 | `src/tip.rs`, `src/keys.rs` | TIP tables and GPM |
 | `src/messages.rs`, `src/xstring.rs`, `src/jis0208.txt` | `.messages` files and XString text |
 | `docs/formats.md` | Format notes |
+| `examples/tetris/` | Tetris for GlobalView 2.2, built with mesatools only, and how to load and debug it |
 
 ## Credits
 

@@ -1,0 +1,20 @@
+-- Tetris.US.messages, as a mesatools msg listing (US English).
+-- The keys follow MsgKey in TetrisImpl.mesa.
+-- Rebuild with: mesatools msg Tetris.US.txt Tetris.US.messages
+FILE 0000 0000 0000 ECE5 2427
+
+SEGMENT "Tetris" 0000 0000 0000 ECE5 2426
+   0 "Tetris"
+   1 "Tetris"
+   2 "New Game"
+   3 "Pause"
+   4 "Next"
+   5 "Score"
+   6 "High Score"
+   7 "Lines"
+   8 "Level"
+   9 "Paused"
+  10 "Game Over"
+  11 "A, D: move   W: rotate"
+  12 "S: down   Space: drop"
+  13 "P: pause   N: new game"
