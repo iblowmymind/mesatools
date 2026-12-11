@@ -1,0 +1,61 @@
+-- NoDiskHead.mesa: a Pilot 15 PilotDiskFace with no controllers and no devices, for the
+-- Life demo's Dandelion boot.  The Dandelion heads (lifted from ViewPoint 2.0) export the
+-- Pilot 14 PilotDiskFace, which still has labels; the Pilot 15 UtilityPilot kernel wants
+-- the new one.  The demo needs no disk, so this face simply reports that there is none.
+
+DIRECTORY
+  Device USING [Type],
+  PilotDiskFace,
+  Zone USING [Alignment];
+
+NoDiskHead: PROGRAM EXPORTS PilotDiskFace =
+  BEGIN
+  OPEN PilotDiskFace;
+
+  nullControllerHandle: PUBLIC ControllerHandle _ LOOPHOLE[0];
+  nullDeviceHandle: PUBLIC DeviceHandle _ LOOPHOLE[0];
+  operationSize: PUBLIC CARDINAL _ 16;
+  operationAlignment: PUBLIC Zone.Alignment _ a1;
+
+  NoDisk: ERROR = CODE;
+
+  GetNextController: PUBLIC PROC [c: ControllerHandle] RETURNS [ControllerHandle] =
+    BEGIN RETURN[nullControllerHandle] END;
+  GetNextDevice: PUBLIC PROC [d: DeviceHandle] RETURNS [DeviceHandle] =
+    BEGIN RETURN[nullDeviceHandle] END;
+  DetermineDiskShape: PUBLIC PROC [
+    device: DeviceHandle, operation: OperationPtr, mode: DeterminationMode,
+    buffer: LONG POINTER] RETURNS [nowKnown: BOOLEAN] = BEGIN ERROR NoDisk END;
+  GetDeviceType: PUBLIC PROC [d: DeviceHandle] RETURNS [Device.Type] = BEGIN ERROR NoDisk END;
+  GetDeviceAttributes: PUBLIC PROC [d: DeviceHandle]
+    RETURNS [cylinders, movingHeads, fixedHeads, sectorsPerTrack: CARDINAL] =
+    BEGIN ERROR NoDisk END;
+  GetDriveInfo: PUBLIC PROC [d: DeviceHandle]
+    RETURNS [
+      firstPageOfInitialMicrocode: DiskAddress, lastPageOfInitialMicrocode: DiskAddress,
+      firstPilotPage: DiskAddress, formattingSpec: FormattingSpec,
+      formattingAlignment: FormattingUnit] = BEGIN ERROR NoDisk END;
+  InitializeTrackBuffer: PUBLIC PROC [
+    device: DeviceHandle, buffer: LONG POINTER, numberOfBuffers: CARDINAL] =
+    BEGIN ERROR NoDisk END;
+  Initiate: PUBLIC PROC [op: OperationPtr] = BEGIN ERROR NoDisk END;
+  Poll: PUBLIC PROC [c: ControllerHandle]
+    RETURNS [status: Status, op: OperationPtr, retriedCount: CARDINAL] =
+    BEGIN RETURN[clientError, NIL, 0] END;
+  PagesForTrackBuffering: PUBLIC PROC [device: DeviceHandle]
+    RETURNS [pagesPerBuffer: CARDINAL, maxNumberOfBuffers: CARDINAL] =
+    BEGIN RETURN[0, 0] END;
+  SuggestedTries: PUBLIC PROC [device: DeviceHandle] RETURNS [tries: Tries] =
+    BEGIN RETURN[1] END;
+  GetFormattingUnit: PUBLIC PROC [d: DeviceHandle] RETURNS [FormattingUnit] =
+    BEGIN ERROR NoDisk END;
+  Recalibrate: PUBLIC PROC [d: DeviceHandle] = BEGIN END;
+  Reset: PUBLIC PROC [c: ControllerHandle] = BEGIN END;
+  GetControllerAttributes: PUBLIC PROC [c: ControllerHandle] RETURNS [globalStateSize: CARDINAL] =
+    BEGIN RETURN[0] END;
+  InitializeController: PUBLIC PROC [
+    controller: ControllerHandle, globalState: GlobalStatePtr, mask: WORD,
+    nakedCondition: LONG POINTER TO CONDITION] = BEGIN END;
+  InitializeCleanup: PUBLIC PROC [controller: ControllerHandle] = BEGIN END;
+
+  END.
