@@ -6,7 +6,8 @@
 //! modules were started), the swap units (what is resident), the local frame
 //! heap (the frame weights) and the load state (its spare entries). This
 //! reads them back into a parameter file that makes `makeboot` lay the same
-//! image out again. What MakeBoot does not record cannot come back: comments,
+//! image out again (with `--mesa 12` for the Pilots before 14, which keep
+//! global frames in the MDS and have no frame table). What MakeBoot does not record cannot come back: comments,
 //! the order and grouping of the lists, RESERVEDVM, and parameters whose
 //! value had no effect.
 
@@ -32,18 +33,41 @@ pub struct BootParm {
     /// The load state's spare entries, as makeboot's --ls-modules/--ls-bcds take them.
     pub ls_modules: u16,
     pub ls_bcds: u16,
+    /// Before Pilot 14: whether the modules' global frames say MakeBoot put links in code (its switch c).
+    pub code_links: bool,
+    /// The boot switches in the start list, as makeboot's --boot-switches takes them ("" for none).
+    pub boot_switches: String,
+    /// A utility Pilot (makeboot's switch u): its swappable spaces have no backing pages.
+    pub utility_pilot: bool,
     pub notes: Vec<String>,
 }
 
+/// Boot switches (a bit per character, StartList.Header.switches) in ParseBootSwitches' syntax,
+/// with every character outside plain letters and digits as an octal escape.
+fn switch_text(words: &[u16]) -> String {
+    let mut t = String::new();
+    for c in 0..(words.len() * 16) as u32 {
+        if words[c as usize / 16] & (0x8000 >> (c % 16)) == 0 { continue; }
+        match char::from_u32(c) {
+            Some(ch) if ch.is_ascii_alphanumeric() => t.push(ch),
+            _ => { let _ = write!(t, "\\{c:03o}"); }
+        }
+    }
+    t
+}
+
 #[derive(Default)]
-struct Lists { code: Vec<String>, frames: Vec<String> }
+struct Lists { code: Vec<String>, frames: Vec<String>, globals: Vec<String>, modules: Vec<String>, bcds: Vec<String> }
 
 impl Lists {
-    fn is_empty(&self) -> bool { self.code.is_empty() && self.frames.is_empty() }
+    fn is_empty(&self) -> bool { self.code.is_empty() && self.frames.is_empty() && self.globals.is_empty() && self.modules.is_empty() && self.bcds.is_empty() }
     fn render(&self, key: &str) -> String {
         let mut parts = Vec::new();
         if !self.code.is_empty() { parts.push(format!("  CODEPACK [{}]", wrap(&self.code, 4))); }
         if !self.frames.is_empty() { parts.push(format!("  FRAMEPACK [{}]", wrap(&self.frames, 4))); }
+        if !self.globals.is_empty() { parts.push(format!("  GLOBALFRAME [{}]", wrap(&self.globals, 4))); }
+        if !self.modules.is_empty() { parts.push(format!("  CODE [{}]", wrap(&self.modules, 4))); }
+        if !self.bcds.is_empty() { parts.push(format!("  BCD [{}]", wrap(&self.bcds, 4))); }
         format!("{key}:\n{};\n", parts.join(",\n"))
     }
 }
@@ -87,6 +111,14 @@ pub fn reconstruct(img: &BootImage, ls: &LoadState, bcds: &[Option<(Bcd, String)
             _ => { let mut e = [0; 6]; for (k, w) in e.iter_mut().enumerate() { *w = rd(i + k as u32); } units.push(e); i += 6; }
         }
     }
+    // A utility Pilot (MakeBoot's switch u) boot-loads every space that has pages, and the data
+    // MakeBoot allocates, the MDS included, is resident: no writable MDS space is merely boot
+    // loaded (flags: 1 not resident, 2 boot loaded, 20000B read only).
+    let mds_page = mds / PAGE;
+    let utility_pilot = spaces.values().filter(|sp| sp[1] >> 14 != 0).all(|sp| {
+        let vm = long(sp[4], sp[5]);
+        sp[0] & 2 != 0 && !(sp[0] & 0x2001 == 1 && vm >= mds_page && vm < mds_page + 256)
+    });
     let mut page_state: HashMap<u32, (u16, bool)> = HashMap::new();
     for e in &units {
         let Some(sp) = spaces.get(&(e[1] as u32)) else { continue };
@@ -94,6 +126,14 @@ pub fn reconstruct(img: &BootImage, ls: &LoadState, bcds: &[Option<(Bcd, String)
         for p in first..first + long(e[4], e[5]) { page_state.insert(p, (e[0] & 3, sp[0] & 2 != 0)); }
     }
     let state = |page: u32| page_state.get(&page).copied().unwrap_or((2, false));
+    // Swap units inside the MDS, as MDS-relative (first page, pages), lowest first.
+    let mut mds_units: Vec<(u32, u32)> = units.iter().filter_map(|e| {
+        let sp = spaces.get(&(e[1] as u32))?;
+        let first = long(sp[4], sp[5]) + long(e[2], e[3]);
+        (first >= mds_page && first < mds_page + 256).then(|| (first - mds_page, long(e[4], e[5])))
+    }).collect();
+    mds_units.sort();
+    let gft = ls.model == FrameModel::Gft;
 
     // Packs and modules.
     let s_boot = rd(mds + SD as u32 + 2 * S_BOOT as u32);
@@ -101,17 +141,46 @@ pub fn reconstruct(img: &BootImage, ls: &LoadState, bcds: &[Option<(Bcd, String)
     let mut no_trap = Vec::new();
     let mut wart = None;
     let mut code_pages = BTreeSet::new();
+    let mut code_links = false;
     for lb in &ls.bcds {
         let Some((b, _)) = &bcds[lb.index] else { continue };
         let mut seg_page: HashMap<u16, u32> = HashMap::new();
+        let mut seg_module: HashMap<u16, String> = HashMap::new();
         for m in b.modules() {
             let Some(&gfh) = ls.gft.get(&(lb.index as u16, b.module_gfi(m.off))) else { continue };
             let cb = ls.code_base(img, gfh).unwrap_or(0);
             if cb & 1 == 0 { no_trap.push(b.name(m.name)); }
             if ls.is_procedure_of(gfh, s_boot) { wart = Some(b.name(m.name)); }
+            // PrincOps.GlobalWord, 3 words below a global frame before Pilot 14: codelinks is its bit 15
+            if !gft && ls.global_frame(img, gfh).is_some_and(|gf| rd(gf - 3) & 1 != 0) { code_links = true; }
             let start = ((cb & !1).wrapping_sub(m.code_offset as u32)) / PAGE;
             seg_page.entry(m.sgi).or_insert(start);
+            seg_module.entry(m.sgi).or_insert_with(|| b.name(m.name));
             code_pages.insert(start);
+        }
+        // The BCD itself, when MakeBoot was told to load its pages.
+        let name = b.configs().into_iter().find(|c| c.parent == NULL_INDEX).map(|c| b.name(c.name))
+            .or_else(|| b.modules().first().map(|m| b.name(m.name)));
+        if let Some(n) = name {
+            match state(lb.base / PAGE) {
+                (RESIDENT, _) => resident.bcds.push(n),
+                (RESIDENT_DESCRIPTOR, _) => res_desc.bcds.push(n),
+                (_, true) => boot_in.bcds.push(n),
+                _ => {}
+            }
+        }
+        // Code segments that are in no code pack: named by a module whose code they hold.
+        let packed: BTreeSet<u16> = b.spaces().iter().map(|sp| sp.seg).collect();
+        let mut loose: Vec<(&u16, &u32)> = seg_page.iter().filter(|(sg, _)| !packed.contains(sg)).collect();
+        loose.sort();
+        for (sg, &page) in loose {
+            let n = seg_module[sg].clone();
+            match state(page) {
+                (RESIDENT, _) => resident.modules.push(n),
+                (RESIDENT_DESCRIPTOR, _) => res_desc.modules.push(n),
+                (_, true) => boot_in.modules.push(n),
+                _ => {}
+            }
         }
         for sp in b.spaces() {
             let Some(&base) = seg_page.get(&sp.seg) else {
@@ -125,6 +194,23 @@ pub fn reconstruct(img: &BootImage, ls: &LoadState, bcds: &[Option<(Bcd, String)
                     RESIDENT => resident.code.push(n),
                     RESIDENT_DESCRIPTOR => res_desc.code.push(n),
                     _ if boot_loaded => boot_in.code.push(n),
+                    _ => {}
+                }
+            }
+        }
+        // Before Pilot 14 the frames in no frame pack share whole pages, which only
+        // GLOBALFRAME made resident or boot loaded: one module names them.
+        if !gft {
+            let packed: BTreeSet<u16> = b.frame_packs().iter().flat_map(|fp| fp.modules.clone()).collect();
+            let loose = b.modules().into_iter().filter(|m| !packed.contains(&m.off)).find_map(|m| {
+                let gfh = *ls.gft.get(&(lb.index as u16, b.module_gfi(m.off)))?;
+                Some((b.name(m.name), ls.global_frame(img, gfh)?))
+            });
+            if let Some((n, frame)) = loose {
+                match state(frame / PAGE) {
+                    (RESIDENT, _) => resident.globals.push(n),
+                    (RESIDENT_DESCRIPTOR, _) => res_desc.globals.push(n),
+                    (_, true) => boot_in.globals.push(n),
                     _ => {}
                 }
             }
@@ -164,20 +250,20 @@ pub fn reconstruct(img: &BootImage, ls: &LoadState, bcds: &[Option<(Bcd, String)
         }
     };
 
-    // The local frame heap, from the AV lists.
-    let frames = frame_weights(&|a: u32| rd(mds + a), &mut notes);
+    // The local frame heap, from the AV lists (from the heap's own frames before Pilot 14,
+    // whose AV lists also hold what was left over in frame packs).
+    let frames = if gft { frame_weights(&|a: u32| rd(mds + a), &mut notes) } else { mds_frame_weights(&|a: u32| rd(mds + a), &mds_units) };
 
     // Write it out.
     let mut t = String::new();
     t.push_str("-- Rebuilt by mesatools unboot from the boot file: the values below lay the\n");
     t.push_str("-- image out as MakeBoot did. Comments, list order and grouping, and RESERVEDVM\n");
     t.push_str("-- are not recorded in a boot file.\n");
-    let gft = ls.model == FrameModel::Gft;
     if !gft {
         t.push_str("-- This boot file keeps each module's code base in its global frame, as\n");
-        t.push_str("-- Pilots before 14 did, so makeboot (which builds Pilot 14's global frame\n");
-        t.push_str("-- table) can't lay it out again: the values are a record. GFTBASE, GFT and\n");
-        t.push_str("-- LOCALFRAMEPAGES are left out: they are Pilot 14 system data.\n");
+        t.push_str("-- Pilots before 14 did: build it with makeboot's mesa option at 12 (11 and\n");
+        t.push_str("-- 13 are the same). GFTBASE, GFT and LOCALFRAMEPAGES are left out: they\n");
+        t.push_str("-- are Pilot 14's.\n");
     }
     t.push('\n');
     match &wart {
@@ -216,7 +302,57 @@ pub fn reconstruct(img: &BootImage, ls: &LoadState, bcds: &[Option<(Bcd, String)
         if !l.is_empty() { t.push('\n'); t.push_str(&l.render(key)); }
     }
     if !no_trap.is_empty() { let _ = write!(t, "\nNOTRAP:\n  {};\n", wrap(&no_trap, 2)); }
-    Ok(BootParm { text: t, ls_modules, ls_bcds, notes })
+    Ok(BootParm { text: t, ls_modules, ls_bcds, code_links, boot_switches: switch_text(&h[26..42]), utility_pilot, notes })
+}
+
+/// Where each AV list ends: 1 (END) or 4n+2 (INDIRECT[n]).
+fn av_ends(rd: &dyn Fn(u32) -> u16) -> [u16; 31] {
+    let mut ends = [0u16; 31];
+    for (i, end) in ends.iter_mut().enumerate().take(LAST_AV_HEAP_SLOT + 1) {
+        let mut v = rd(AV as u32 + i as u32);
+        let mut n = 0;
+        while v != 0 && v % 4 == 0 && n < 65536 { v = rd(v as u32); n += 1; }
+        *end = v;
+    }
+    ends
+}
+
+/// Before Pilot 14 the AV lists also hold the frames that MakeBoot made of
+/// what frame packs left over, and lose those it took for control lists, so
+/// the heap is found by its own frames: a resident swap unit in the MDS whose
+/// frames are laid out as some FRAMEWEIGHTs lay out its pages. Each frame's
+/// size index stays in the word above it, taken or not. `units` are the MDS's
+/// swap units (MDS-relative first page, pages), lowest first.
+fn mds_frame_weights(rd: &dyn Fn(u32) -> u16, units: &[(u32, u32)]) -> Option<(u32, [u16; 31], [u16; 31])> {
+    let ends = av_ends(rd);
+    for &(page, pages) in units {
+        // pages 1 to 5 hold the AV, system data and the escape trap table
+        if page <= 5 && page + pages > 1 { continue; }
+        let (base, size) = (page * PAGE, pages * PAGE);
+        if base + size > 0x10000 { continue; }
+        // The counts of the layout's first sweep, which goes up the size indexes.
+        let mut first = [0u16; 31];
+        let (mut p, mut last) = (base + 4, 0u16);
+        while p + 4 < base + size {
+            if p % PAGE == 252 { p += 4; }
+            let s = rd(p);
+            if s as usize > LAST_AV_HEAP_SLOT || s < last { break; }
+            first[s as usize] += 1;
+            last = s;
+            p += FRAME_SIZE_MAP[s as usize] as u32;
+        }
+        if first.iter().all(|&n| n == 0) { continue; }
+        for c in 1..=64u16 {
+            if first.iter().any(|&n| n % c != 0) { continue; }
+            let mut w = [0u16; 31];
+            for k in 0..31 { w[k] = first[k] / c; }
+            let need: u32 = (0..31).map(|k| w[k] as u32 * FRAME_SIZE_MAP[k] as u32).sum();
+            if need.div_ceil(PAGE) > pages { continue; }
+            let layout = frame_heap_layout(base as u16, size as u16, &w);
+            if !layout.is_empty() && layout.iter().all(|&(p, s)| rd(p as u32) == s) { return Some((pages, w, ends)); }
+        }
+    }
+    None
 }
 
 /// Recover FRAMEPAGES, FRAMEWEIGHT and the AV list ends from the MDS:
@@ -267,4 +403,19 @@ fn frame_weights(rd: &dyn Fn(u32) -> u16, notes: &mut Vec<String>) -> Option<(u3
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switches_round_trip() {
+        for text in ["8\\364\\373", "\\373", "Ody", ""] {
+            let words = crate::makeboot::parse_boot_switches(text).unwrap();
+            let back = switch_text(&words);
+            assert_eq!(crate::makeboot::parse_boot_switches(&back).unwrap(), words, "{text} came back as {back}");
+        }
+        assert_eq!(switch_text(&crate::makeboot::parse_boot_switches("\\373").unwrap()), "\\373");
+    }
 }

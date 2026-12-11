@@ -13,6 +13,8 @@
 //! - Pages that MakeBoot read from a file past its end are zero here.
 //! - The start list's space entries end in two words that MakeBoot never
 //!   set (StartList.Entry.reserved); they are 0 unless `like` supplies them.
+//!   So are the words after the start list's end on its last pages, which
+//!   older boots (Star OS 5.2's) left holding whatever was there before.
 //! - The loadmap is a short summary, not MakeBoot's full listing.
 
 use crate::bcd::*;
@@ -45,7 +47,14 @@ const GERM_USE_ONLY_LAST: u16 = 63;
 const RESERVED_FIRST: u16 = 64;
 const RESERVED_LAST: u16 = 68;
 const GFT_ITEM: u16 = 4;
+/// gft_base before Mesa 14, where there is no GFT: a page no segment starts at.
+const NO_GFT: u32 = 0x7FFF_0000;
 const GLOBAL_OVERHEAD: u32 = 2;
+/// PrincOps before Mesa 14: extra word, GlobalWord, code base (LONG).
+const OLD_GLOBAL_OVERHEAD: u32 = 4;
+/// GlobalWord bits before Mesa 14 (PrincOps.GlobalWord).
+const OLD_GW_STARTED: u16 = 0x40;
+const OLD_GW_SHARED: u16 = 4;
 const IMPORT_LINK: u32 = 2;
 const ALIGN: u32 = 4;
 const MAX_SMALL_FRAME_PACK: u32 = 256 - ALIGN - 1 - ALIGN - 1 - 6;
@@ -61,6 +70,7 @@ const MAX_ENTRIES_PER_TRAILER: u32 = 51;
 const FLAGS_CLEAN: u16 = 0;
 const FLAGS_READONLY: u16 = 4;
 const NULL_PROC_LINK: [u16; 2] = [3, 0];
+const OLD_UNBOUND_LINK: [u16; 2] = [1, 0];
 const NULL_SIGNAL_LINK: [u16; 2] = [0, 0];
 const NULL_VARIABLE_LINK: [u16; 2] = [0, 0];
 const SECONDS_IN_YEAR: u32 = 365 * 24 * 60 * 60;
@@ -91,6 +101,9 @@ pub struct Options {
     pub time: Option<u32>,
     /// An existing boot file to take the build time and the unset words from.
     pub like: Option<PathBuf>,
+    /// The Mesa release whose MakeBoot to imitate; below 14 builds the old,
+    /// GFT-less layout of the Pilots Star OS 5.2 ran on.
+    pub mesa: u32,
 }
 
 pub struct Outcome { pub output: PathBuf, pub report: String }
@@ -113,7 +126,8 @@ enum Piece { Code { offset: u32, length: u32 }, Link { offset: u32, key: (usize,
 #[derive(Clone, Debug)]
 enum Kind {
     Data,
-    Code { bcd: usize, sph: Option<u16>, file_base: u16, pieces: Vec<Piece> },
+    /// `file` is an entry of `code_files` when the code is not in the BCD's own file (before Mesa 14)
+    Code { bcd: usize, sph: Option<u16>, file_base: u16, file: Option<usize>, pieces: Vec<Piece> },
     File { bcd: usize },
 }
 
@@ -252,6 +266,9 @@ struct MakeBoot {
     germ: bool,
     utility_pilot: bool,
     code_links: bool,
+    /// A MakeBoot from before Mesa 14 (Star OS 5.2's Pilot): no GFT, global
+    /// frames in the MDS named by their MDS address, a 4-word frame overhead.
+    old: bool,
     build_time: u32,
     n_processes: u16,
     frame_pages: u32,
@@ -308,6 +325,11 @@ struct MakeBoot {
     header: Vec<u16>,
     // output
     reserved_words: ([u16; 2], [u16; 2]),
+    /// From `like`: the start list's words up to the end of its pages, and where its stop entry ends
+    like_table: (Vec<u16>, usize),
+    /// Where to look for the files that hold code outside a BCD, and those read so far
+    search: Vec<PathBuf>,
+    code_files: Vec<(String, Vec<u16>)>,
     tty: String,
 }
 
@@ -317,7 +339,7 @@ impl MakeBoot {
     fn new() -> MakeBoot {
         let n = MAX_BASE as usize + 1;
         MakeBoot {
-            debug: false, germ: false, utility_pilot: false, code_links: false, build_time: 0,
+            debug: false, germ: false, utility_pilot: false, code_links: false, old: false, build_time: 0,
             n_processes: u16::MAX, frame_pages: u16::MAX as u32, pda_pages: u16::MAX as u32, sv_size: u16::MAX,
             ls_modules: u16::MAX, ls_bcds: u16::MAX, mds_base: u16::MAX as u32, code_base: u16::MAX as u32,
             last_vm_page: 0, gft_base: 0, n_boot_pages: 0, last_boot_loaded_file_page: 0, n_gfts: 0, n_file_pages: 0,
@@ -329,7 +351,8 @@ impl MakeBoot {
             wart: None, current: None, script: Vec::new(), script_index: STARTLIST_HEADER, table_pages: 0,
             resident_table: vec![false; n], res_desc_table: vec![false; n], in_table: vec![false; n],
             read_only_table: vec![false; n], table_seg: None, header: vec![0; STARTLIST_HEADER],
-            reserved_words: ([0, 0], [0, 0]), tty: String::new(),
+            reserved_words: ([0, 0], [0, 0]), like_table: (Vec::new(), 0),
+            search: Vec::new(), code_files: Vec::new(), tty: String::new(),
         }
     }
 
@@ -446,10 +469,34 @@ impl MakeBoot {
         self.alloc_data(base, pages, dir)
     }
 
-    fn alloc_code(&mut self, bcd: usize, base: Base, pages: u32, file_base: u16, sph: Option<u16>) -> Result<usize> {
+    fn alloc_code(&mut self, bcd: usize, base: Base, pages: u32, file_base: u16, file: Option<usize>, sph: Option<u16>) -> Result<usize> {
         let (b, low, high) = match base { Base::Code => (Base::Default, self.code_base, MAX_BASE), b => (b, 0, MAX_BASE) };
         let at = self.alloc_vm(b, pages, Dir::Up, low, high)?;
-        Ok(self.new_seg(at, pages, Kind::Code { bcd, sph, file_base, pieces: vec![Piece::Code { offset: 0, length: pages * PAGE }] }))
+        Ok(self.new_seg(at, pages, Kind::Code { bcd, sph, file_base, file, pieces: vec![Piece::Code { offset: 0, length: pages * PAGE }] }))
+    }
+
+    /// Before Mesa 14 a BCD's code could stay in the files it was bound from (the binder without
+    /// /c); MakeBoot found those by name and checked their version stamps against the file table.
+    fn code_file(&mut self, ib: usize, fti: u16) -> Result<Option<usize>> {
+        if fti == FT_SELF { return Ok(None); }
+        let bcd = &self.inputs[ib].bcd;
+        let name = bcd.file_name(fti);
+        let Some(fr) = bcd.file(fti) else { bail!("Loading error: missingCode (file table entry {fti} of {})", self.inputs[ib].name) };
+        if let Some(k) = self.code_files.iter().position(|(n, _)| n.eq_ignore_ascii_case(&name)) { return Ok(Some(k)); }
+        let mut dirs = self.search.clone();
+        if let Some(d) = self.inputs[ib].path.parent() { dirs.push(d.to_path_buf()); }
+        let path = find_file(Path::new(&name), "bcd", &dirs)
+            .map_err(|_| anyhow!("Loading error: missingCode ({} holds code of {}, and it was not found)", name, self.inputs[ib].name))?;
+        let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        let words = to_words(&bytes);
+        match Bcd::parse(&words) {
+            Ok(b) if b.version() != fr.version => bail!("Loading error: versionMismatch ({} is not the version {} was bound with)", path.display(), self.inputs[ib].name),
+            Ok(_) => {}
+            Err(_) => { let _ = writeln!(self.tty, "{} is not a BCD, so its version was not checked", path.display()); }
+        }
+        let _ = writeln!(self.tty, "Code of {} from {}", self.inputs[ib].name, path.display());
+        self.code_files.push((name, words));
+        Ok(Some(self.code_files.len() - 1))
     }
 
     fn alloc_file(&mut self, bcd: usize, base: Base, pages: u32) -> Result<usize> {
@@ -521,16 +568,38 @@ impl MakeBoot {
         }
     }
 
+    // A module's handle is its GFT handle, or before Mesa 14 (no GFT) its
+    // global frame's MDS address; the old frame keeps its code base in its
+    // own overhead (gf-2, gf-1) where the GFT entry would.
     fn gfi_of(h: u16) -> usize { (h / GFT_ITEM) as usize }
-    fn gf_of(&self, h: u16) -> u32 { let e = self.gft[Self::gfi_of(h)]; long(e[0], e[1]) }
-    fn codebase_of(&self, h: u16) -> u32 { let e = self.gft[Self::gfi_of(h)]; long(e[2], e[3]) }
+    fn gf_of(&self, h: u16) -> u32 {
+        if self.old { return self.mds_addr(h); }
+        let e = self.gft[Self::gfi_of(h)];
+        long(e[0], e[1])
+    }
+    fn codebase_of(&self, h: u16) -> u32 {
+        if self.old { let gf = self.mds_addr(h); return long(self.long_read(gf - 2), self.long_read(gf - 1)); }
+        let e = self.gft[Self::gfi_of(h)];
+        long(e[2], e[3])
+    }
     fn write_codebase(&mut self, h: u16, cb: u32) {
+        if self.old { let gf = self.mds_addr(h); self.write_long_at(gf - 2, cb); return; }
         let e = &mut self.gft[Self::gfi_of(h)];
         e[2] = cb as u16;
         e[3] = (cb >> 16) as u16;
     }
-    fn global_word(&self, gf: u32) -> u16 { self.long_read(gf - 1) }
-    fn gfth_from_gf(&self, gf: u32) -> u16 { (self.global_word(gf) >> 2) * GFT_ITEM }
+    fn global_word(&self, gf: u32) -> u16 { self.long_read(gf - if self.old { 3 } else { 1 }) }
+    fn gfth_from_gf(&self, gf: u32) -> u16 {
+        if self.old { return (gf - self.mds_base * PAGE) as u16; }
+        (self.global_word(gf) >> 2) * GFT_ITEM
+    }
+    /// Links as they are stored: before Mesa 14 an unbound procedure is
+    /// PrincOps.UnboundLink, [gf: 1, pc: 0]; Mesa 14's is [3, 0], which is
+    /// also what the binding code uses for unbound throughout.
+    fn link_out(&self, l: [u16; 2]) -> [u16; 2] { if self.old && l == NULL_PROC_LINK { OLD_UNBOUND_LINK } else { l } }
+    fn link_in(&self, l: [u16; 2]) -> [u16; 2] { if self.old && l == OLD_UNBOUND_LINK { NULL_PROC_LINK } else { l } }
+    /// The words before a global frame: 2 (Mesa 14), 4 before.
+    fn global_overhead(&self) -> u32 { if self.old { OLD_GLOBAL_OVERHEAD } else { GLOBAL_OVERHEAD } }
 
     fn seg_containing(&self, a: u32) -> Option<usize> {
         let page = a / PAGE;
@@ -601,6 +670,7 @@ impl MakeBoot {
         if !self.germ { self.init_pda()?; }
         self.initialize_mds()?;
         self.allocate_local_frames()?;
+        if self.old { return Ok(()); }
         self.initialize_gft()
     }
 
@@ -696,6 +766,11 @@ impl MakeBoot {
 
     /// MBLoadStateImpl.EnterGlobalFrame.
     fn enter_global_frame(&mut self, frame: u32) -> Result<u16> {
+        if self.old {
+            let m = self.mds_base * PAGE;
+            if frame < m || frame >= m + 256 * PAGE { bail!("MakeBoot Error: a global frame outside the MDS (a module compiled for Mesa 14 needs --mesa 14)"); }
+            return Ok((frame - m) as u16);
+        }
         let index = self.lastgfti;
         if index == 0 || index as usize >= self.gft.len() { bail!("MakeBoot Error: no global frame table slots left (raise GFT)"); }
         let gfi = index * GFT_ITEM;
@@ -747,8 +822,15 @@ impl MakeBoot {
             let cgfi = gfi_from_mti(m.off);
             let gfth = self.modules.iter().find(|x| x.index == i as u16 && x.cgfi == cgfi).map_or(0, |x| x.gfi);
             let frame = self.gf_of(gfth);
-            let base = sgs.iter().find(|s| s.off == m.sgi).map_or(0, |s| s.base);
-            let code = self.seg_list().into_iter().find(|&s| matches!(self.segs[s].kind, Kind::Code { bcd, file_base, .. } if bcd == i && file_base == base));
+            let sg = sgs.iter().find(|s| s.off == m.sgi);
+            let base = sg.map_or(0, |s| s.base);
+            let in_self = sg.is_none_or(|s| s.file == FT_SELF);
+            let name = sg.map(|s| b.file_name(s.file)).unwrap_or_default();
+            let code = self.seg_list().into_iter().find(|&s| match &self.segs[s].kind {
+                Kind::Code { bcd, file_base, file, .. } => *bcd == i && *file_base == base
+                    && file.map_or(in_self, |k| !in_self && self.code_files[k].0.eq_ignore_ascii_case(&name)),
+                _ => false,
+            });
             mt.push(MtInfo { frame, gfth, code, has_code_links: self.links.contains_key(&(i, m.off)) });
         }
         self.inputs[i].mt = mt;
@@ -763,7 +845,8 @@ impl MakeBoot {
         let bcd = self.inputs[ib].bcd.clone();
         let new_bii = self.bcds.len() as u16;
         self.bcds.push(BcdInfo {
-            exports: bcd.n_exports() > 0 || bcd.n_configs() == 0, type_exported: bcd.type_exported(),
+            // Mesa 14 counts a BCD of one module as exporting; the older MakeBoots went by its export table
+            exports: bcd.n_exports() > 0 || (bcd.n_configs() == 0 && !self.old), type_exported: bcd.type_exported(),
             pages: bcd.n_pages(), input: ib, id: self.next_id,
         });
         self.bcd_extra.push(BcdExtra::default());
@@ -777,6 +860,12 @@ impl MakeBoot {
         self.export_records = merge_export_records(self.export_records.take(), exports.clone());
         let all = self.export_records.clone().unwrap_or_default();
         self.set_links(&bcd, ib, &mut module, &all)?;
+        if self.old {
+            // the load state records which modules SetLinks bound completely
+            for m in &module {
+                if let Some(e) = self.modules.iter_mut().find(|x| x.index == m.info.index && x.cgfi == m.info.cgfi) { e.resolved = m.info.resolved; }
+            }
+        }
         if bcd.n_exports() > 0 || bcd.n_configs() == 0 {
             for existing in (0..new_bii).rev() {
                 if !self.bcd_extra[existing as usize].resolved {
@@ -802,13 +891,15 @@ impl MakeBoot {
 
     /// LoaderCoreImplA.AccumulateFramePackSize.
     fn accumulate_frame_pack_size(&self, bcd: &Bcd, m: &Module, ll: LinkLoc, already: u16) -> u16 {
-        let mut t = already.wrapping_add(GLOBAL_OVERHEAD as u16);
+        let ov = self.global_overhead() as u16;
+        let mut t = already.wrapping_add(ov);
         if self.link_loc_of(ll, m) == LinkLoc::Frame {
             t = t.wrapping_add((bcd.links(m.links).len() as u16).wrapping_mul(IMPORT_LINK as u16));
         }
         t = (t.wrapping_add(3) / ALIGN as u16) * ALIGN as u16;
         if t % PAGE as u16 == 0 { t = t.wrapping_add(ALIGN as u16); }
-        t.wrapping_add(m.framesize).wrapping_sub(GLOBAL_OVERHEAD as u16)
+        // Mesa 14's compiler counts the overhead in the frame size; the older ones did not.
+        if self.old { t.wrapping_add(m.framesize) } else { t.wrapping_add(m.framesize).wrapping_sub(ov) }
     }
 
     /// LoaderCoreImplA.AllocateModules.
@@ -826,6 +917,14 @@ impl MakeBoot {
                 size = self.accumulate_frame_pack_size(bcd, &m, ll, size);
                 if mt_old_mesa(&m) { wher = true; }
             }
+            if self.old {
+                let names: Vec<String> = fp.modules.iter().map(|&mti| bcd.name(module_at(bcd, mti).name)).collect();
+                let resident = self.listed_resident(Some(&bcd.name(fp.name)), &names);
+                let storage = self.old_frame_storage(size as u32, size as u32 <= MAX_SMALL_FRAME_PACK, resident)?;
+                let mut next = storage;
+                for &mti in &fp.modules { next = self.init_frame(bcd, mti, next, &mut module)?; }
+                continue;
+            }
             let small = size as u32 <= MAX_SMALL_FRAME_PACK;
             let storage = if small {
                 let mut s = size.wrapping_add(ALIGN as u16 - 1);
@@ -841,14 +940,22 @@ impl MakeBoot {
             for &mti in &fp.modules { next = self.init_frame(bcd, mti, next, &mut module)?; }
         }
         let mut sizes = [0u16; 2];
+        let old = self.old;
         for m in &mods {
             if module[(m.off / Bcd::MT_WORDS) as usize].info.gfi == 0 {
-                let w = mt_old_mesa(m) as usize ^ 1; // 0 = mds, 1 = vm
+                let w = if old { 0 } else { mt_old_mesa(m) as usize ^ 1 }; // 0 = mds, 1 = vm
                 sizes[w] = self.accumulate_frame_pack_size(bcd, m, ll, sizes[w]);
             }
         }
         let mut next = [0u32; 2];
+        // before Mesa 14 the unpacked frames get whole pages too (GLOBALFRAME makes them resident)
+        if old && sizes[0] != 0 {
+            let names: Vec<String> = mods.iter().filter(|m| module[(m.off / Bcd::MT_WORDS) as usize].info.gfi == 0).map(|m| bcd.name(m.name)).collect();
+            let resident = self.listed_resident(None, &names);
+            next[0] = self.old_frame_storage(sizes[0] as u32, true, resident)?;
+        }
         for w in 0..2 {
+            if old { break; }
             let mut size = sizes[w];
             if size == 0 { continue; }
             size = size.wrapping_add(ALIGN as u16 - 1);
@@ -857,7 +964,7 @@ impl MakeBoot {
         }
         for m in &mods {
             if module[(m.off / Bcd::MT_WORDS) as usize].info.gfi == 0 {
-                let w = mt_old_mesa(m) as usize ^ 1;
+                let w = if old { 0 } else { mt_old_mesa(m) as usize ^ 1 };
                 next[w] = self.init_frame(bcd, m.off, next[w], &mut module)?;
             }
         }
@@ -871,13 +978,20 @@ impl MakeBoot {
     fn init_frame(&mut self, bcd: &Bcd, mti: u16, storage: u32, module: &mut [ModuleData]) -> Result<u32> {
         let m = module_at(bcd, mti);
         let md = &mut module[(mti / Bcd::MT_WORDS) as usize];
-        let mut off = GLOBAL_OVERHEAD;
+        let mut off = self.global_overhead();
         if md.link_loc == LinkLoc::Frame { off += bcd.links(m.links).len() as u32 * IMPORT_LINK; }
         let mut gf = (storage + off + 3) / ALIGN * ALIGN;
         if gf % PAGE == 0 { gf += ALIGN; }
         let gfth = self.enter_global_frame(gf)?;
         md.info.gfi = gfth;
         let code_links = md.link_loc == LinkLoc::Code;
+        if self.old {
+            // extra word, then GlobalWord (no gfi); shared when an earlier module has the same code.
+            let shared = bcd.modules().iter().take_while(|x| x.off != mti).any(|x| x.sgi == m.sgi);
+            self.long_write(gf - 4, 0);
+            self.long_write(gf - 3, if shared { OLD_GW_SHARED } else { 0 } | code_links as u16);
+            return Ok(gf + m.framesize as u32);
+        }
         // ExtraGlobalWord: started bit 11, copied bit 13.
         self.long_write(gf - 2, (mt_table_compiled(&m) as u16) << 4 | 1 << 2);
         // GlobalWord: gfi bits 0..13, codelinks bit 15.
@@ -885,23 +999,101 @@ impl MakeBoot {
         Ok(gf + m.framesize as u32 - GLOBAL_OVERHEAD)
     }
 
+    /// Before Mesa 14 a frame pack (and the group of unpacked frames) gets
+    /// whole MDS pages, and the words left over on its last page go to the
+    /// local frame heap.
+    fn old_frame_storage(&mut self, size: u32, slack: bool, resident: bool) -> Result<u32> {
+        // small packs and the unpacked frames get ALIGN words of slack
+        let size = if slack { size + ALIGN } else { size };
+        let p = self.allocate_mds_pages(size)?;
+        // local frames must stay in memory, so only resident pages give theirs to the heap
+        if resident {
+            let used = (size + ALIGN - 1) / ALIGN * ALIGN;
+            let left = pages_for_words(size) * PAGE - used;
+            self.divide_allocation_area(p.wrapping_add(used as u16), left as u16);
+        }
+        Ok(self.long(p))
+    }
+
+    /// Whether the RESIDENT list names this frame pack (`pack`), or any of `modules` in a GLOBALFRAME.
+    fn listed_resident(&self, pack: Option<&str>, modules: &[String]) -> bool {
+        fn names(items: &[Item], out: &mut Vec<String>) {
+            for it in items {
+                match it {
+                    Item::Name(n) => out.push(n.clone()),
+                    Item::Dot(m, _) => out.push(m.clone()),
+                    Item::Config(_, l) | Item::Code(l) => names(l, out),
+                    _ => {}
+                }
+            }
+        }
+        self.lists[list_index(ListType::Resident)].iter().any(|it| match it {
+            Item::Frame(l) => pack.is_some_and(|p| l.iter().any(|n| n == "ALL" || n == p)),
+            Item::GlobalFrame(l) => {
+                let mut v = Vec::new();
+                names(l, &mut v);
+                v.iter().any(|n| n == "ALL" || modules.contains(n))
+            }
+            _ => false,
+        })
+    }
+
+    /// Control lists and fingers: MDS words, or before Mesa 14 a frame
+    /// from the local frame heap (the smallest that holds them).
+    fn alloc_control_words(&mut self, words: u32) -> Result<u16> {
+        if !self.old { return self.allocate_mds_words(words); }
+        let Some(mut fsi) = (0..=LAST_AV_HEAP_SLOT).find(|&i| FRAME_SIZE_MAP[i] as u32 >= words + 4) else {
+            return self.allocate_mds_words(words);
+        };
+        // MBLoaderCore.Alloc: AVItem tag frame (0), empty (1: try the next size), indirect (2: its fsi).
+        for _ in 0..64 {
+            if fsi > LAST_AV_HEAP_SLOT { break; }
+            let p = self.read(AV + fsi as u16);
+            match p & 3 {
+                0 if p != 0 => {
+                    let next = self.read(p);
+                    self.write(AV + fsi as u16, next);
+                    return Ok(p);
+                }
+                2 => fsi = (p >> 2) as usize,
+                _ => fsi += 1,
+            }
+        }
+        bail!("MakeBoot Error: the local frame heap has no frame for a control list of {words} words")
+    }
+
     /// LoaderCoreImplA.MapCodeAndSetCodebases with MakeBootCodeSets and MBLoadedMemImpl.MapCode.
     fn map_code_and_set_codebases(&mut self, bcd: &Bcd, ib: usize, module: &[ModuleData]) -> Result<()> {
         let mut code: Vec<Segment> = Vec::new();
+        let mut elsewhere: Vec<Segment> = Vec::new();
         for sg in bcd.segments() {
             if sg.class == SegClass::Code {
-                if sg.file != FT_SELF { bail!("Loading error: missingCode (code segment {} of {} is not in the BCD file)", sg.off, self.inputs[ib].name); }
-                code.push(sg);
+                if sg.file != FT_SELF && !self.old { bail!("Loading error: missingCode (code segment {} of {} is not in the BCD file)", sg.off, self.inputs[ib].name); }
+                if sg.file == FT_SELF { code.push(sg) } else { elsewhere.push(sg) }
             }
         }
-        if code.is_empty() { bail!("Loading error: missingCode (no code segments in {})", self.inputs[ib].name); }
-        heap_sort_by(&mut code, |a, b| a.base < b.base);
+        if code.is_empty() && elsewhere.is_empty() { bail!("Loading error: missingCode (no code segments in {})", self.inputs[ib].name); }
+        if self.old {
+            // the Pilots before 14 mapped each segment when they met its first module
+            code.extend(elsewhere);
+            let mut order: Vec<Segment> = Vec::new();
+            for m in bcd.modules() {
+                if let Some(k) = code.iter().position(|s| s.off == m.sgi) { order.push(code.remove(k)); }
+            }
+            order.extend(code);
+            code = order;
+        } else {
+            // the BCD's own code first, by file page; code in other files after it, in segment order
+            heap_sort_by(&mut code, |a, b| a.base < b.base);
+            code.extend(elsewhere);
+        }
         let mut address: Vec<u32> = Vec::new();
         for sg in &code {
             // MapCode: the first code segment whose base matches gets a VM code segment.
-            let first = bcd.segments().into_iter().find(|s| s.class == SegClass::Code && s.base == sg.base).unwrap();
+            let first = bcd.segments().into_iter().find(|s| s.class == SegClass::Code && s.file == sg.file && s.base == sg.base).unwrap();
             let sph = sp_for_sg(bcd, first.off).map(|s| s.off);
-            let s = self.alloc_code(ib, Base::Code, first.pages as u32 + first.extra_pages as u32, first.base, sph)?;
+            let file = self.code_file(ib, first.file)?;
+            let s = self.alloc_code(ib, Base::Code, first.pages as u32 + first.extra_pages as u32, first.base, file, sph)?;
             address.push(self.long_pointer_from_seg(s));
         }
         for m in bcd.modules() {
@@ -932,14 +1124,14 @@ impl MakeBoot {
                 config.push((cc, 0, 0));
             } else {
                 n_fingers += 1;
-                let list = self.allocate_mds_words(2 + c.controls.len() as u32 * 2)?;
+                let list = self.alloc_control_words(2 + c.controls.len() as u32 * 2)?;
                 self.write(list, c.controls.len() as u16);
                 self.write(list + 1, 0);
                 config.push((c.off, list, 0));
             }
         }
         if n_fingers > 0 {
-            let fingers = self.allocate_mds_words(n_fingers)?;
+            let fingers = self.alloc_control_words(n_fingers)?;
             let mut f = 0u16;
             for (k, c) in cts.iter().enumerate() {
                 if config[k].0 == c.off {
@@ -976,7 +1168,8 @@ impl MakeBoot {
             self.long_write(gf, finger);
         }
         let top = cts.iter().position(|c| c.parent == NULL_INDEX).ok_or_else(|| anyhow!("Bug: topControlNotFound"))?;
-        self.module_of_finger(config[top].2, 0)?;
+        // Mesa 14 resolves the top control list's first configuration to its module; the older MakeBoots left it
+        if !self.old { self.module_of_finger(config[top].2, 0)?; }
         Ok(())
     }
 
@@ -1037,7 +1230,7 @@ impl MakeBoot {
     }
 
     fn proc_link(&self, bcd: &Bcd, gfi_handle: u16, m: &Module, pc: u16) -> [u16; 2] {
-        if mt_old_mesa(m) {
+        if self.old || mt_old_mesa(m) {
             let gf = self.gf_of(gfi_handle) as u16;
             [gf.wrapping_add(1), pc]
         } else {
@@ -1060,7 +1253,7 @@ impl MakeBoot {
                 LinkTag::Signal => {
                     let m = module_at(bcd, mti_from_gfi(l.gfi()));
                     let h = fr(l.gfi());
-                    if mt_old_mesa(&m) { [self.gf_of(h) as u16, l.ep()] } else { [h.wrapping_add(3), l.ep()] }
+                    if self.old || mt_old_mesa(&m) { [self.gf_of(h) as u16, l.ep()] } else { [h.wrapping_add(3), l.ep()] }
                 }
                 LinkTag::Variable => {
                     let a = self.gf_of(fr(l.gfi())).wrapping_add(l.ep() as u32);
@@ -1166,7 +1359,7 @@ impl MakeBoot {
                             if l.ep() as usize >= ev.len() { bail!("Bug: entryPointIndexTooBig ({} in {})", bcd.name(lm.name), bcd.name(m.name)); }
                             self.proc_link(bcd, h, &lm, ev[l.ep() as usize])
                         }
-                        LinkTag::Signal => if mt_old_mesa(&lm) { [self.gf_of(h) as u16, l.ep()] } else { [h.wrapping_add(3), l.ep()] },
+                        LinkTag::Signal => if self.old || mt_old_mesa(&lm) { [self.gf_of(h) as u16, l.ep()] } else { [h.wrapping_add(3), l.ep()] },
                         LinkTag::Variable => { let a = self.gf_of(h).wrapping_add(l.ep() as u32); [a as u16, (a >> 16) as u16] }
                         LinkTag::Type => bail!("Bug: typeLink in {}", bcd.name(m.name)),
                     }
@@ -1175,10 +1368,11 @@ impl MakeBoot {
             }
             if all { module[k].info.resolved = true; }
             if n == 0 { continue; }
+            let links: Vec<[u16; 2]> = links.iter().map(|&l| self.link_out(l)).collect();
             let h = module[k].info.gfi;
             let size = n as u32 * IMPORT_LINK;
             if module[k].link_loc == LinkLoc::Frame {
-                let at = self.gf_of(h) - GLOBAL_OVERHEAD - size;
+                let at = self.gf_of(h) - self.global_overhead() - size;
                 for (i, l) in links.iter().enumerate() { self.long_write(at + 2 * i as u32, l[0]); self.long_write(at + 2 * i as u32 + 1, l[1]); }
             } else {
                 let at = (self.codebase_of(h) & !1) - size;
@@ -1208,13 +1402,14 @@ impl MakeBoot {
             let gf = self.gf_of(info.gfi);
             let code = self.global_word(gf) & 1 != 0;
             let at;
-            let mut links = if code {
+            let links = if code {
                 at = (self.codebase_of(info.gfi) & !1) - size;
                 self.read_code_links(at, n)
             } else {
-                at = gf - GLOBAL_OVERHEAD - size;
+                at = gf - self.global_overhead() - size;
                 (0..n).map(|i| [self.long_read(at + 2 * i as u32), self.long_read(at + 2 * i as u32 + 1)]).collect()
             };
+            let mut links: Vec<[u16; 2]> = links.iter().map(|&l| self.link_in(l)).collect();
             let mut dirty = false;
             let mut module_resolved = true;
             for (k, l) in frag.iter().enumerate() {
@@ -1233,6 +1428,7 @@ impl MakeBoot {
                 all_resolved = false;
             }
             if dirty {
+                let links: Vec<[u16; 2]> = links.iter().map(|&l| self.link_out(l)).collect();
                 if !code {
                     for (i, l) in links.iter().enumerate() { self.long_write(at + 2 * i as u32, l[0]); self.long_write(at + 2 * i as u32 + 1, l[1]); }
                 } else {
@@ -1257,7 +1453,7 @@ impl MakeBoot {
             let frag = b.links(m.links);
             let n = frag.len();
             let at = (self.codebase_of(info.gfi) & !1) - n as u32 * IMPORT_LINK;
-            let links = self.read_code_links(at, n);
+            let links: Vec<[u16; 2]> = self.read_code_links(at, n).iter().map(|&l| self.link_in(l)).collect();
             let mut items = Vec::new();
             for (k, l) in frag.iter().enumerate() {
                 if links[k] != [0, 0] && links[k] != NULL_PROC_LINK { continue; }
@@ -1514,8 +1710,14 @@ impl MakeBoot {
         self.current = None;
         let (b, m) = r?;
         let start = self.inputs[b].mt[self.find_gfi(m.off)].frame;
-        let fw = self.long_read(start - 2);
         let pc = self.inputs[b].bcd.entries(m.entries).first().copied().unwrap_or(0);
+        if self.old {
+            // the GlobalWord's started bit; the link names the frame itself.
+            let gw = self.long_read(start - 3);
+            self.long_write(start - 3, gw | OLD_GW_STARTED);
+            return Ok([(start - self.mds_base * PAGE) as u16 | 1, pc]);
+        }
+        let fw = self.long_read(start - 2);
         let proc = [self.gfth_from_gf(start).wrapping_add(3), pc];
         self.long_write(start - 2, fw | 1 << 4);
         Ok(proc)
@@ -1576,7 +1778,9 @@ impl MakeBoot {
         self.seg_for_base(sorted, frame / PAGE)
     }
 
+    /// The GFT page that holds a module's entry (none before Mesa 14: the frame's own page).
     fn gfi_page(&self, b: usize, m: &Module) -> u32 {
+        if self.old { return self.inputs[b].mt[self.find_gfi(m.off)].frame / PAGE; }
         let h = self.inputs[b].mt[self.find_gfi(m.off)].gfth;
         self.gft_base + h as u32 / PAGE
     }
@@ -1825,6 +2029,8 @@ impl MakeBoot {
         h[26..42].copy_from_slice(&self.switches);
         let hdr = self.header.clone();
         self.script[..STARTLIST_HEADER].copy_from_slice(&hdr);
+        let (tail, end) = &self.like_table;
+        for k in self.script_index.max(*end)..self.script.len().min(tail.len()) { self.script[k] = tail[k]; }
         for k in 0..(self.table_pages * PAGE) as usize { let v = self.script[k]; self.long_write(table + k as u32, v); }
         Ok(())
     }
@@ -1871,7 +2077,14 @@ impl MakeBoot {
         let pages = end - start + 1;
         let space = self.script_index;
         *n_spaces += 1;
-        let (empty_garbage, garbage) = self.reserved_words;
+        let (mut empty_garbage, mut garbage) = self.reserved_words;
+        // the like boot's own words, where its entry here describes the same space
+        let like = &self.like_table.0;
+        if like.len() >= space + SPACE_ENTRY && like[space] >> 14 == 0 && like[space + 2] as u32 == pages & 0xFFFF && like[space + 4] as u32 == start & 0xFFFF {
+            let w = [like[space + 8], like[space + 9]];
+            empty_garbage = w;
+            garbage = w;
+        }
         if !state[0] {
             let mut e = [0u16; SPACE_ENTRY];
             e[2] = pages as u16; e[3] = (pages >> 16) as u16; e[4] = start as u16; e[5] = (start >> 16) as u16;
@@ -1928,7 +2141,8 @@ impl MakeBoot {
                 let nfp = memory_size_to_file_size(n_boot);
                 last_booted = long(e[4], e[5]) + pages - 1;
                 if e[0] & 1 != 0 && nfp + pages == memory_size_to_file_size(n_boot + pages) {
-                    let b = if self.germ { nfp } else { nfp - 1 };
+                    // Mesa 14 does not write the GFT's first page, which it counts as boot loaded
+                    let b = if self.germ || self.old { nfp } else { nfp - 1 };
                     self.script[at + 6] = b as u16;
                     self.script[at + 7] = (b >> 16) as u16;
                 }
@@ -1936,14 +2150,18 @@ impl MakeBoot {
             }
             at += SPACE_ENTRY;
         }
-        if !self.germ { n_boot = n_boot.wrapping_sub(1); }
+        if !self.germ && !self.old { n_boot = n_boot.wrapping_sub(1); }
         let mut n_file = memory_size_to_file_size(n_boot);
         self.last_boot_loaded_file_page = n_file;
         self.n_boot_pages = n_boot;
         if !self.utility_pilot {
+            // before Mesa 14 a boot-loaded BCD that missed the backing run keeps none
+            let bcds: Vec<u32> = self.segs.iter().filter(|g| !g.freed && matches!(g.kind, Kind::File { .. })).map(|g| g.base).collect();
             let mut at = start_space;
             for _ in 0..n_spaces {
-                if self.script[at] & 1 != 0 && long(self.script[at + 6], self.script[at + 7]) == 0 {
+                let (vm, pages) = (long(self.script[at + 4], self.script[at + 5]), long(self.script[at + 2], self.script[at + 3]));
+                let skip = self.old && self.script[at] & 2 != 0 && bcds.iter().any(|&b| b >= vm && b < vm + pages);
+                if !skip && self.script[at] & 1 != 0 && long(self.script[at + 6], self.script[at + 7]) == 0 {
                     self.script[at + 6] = n_file as u16;
                     self.script[at + 7] = (n_file >> 16) as u16;
                     n_file += long(self.script[at + 2], self.script[at + 3]);
@@ -1961,8 +2179,8 @@ impl MakeBoot {
     /// with the code links substituted (WriteCodeWords).
     fn code_words(&self, s: usize) -> Vec<u16> {
         let seg = &self.segs[s];
-        let Kind::Code { bcd, file_base, pieces, .. } = &seg.kind else { return Vec::new() };
-        let file = &self.inputs[*bcd].file;
+        let Kind::Code { bcd, file_base, file, pieces, .. } = &seg.kind else { return Vec::new() };
+        let file = match file { Some(k) => &self.code_files[*k].1, None => &self.inputs[*bcd].file };
         let start = (*file_base as usize).saturating_sub(1) * PAGE as usize;
         let n = (seg.pages * PAGE) as usize;
         let mut w: Vec<u16> = (0..n).map(|k| file.get(start + k).copied().unwrap_or(0)).collect();
@@ -2635,7 +2853,7 @@ fn read_input(path: &Path) -> Result<Input> {
 }
 
 /// Take the build time and the never-set start-list words from an existing boot file.
-fn like_boot(path: &Path) -> Result<(u32, [u16; 2], [u16; 2])> {
+fn like_boot(path: &Path) -> Result<(u32, [u16; 2], [u16; 2], (Vec<u16>, usize))> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let img = crate::boot::BootImage::parse(to_words(&bytes))?;
     let w = &img.file;
@@ -2643,10 +2861,11 @@ fn like_boot(path: &Path) -> Result<(u32, [u16; 2], [u16; 2])> {
     let (mut empty, mut full) = ([0u16; 2], [0u16; 2]);
     let (mut got_e, mut got_f) = (false, false);
     let mut i = img.start_list + STARTLIST_HEADER as u32;
+    let mut end = 0;
     for _ in 0..100_000 {
         let Some(w0) = img.read(i) else { break };
         match w0 >> 14 {
-            2 => break,
+            2 => { end = (i - img.start_list) as usize + STOP_ENTRY; break }
             0 => {
                 let class = img.read(i + 1).unwrap_or(0) >> 14;
                 let r = [img.read(i + 8).unwrap_or(0), img.read(i + 9).unwrap_or(0)];
@@ -2657,11 +2876,16 @@ fn like_boot(path: &Path) -> Result<(u32, [u16; 2], [u16; 2])> {
             _ => i += SU_ENTRY as u32,
         }
     }
-    Ok((time, empty, full))
+    let mut table = Vec::new();
+    let mut a = img.start_list;
+    while let Some(v) = img.read(a) { table.push(v); a += 1; if table.len() > 0x10000 { break } }
+    Ok((time, empty, full, (table, end)))
 }
 
 pub fn makeboot(o: &Options) -> Result<Outcome> {
     let mut mb = MakeBoot::new();
+    mb.old = o.mesa < 14;
+    mb.search = o.search.clone();
     for c in o.switches.chars().scan(true, |sense, c| {
         let r = match c { '-' | '~' => { *sense = !*sense; None } c => { let s = *sense; *sense = true; Some((c, s)) } };
         Some(r)
@@ -2680,9 +2904,10 @@ pub fn makeboot(o: &Options) -> Result<Outcome> {
         None => (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() + PILOT_EPOCH_OFFSET) as u32,
     };
     if let Some(l) = &o.like {
-        let (t, e, f) = like_boot(l)?;
+        let (t, e, f, table) = like_boot(l)?;
         if o.time.is_none() { mb.build_time = t; }
         mb.reserved_words = (e, f);
+        mb.like_table = table;
     }
     let main = find_file(&o.main, "bcd", &o.search)?;
     let output = o.output.clone().unwrap_or_else(|| {
@@ -2702,17 +2927,24 @@ pub fn makeboot(o: &Options) -> Result<Outcome> {
     if let Some(n) = o.ls_modules { mb.ls_modules = n; }
     if let Some(n) = o.ls_bcds { mb.ls_bcds = n; }
     if let Some(s) = &o.boot_switches { mb.switches = parse_boot_switches(s)?; }
-    if !mb.germ && mb.n_gfts == 0 { bail!("MakeBoot Error: the parameter files set no GFT size (GFT: n;)"); }
-    if mb.gft_base == 0 { bail!("MakeBoot Error: the parameter files set no GFTBASE"); }
+    if mb.old {
+        if mb.germ { bail!("MakeBoot Error: germs before Mesa 14 are not supported (drop --mesa or -s g)"); }
+        // no GFT: GFT and GFTBASE in the parameter files are ignored
+        mb.gft_base = NO_GFT;
+        mb.n_gfts = 0;
+    } else {
+        if !mb.germ && mb.n_gfts == 0 { bail!("MakeBoot Error: the parameter files set no GFT size (GFT: n;)"); }
+        if mb.gft_base == 0 { bail!("MakeBoot Error: the parameter files set no GFTBASE"); }
+    }
     mb.init_memory()?;
     mb.load()?;
     mb.turn_off_start_trap()?;
-    mb.write_gft();
+    if !mb.old { mb.write_gft(); }
     let words = if mb.germ {
         mb.classify_pages(&mb.sort_segs())?;
         mb.write_germ_file()
     } else {
-        mb.write_gft_info();
+        if !mb.old { mb.write_gft_info(); }
         mb.make_script()?;
         mb.write_boot_file()
     };
