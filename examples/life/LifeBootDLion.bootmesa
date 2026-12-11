@@ -6,7 +6,8 @@
 -- For UtilityPilot-based systems, all code for the heads, Communication, and client must be PACKed together in the top-level config.  It is made resident below by mentioning a module in this PACK.
 
 -- LifeBoot: Xerox's UtilityPilot.bootmesa with the client hook changed from
--- UtilityPilotClientImpl to LifeDemo and NoDiskHead (GLOBALFRAME and code pack hook),
+-- UtilityPilotClientImpl to LifeDemo, NoDiskHead and VMFindTrap (GLOBALFRAME and code
+-- pack hook; VMFindTrap is also NOTRAP, since it runs before the kernel starts modules),
 -- and the IN: section moved into RESIDENT (see below).
 
 WART: PilotControl;
@@ -19,7 +20,7 @@ RESIDENT:
     BasicHeadsResident, BasicHeadsSpecialResident],
   CODEPACK [SwappableBasicHeads, SwappableTTYHeads],  -- resident in UtilityPilot.
   FRAMEPACK [BasicHeadsResidentFrames],
-  GLOBALFRAME [LifeDemo, NoDiskHead],
+  GLOBALFRAME [LifeDemo, NoDiskHead, VMFindTrap],
   -- Dandelion: the initialization packs are resident too.  Pilot 15 moves
   -- swappable pages out of the "special" real memory at startup
   -- (MStoreImpl.InitializePCMemory), including the page it is running in;
@@ -33,7 +34,7 @@ RESIDENT:
   CODEPACK [SmoothScrollingScrolling, SmoothScrollingCreateDelete],
   LifeDemo;  -- hook for client code pack.
 
-NOTRAP: PilotControl, Traps;
+NOTRAP: PilotControl, Traps, VMFindTrap;
 
 -- Process Data Area:
 PROCESSES: 35;  -- used to easily fit in a few pages with little slop. STILL a reasonable number?

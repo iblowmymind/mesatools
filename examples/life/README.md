@@ -25,7 +25,7 @@ glider guns and acorns), moving on after 2,500 generations.
 | `LifeDemo.mesa` | The demo. It exports `PilotClient`, so UtilityPilot starts it after booting |
 | `LifeBoot.config` | The boot configuration for Guam: `UtilityPilotKernel`, `BasicHeadsGuam`, the heap and the demo |
 | `LifeBoot.bootmesa` | The MakeBoot parameters: Xerox's `UtilityPilot.bootmesa` with the demo as the client |
-| `LifeBootDLion.config`, `LifeBootDLion.bootmesa`, `NoDiskHead.mesa` | The Dandelion (8010) version; see below |
+| `LifeBootDLion.config`, `LifeBootDLion.bootmesa`, `NoDiskHead.mesa`, `VMFindTrap.mesa`, `patch_vmfind.py` | The Dandelion (8010) version; see below |
 | `gen/font.py` | Writes the font and pattern tables that are pasted into `LifeDemo.mesa` |
 | `build.sh` | The build |
 
@@ -67,7 +67,7 @@ ARCHIVE=... FX=... DLION=/path/to/dlion-heads ./build.sh dlion
 Pilot 15 has no Dandelion heads, so this version takes the Pilot 14 Dandelion heads
 from ViewPoint 2.0: run `mesatools unboot` on its `BWSDLion.boot`, then
 `mesatools unbind` on the `DLionSpecific.bcd` that comes out, and point `DLION` at the
-folder with `DLionSpecific.bcd` and its module BCDs. Two changes make them fit the
+folder with `DLionSpecific.bcd` and its module BCDs. Three changes make them fit the
 Pilot 15 kernel:
 
 - The heads export the Pilot 14 `PilotDiskFace`. `LifeBootDLion.config` keeps them in a
@@ -77,9 +77,15 @@ Pilot 15 kernel:
   initialization code it is running. The Dandelion microcode keeps the real address of
   the code, so it would carry on in the old page. `LifeBootDLion.bootmesa` makes the
   initialization packs resident, so nothing has to move.
+- The kernel looks up its VM run table with opcode 277B (`VMFIND`), which the Dandelion
+  microcode from ViewPoint 2.0 does not have and does not trap: it runs other code there,
+  and Pilot stops at MP 0940. `patch_vmfind.py` rewrites the kernel's 13 `VMFIND`s into
+  `KFCB` calls through two System Dispatch slots that only Cedar uses, and
+  `VMFindTrap.mesa` puts a Mesa binary search in those slots before the kernel's first
+  lookup. `VMFindTrap.mesa` explains the details. One of them: the rewrite can't pad
+  with a `NOOP`, because on the Dandelion opcode 0 is the microcode's instruction
+  buffer refill, and running one in the middle of the code skips the next code word.
 
-The script writes `build/LIFEDL.boot` (383 pages). It is not working yet: in the
-Dunnock emulator, the germ loads it and Pilot starts, then stops at MP 0940 while it
-sets up the VM map. At that point Dunnock's emulated processor fetches instructions out
-of step with its memory cycle and reads back zeros, so it isn't yet known whether the
-boot file or the emulator is at fault.
+The script writes `build/LIFEDL.boot` (384 pages). Written to the boot file area of a
+ViewPoint disk image and booted from the rigid disk in the Dunnock emulator, Pilot
+gets to MP 0990 after about 19 emulated seconds and Life runs on the 8010's display.
