@@ -313,14 +313,18 @@ pub fn unboot(boot: &Path, dir: &Path, split: bool) -> Result<String> {
             std::fs::write(&parm, &p.text)?;
             let _ = writeln!(report, "{}{}", parm.display(), if p.notes.is_empty() { String::new() } else { format!("  ({})", p.notes.join("; ")) });
             let names: Vec<&str> = loaded.iter().flatten().map(|(_, n)| n.as_str()).collect();
-            if ls.model == FrameModel::Mds {
-                let _ = writeln!(summary, "-- parameters: {boot_stem}.bootmesa");
-                let _ = writeln!(summary, "-- rebuild: not with makeboot, which lays out Pilot 14's global frame table; this boot file keeps code bases in the global frames");
-            } else if let Some((main, rest)) = names.split_first() {
+            if let Some((main, rest)) = names.split_first() {
                 let mut cmd = format!("mesatools makeboot {main}");
                 for n in rest { let _ = write!(cmd, " -b {n}"); }
                 let like = std::fs::canonicalize(boot).unwrap_or_else(|_| boot.to_path_buf());
-                let _ = write!(cmd, " -p {boot_stem}.bootmesa --like {} -o {boot_stem}.rebuilt.boot", like.display());
+                let _ = write!(cmd, " -p {boot_stem}.bootmesa");
+                // Before Pilot 14 there is no frame table; the global frames say whether links went in code.
+                let mut switches = String::new();
+                if ls.model == FrameModel::Mds { cmd.push_str(" --mesa 12"); if p.code_links { switches.push('c'); } }
+                if p.utility_pilot { switches.push('u'); }
+                if !switches.is_empty() { let _ = write!(cmd, " -s {switches}"); }
+                if !p.boot_switches.is_empty() { let _ = write!(cmd, " --boot-switches '{}'", p.boot_switches); }
+                let _ = write!(cmd, " --like {} -o {boot_stem}.rebuilt.boot", like.display());
                 let _ = writeln!(summary, "-- parameters: {boot_stem}.bootmesa");
                 let _ = writeln!(summary, "-- rebuild (in this directory): {cmd}");
             }

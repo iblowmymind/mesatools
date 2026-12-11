@@ -139,7 +139,7 @@ time and net/host from the processor ID. To reproduce an existing BCD byte for b
         /// Further BCDs to load after the main one, in order (MakeBoot's bcd: argument)
         #[arg(short = 'b', long = "bcd")]
         bcds: Vec<PathBuf>,
-        /// Directories searched for BCDs and parameter files
+        /// Directories searched for BCDs and parameter files, and for code files before Mesa 14
         #[arg(short = 'I', long = "search")]
         search: Vec<PathBuf>,
         /// Load state module slots (overrides LOADSTATEMODULES)
@@ -163,6 +163,11 @@ time and net/host from the processor ID. To reproduce an existing BCD byte for b
         /// Take the build time and the start list's never-set words from an existing boot file
         #[arg(long)]
         like: Option<PathBuf>,
+        /// The Mesa release whose MakeBoot to imitate: 14 (the default; 15 is the same), or 11, 12 or 13
+        /// for the Pilots before 14 that Star OS 5.2 and its kin were built on. Those have no global
+        /// frame table: global frames sit in the MDS with a 4-word overhead and links name them directly
+        #[arg(long, default_value_t = 14, value_parser = clap::value_parser!(u32).range(11..=15))]
+        mesa: u32,
     },
     /// Compile a Mesa source module into a BCD (the Mesa 14 compiler, ported)
     Compile {
@@ -473,10 +478,10 @@ fn run(cmd: Cmd) -> Result<()> {
             print!("{report}");
             Ok(())
         }
-        Cmd::Makeboot { bcd, output, parm, bcds, search, ls_modules, ls_bcds, processes, boot_switches, switches, time, like } => {
+        Cmd::Makeboot { bcd, output, parm, bcds, search, ls_modules, ls_bcds, processes, boot_switches, switches, time, like, mesa } => {
             let time = match time { Some(t) => Some(u32::from_str_radix(t.trim_start_matches("0x"), 16).context("--time is hex Pilot seconds")?), None => None };
             let o = makeboot::Options { main: bcd, output, parms: parm, bcds, search, ls_modules, ls_bcds, n_processes: processes,
-                boot_switches, switches, time, like };
+                boot_switches, switches, time, like, mesa };
             let r = makeboot::makeboot(&o)?;
             print!("{}", r.report);
             Ok(())

@@ -75,15 +75,67 @@ Arguments:
   MakeBoot's command-line keys.
 - `-s` takes MakeBoot's switches: `c` code links, `d` debug listing, `g`
   germ, `u` utility Pilot.
+- `-I` adds directories to search for BCDs, parameter files and code files.
 - `--time` sets the build time. Without it, the build time is now.
+- `--mesa 11`, `12` or `13` builds as the MakeBoots before Mesa 14 did, for
+  the Pilots that Star OS 5.2 and its kin were built on (see Pilots before 14
+  below). `--mesa 14`, the default, and `15` are the Mesa 14 MakeBoot.
 
-Each space entry in the start list ends in two words that MakeBoot never set.
-They are zero unless `--like OLD.boot` copies them, together with the build
-time, from an existing boot file.
+MakeBoot never set some start list words: the last two words of each space
+entry, and the rest of the start list's last page after its end. They are
+zero unless `--like OLD.boot` copies them, together with the build time, from
+an existing boot file. A space entry takes its two words from the entry at the
+same place in `OLD.boot` when that entry describes the same pages.
+
+### Pilots before 14
+
+The Pilots before 14 have no global frame table. Each global frame sits in
+the MDS behind a 4-word overhead (PrincOps.GlobalOverhead: a zero, the
+GlobalWord, and the code base), and links name frames directly. With
+`--mesa` below 14, `makeboot` builds that world:
+
+- A frame is the BCD's frame size plus the 4-word overhead. Each frame pack
+  gets whole MDS pages, with 4 words of slack for a small pack and for the
+  modules outside any pack. Only a resident pack (`RESIDENT: FRAMEPACK`, or a
+  `GLOBALFRAME` naming one of its modules) gives the rest of its last page to
+  the local frame heap.
+- A procedure link is [frame + 1, pc], a signal link [frame, entry], and an
+  unbound link [1, 0]. The GlobalWord has `shared` set when an earlier module
+  uses the same code segment, `codelinks` with `-s c`, and `started` on the
+  WART module.
+- Control lists and fingers come from the frame heap (the AV), and the top
+  control list is left as the BCD gives it.
+- Code segments are mapped in the order their first module meets them.
+- A BCD's code may stay in the files it was bound from (the Binder without
+  `/c`). `makeboot` finds those files by name in the current directory, the
+  `-I` directories and the BCD's own directory, and checks their version
+  stamps when they are BCDs.
+- In the load state, a BCD's `exports` bit is set only when it exports
+  something.
+- No page of the boot file goes to a global frame table, and a boot-loaded
+  BCD that misses the run of backing pages keeps none.
 
 Tested by round trip. Each boot file was unbooted, which also rebuilds its
 parameter file (see [unboot](#unboot)), and was made again with the
 `makeboot` command `unboot` writes into `unboot.txt`.
+
+34 of the 35 boot files in the Mesa archive (AMesa 14.0 to 15.0.3 and APilot
+15.0.1 to 15.3) come back byte for byte. These include the utility Pilot
+boots: Othello, the offline diagnostics, MiniMugger and the Pilot tests. The
+35th, AMesa/14.0's VMTest.boot, holds a load state BCD that `unboot` can't
+read.
+
+Three Star OS 5.2 boot files, built with `--mesa 12`:
+
+- PrometheusDlion.boot comes back byte for byte.
+- SetTimeDLion.boot keeps its code in two other files. Built from its own BCD,
+  with that code in SetTimeConfig.bcd and BasicHeadsDLion.bcd beside it, it
+  comes back byte for byte.
+- StarDLion.boot (11 BCDs, 821 modules): the header and all 370 boot-loaded
+  pages are identical. The 118 words that differ are code segment file
+  references in BCD pages, which `unboot` points at the code it copied into
+  each BCD. SetTimeDLion.boot built from `unboot`'s output differs in the same
+  way, in 10 words.
 
 For the `BWSDove.boot` of GlobalView 3.2.3.8 (437 modules in 5 BCDs) and of
 ViewPoint 2.0 (423 modules in 4 BCDs), the output has the same length as the
@@ -97,8 +149,9 @@ each page appears twice in the file. This covers the following, all identical:
 - the backing-page layout;
 - every code page.
 
-The germ path (`-s g`) and code links (`-s c`) are ported but untested,
-because no germ or code-links boot file was available to compare against.
+The germ path (`-s g`) is ported but untested, because no germ was
+available to compare against. Code links (`-s c`) are tested only on the
+Star OS 5.2 boot files.
 The loadmap is a short summary, not MakeBoot's listing.
 
 ## compile
@@ -280,18 +333,25 @@ of `unboot.txt`:
 - CODEBASE is the lowest page that holds code. MakeBoot only uses it as a lower
   bound, so the original value may be lower (the Dove files' was 2000B). Both
   values lay the code out the same way.
+- The RESIDENT, RESIDENTDESCRIPTOR and IN lists also name each loaded BCD's
+  own pages (`BCD [...]`), and code segments outside any code pack by their
+  first module (`CODE [...]`).
+- The boot switches in the start list header go on the command line as
+  `--boot-switches`.
+- A utility Pilot (MakeBoot's switch `u`) boot-loads every space and keeps the
+  MDS resident. The command then has `-s u`.
 
-For a boot file of an earlier Pilot, `makeboot` can't rebuild the image,
-since it builds Pilot 14's global frame table. `BOOT.bootmesa` is then a
-record of the parameters, without GFTBASE, GFT and LOCALFRAMEPAGES, and
-`unboot.txt` says so in place of the command.
+For a boot file of an earlier Pilot, `BOOT.bootmesa` leaves out GFTBASE, GFT
+and LOCALFRAMEPAGES, and the command has `--mesa 12` (11 and 13 build the
+same). The GlobalWord's `codelinks` bit adds `-s c`. FRAMEPAGES and
+FRAMEWEIGHT come from the frame heap in the MDS. The modules outside any
+frame pack go in the lists as `GLOBALFRAME [module]` when their frames are
+resident or boot loaded.
 
 The file rebuilds the same image, but it is not the original text. Comments,
 the order and grouping of the lists, RESERVEDVM, and parameters that had no
-effect are not recorded in a boot file. It was tested on three Dove boot
-files, each run through `unboot` and then the `makeboot` command it wrote. Each
-result differs from its original only in the start-list words MakeBoot never
-set (see [makeboot](#makeboot)).
+effect are not recorded in a boot file. For the tests, see
+[makeboot](#makeboot).
 
 Tested on the BWSDove.boot of GlobalView 3.2.3.8 and of ViewPoint 2.0:
 
@@ -319,7 +379,7 @@ the disks first.
   106 modules.
 - All 11 configurations, and FDConversionConfig.autoload from the same
   disks, unbind with `--split`.
-- The 35 boot files in the Mesa archive unboot to the same files as before.
+- The 35 boot files in the Mesa archive unboot to the same BCDs as before.
 
 ## unbind
 
