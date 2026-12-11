@@ -1,0 +1,399 @@
+-- LifeDemo.mesa: Conway's Game of Life on bare UtilityPilot, every generation computed
+-- with BitBlt alone (bit-sliced counters, after Ingalls' Smalltalk BitBlt Life).
+-- One pixel per cell over the whole screen below a title bar; the field wraps around.
+-- Space: next scene.  Left mouse button: draw cells.  Right button: drop a glider.
+
+DIRECTORY
+  BitBlt USING [AlignedBBTable, BBptr, BBTable, BBTableSpace, BITBLT, BitAddress, BitBltFlags, DstFunc, SrcFunc],
+  ColorBlt USING [AlignedCBTable, CBptr, CBTableSpace, ColorBlt],
+  Inline USING [BITSHIFT, BITXOR, LowHalf],
+  KeyStations USING [A7, KeyBits, M1, M3],
+  PilotClient USING [],
+  Process USING [Pause, SecondsToTicks, Yield],
+  ProcessorFaceExtras USING [Version],
+  Space USING [ScratchMap],
+  System USING [GetClockPulses],
+  UserTerminal USING [Coordinate, CursorArray, GetBitBltTable, keyboard, mouse, screenHeight, screenWidth,
+    SetCursorPattern, SetCursorPosition, SetState];
+
+LifeDemo: PROGRAM
+  IMPORTS BitBlt, ColorBlt, Inline, Process, ProcessorFaceExtras, Space, System, UserTerminal
+  EXPORTS PilotClient =
+  BEGIN
+
+  Words: TYPE = LONG POINTER TO ARRAY [0..0) OF WORD;
+  Scene: TYPE = {title, soup, guns, acorns};
+
+  top: CARDINAL = 16;  -- title bar rows
+  x0: CARDINAL = 16;  -- interior origin in a plane: one word and one row of wraparound margin
+  y0: CARDINAL = 1;
+  sceneLength: LONG CARDINAL = 2500;  -- generations before the next scene starts by itself
+
+  bb: BitBlt.BBptr;
+  screen: Words;
+  sBpl: INTEGER;  -- screen bits per line
+  cb: ColorBlt.CBptr;
+  guam: BOOLEAN;  -- GVWin's display keeps the bytes of each word swapped (PC order)
+  fw, fh: CARDINAL;  -- field size in cells
+  wpl: CARDINAL;  -- words per plane line
+  bpl: INTEGER;  -- bits per plane line
+  cur, s0, s1, s2, c0, c1: Words;  -- the cells, a 3-bit neighbour count, carries
+  zero: WORD _ 0;
+  ones: WORD _ 177777B;
+  solid: ARRAY [0..16) OF WORD _ ALL[177777B];  -- source for black blocks up to 16 by 16
+  generation: LONG CARDINAL _ 0;
+  sceneGen: LONG CARDINAL _ 0;
+  scene: Scene _ title;
+  rngA: WORD _ 1;
+  rngB: WORD _ 12345;
+  keys: LONG POINTER TO KeyStations.KeyBits;
+  spaceWas: BOOLEAN _ FALSE;
+  rightWas: BOOLEAN _ FALSE;
+
+  font: ARRAY [0..448) OF WORD _ [
+    0B, 0B, 0B, 0B, 0B, 0B, 0B, 4B, 4B, 4B, 4B, 4B, 0B, 4B,
+    0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B,
+    0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B,
+    0B, 0B, 0B, 0B, 0B, 0B, 0B, 4B, 4B, 10B, 0B, 0B, 0B, 0B,
+    2B, 4B, 10B, 10B, 10B, 4B, 2B, 10B, 4B, 2B, 2B, 2B, 4B, 10B,
+    0B, 25B, 16B, 37B, 16B, 25B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B,
+    0B, 0B, 0B, 0B, 6B, 2B, 4B, 0B, 0B, 0B, 37B, 0B, 0B, 0B,
+    0B, 0B, 0B, 0B, 0B, 14B, 14B, 1B, 1B, 2B, 4B, 10B, 20B, 20B,
+    16B, 21B, 23B, 25B, 31B, 21B, 16B, 4B, 14B, 4B, 4B, 4B, 4B, 16B,
+    16B, 21B, 1B, 2B, 4B, 10B, 37B, 37B, 2B, 4B, 2B, 1B, 21B, 16B,
+    2B, 6B, 12B, 22B, 37B, 2B, 2B, 37B, 20B, 36B, 1B, 1B, 21B, 16B,
+    6B, 10B, 20B, 36B, 21B, 21B, 16B, 37B, 1B, 2B, 4B, 10B, 10B, 10B,
+    16B, 21B, 21B, 16B, 21B, 21B, 16B, 16B, 21B, 21B, 17B, 1B, 2B, 14B,
+    0B, 14B, 14B, 0B, 14B, 14B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B,
+    0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B,
+    0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B,
+    0B, 0B, 0B, 0B, 0B, 0B, 0B, 16B, 21B, 21B, 37B, 21B, 21B, 21B,
+    36B, 21B, 21B, 36B, 21B, 21B, 36B, 16B, 21B, 20B, 20B, 20B, 21B, 16B,
+    34B, 22B, 21B, 21B, 21B, 22B, 34B, 37B, 20B, 20B, 36B, 20B, 20B, 37B,
+    37B, 20B, 20B, 36B, 20B, 20B, 20B, 16B, 21B, 20B, 27B, 21B, 21B, 17B,
+    21B, 21B, 21B, 37B, 21B, 21B, 21B, 16B, 4B, 4B, 4B, 4B, 4B, 16B,
+    7B, 2B, 2B, 2B, 2B, 22B, 14B, 21B, 22B, 24B, 30B, 24B, 22B, 21B,
+    20B, 20B, 20B, 20B, 20B, 20B, 37B, 21B, 33B, 25B, 25B, 21B, 21B, 21B,
+    21B, 21B, 31B, 25B, 23B, 21B, 21B, 16B, 21B, 21B, 21B, 21B, 21B, 16B,
+    36B, 21B, 21B, 36B, 20B, 20B, 20B, 16B, 21B, 21B, 21B, 25B, 22B, 15B,
+    36B, 21B, 21B, 36B, 24B, 22B, 21B, 17B, 20B, 20B, 16B, 1B, 1B, 36B,
+    37B, 4B, 4B, 4B, 4B, 4B, 4B, 21B, 21B, 21B, 21B, 21B, 21B, 16B,
+    21B, 21B, 21B, 21B, 21B, 12B, 4B, 21B, 21B, 21B, 25B, 25B, 25B, 12B,
+    21B, 21B, 12B, 4B, 12B, 21B, 21B, 21B, 21B, 12B, 4B, 4B, 4B, 4B,
+    37B, 1B, 2B, 4B, 10B, 20B, 37B, 0B, 0B, 0B, 0B, 0B, 0B, 0B,
+    0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B,
+    0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B, 0B];
+  gun: ARRAY [0..27) OF WORD _ [
+    0B, 200B, 0B, 0B, 1200B, 0B, 14B, 6000B, 30000B,
+    21B, 6000B, 30000B, 140040B, 106000B, 0B, 140042B, 141200B, 0B,
+    40B, 100200B, 0B, 21B, 0B, 0B, 14B, 0B, 0B];
+  gunMirror: ARRAY [0..27) OF WORD _ [
+    20B, 0B, 0B, 24B, 0B, 0B, 140003B, 1400B, 0B,
+    140003B, 4200B, 0B, 3B, 10100B, 30000B, 24B, 32100B, 30000B,
+    20B, 10100B, 0B, 0B, 4200B, 0B, 0B, 1400B, 0B];
+  glider: ARRAY [0..3) OF WORD _ [40000B, 20000B, 160000B];
+  acorn: ARRAY [0..3) OF WORD _ [40000B, 10000B, 147000B];
+
+  cursorGlider: UserTerminal.CursorArray _ [
+    0B, 0B, 0B, 7400B, 7400B, 7400B, 7400B, 360B, 360B, 360B, 360B, 177760B, 177760B, 177760B, 177760B, 0B];
+
+  -- BitBlt primitives
+
+  At: PROCEDURE [p: Words, x, y: CARDINAL] RETURNS [BitBlt.BitAddress] =
+    INLINE BEGIN RETURN[[word: p + LONG[y]*wpl + x/16, bit: x MOD 16]] END;
+
+  Blit: PROCEDURE [
+    dst: BitBlt.BitAddress, dBpl: INTEGER, src: BitBlt.BitAddress, sBplArg: INTEGER,
+    w, h: CARDINAL, df: BitBlt.DstFunc, sf: BitBlt.SrcFunc] =
+    BEGIN
+    IF w = 0 OR h = 0 THEN RETURN;
+    bb^ _ [
+      dst: dst, dstBpl: dBpl, src: src, srcDesc: [srcBpl[sBplArg]], width: w, height: h,
+      flags: [srcFunc: sf, dstFunc: df]];
+    BitBlt.BITBLT[bb];
+    END;
+
+  -- plane to plane, both at (x0, y0) unless shifted
+  Op: PROCEDURE [
+    dst, src: Words, df: BitBlt.DstFunc _ null, sf: BitBlt.SrcFunc _ null, sx: CARDINAL _ x0,
+    sy: CARDINAL _ y0] =
+    BEGIN Blit[At[dst, x0, y0], bpl, At[src, sx, sy], bpl, fw, fh, df, sf] END;
+
+  Block: PROCEDURE [p: Words, x, y, size: CARDINAL] =
+    BEGIN  -- a black size by size square (size <= 16) at (x, y) in plane p
+    Blit[At[p, x, y], bpl, [word: @solid, bit: 0], 16, size, size, null, null];
+    END;
+
+  Fill: PROCEDURE [
+    dst: BitBlt.BitAddress, dBpl: INTEGER, w, h: CARDINAL, black: BOOLEAN] =
+    BEGIN
+    IF w = 0 OR h = 0 THEN RETURN;
+    bb^ _ [
+      dst: dst, dstBpl: dBpl, src: [word: IF black THEN @ones ELSE @zero, bit: 0],
+      srcDesc: [gray[[yOffset: 0, widthMinusOne: 0, heightMinusOne: 0]]], width: w, height: h,
+      flags: [gray: TRUE]];
+    BitBlt.BITBLT[bb];
+    END;
+
+  -- one generation
+
+  Step: PROCEDURE =
+    BEGIN
+    first: BOOLEAN _ TRUE;
+    -- wrap the field around: copy its edges into the margin
+    Blit[At[cur, x0 - 1, y0], bpl, At[cur, x0 + fw - 1, y0], bpl, 1, fh, null, null];
+    Blit[At[cur, x0 + fw, y0], bpl, At[cur, x0, y0], bpl, 1, fh, null, null];
+    Blit[At[cur, x0 - 1, 0], bpl, At[cur, x0 - 1, fh], bpl, fw + 2, 1, null, null];
+    Blit[At[cur, x0 - 1, fh + 1], bpl, At[cur, x0 - 1, y0], bpl, fw + 2, 1, null, null];
+    -- add the eight shifted copies into the counter s2 s1 s0, modulo 8
+    FOR dy: CARDINAL IN [0..3) DO
+      FOR dx: CARDINAL IN [0..3) DO
+        sx: CARDINAL = x0 - 1 + dx;
+        sy: CARDINAL = y0 - 1 + dy;
+        IF dx = 1 AND dy = 1 THEN LOOP;
+        IF first THEN
+          BEGIN
+          Op[s0, cur, null, null, sx, sy];
+          Fill[At[s1, x0, y0], bpl, fw, fh, FALSE];
+          Fill[At[s2, x0, y0], bpl, fw, fh, FALSE];
+          first _ FALSE;
+          LOOP;
+          END;
+        Op[c0, cur, null, null, sx, sy];  -- c0 _ n AND s0
+        Op[c0, s0, and];
+        Op[s0, cur, xor, null, sx, sy];  -- s0 _ s0 XOR n
+        Op[c1, c0];  -- c1 _ c0 AND s1
+        Op[c1, s1, and];
+        Op[s1, c0, xor];  -- s1 _ s1 XOR c0
+        Op[s2, c1, xor];  -- s2 _ s2 XOR c1
+        ENDLOOP;
+      ENDLOOP;
+    -- alive next: count is 3, or 2 and alive now: s1 AND NOT s2 AND (s0 OR cell)
+    Op[cur, s0, or];
+    Op[cur, s1, and];
+    Op[cur, s2, and, complement];
+    generation _ generation + 1;
+    sceneGen _ sceneGen + 1;
+    END;
+
+  Show: PROCEDURE =
+    BEGIN
+    dst: LONG POINTER = screen + LONG[top]*CARDINAL[sBpl]/16;
+    src: BitBlt.BitAddress = At[cur, x0, y0];
+    IF NOT guam THEN {Blit[[word: dst, bit: 0], sBpl, src, bpl, fw, fh, null, null]; RETURN};
+    -- GVWin's plain BITBLT copies words as they are, so a copy onto its byte-swapped screen
+    -- goes through COLORBLT, which converts bit planes to the display's format
+    cb^ _ [
+      dst: [word: dst, pixel: 0], dstPpl: sBpl, src: [word: src.word, pixel: src.bit],
+      srcDesc: [srcPpl[bpl]], width: fw, height: fh,
+      flags: [srcType: bit, dstType: display, dstFunc: src], colorMapping: [0, 1]];
+    ColorBlt.ColorBlt[cb];
+    END;
+
+  -- seeding
+
+  Random: PROCEDURE RETURNS [WORD] =
+    BEGIN  -- two 16-bit xorshift generators
+    rngA _ Inline.BITXOR[rngA, Inline.BITSHIFT[rngA, 7]];
+    rngA _ Inline.BITXOR[rngA, Inline.BITSHIFT[rngA, -9]];
+    rngA _ Inline.BITXOR[rngA, Inline.BITSHIFT[rngA, 8]];
+    rngB _ Inline.BITXOR[rngB, Inline.BITSHIFT[rngB, 6]];
+    rngB _ Inline.BITXOR[rngB, Inline.BITSHIFT[rngB, -7]];
+    rngB _ Inline.BITXOR[rngB, Inline.BITSHIFT[rngB, 13]];
+    RETURN[Inline.BITXOR[rngA, rngB]];
+    END;
+
+  Clear: PROCEDURE = BEGIN Fill[At[cur, 0, 0], bpl, CARDINAL[bpl], fh + 2, FALSE] END;
+
+  Stamp: PROCEDURE [pattern: Words, wordsPerRow, w, h: CARDINAL, x, y: CARDINAL] =
+    BEGIN  -- OR a pattern into the field at cell (x, y), wrapping
+    x _ x MOD fw;
+    y _ y MOD fh;
+    IF x + w > fw THEN x _ fw - w;
+    IF y + h > fh THEN y _ fh - h;
+    Blit[At[cur, x0 + x, y0 + y], bpl, [word: pattern, bit: 0], wordsPerRow*16, w, h, or, null];
+    END;
+
+  BigText: PROCEDURE [s: LONG STRING, cx, y, scale: CARDINAL] =
+    BEGIN  -- write s in live cells, centred on column cx, each font dot a scale by scale block
+    advance: CARDINAL = 6*scale;
+    x: CARDINAL _ cx - (s.length*advance)/2;
+    FOR i: CARDINAL IN [0..s.length) DO
+      g: CARDINAL = Glyph[s[i]];
+      FOR r: CARDINAL IN [0..7) DO
+        bits: WORD = font[g + r];
+        FOR c: CARDINAL IN [0..5) DO
+          IF Inline.BITSHIFT[bits, c - 4] MOD 2 = 1 THEN
+            Block[cur, x0 + x + c*scale, y0 + y + r*scale, scale];
+          ENDLOOP;
+        ENDLOOP;
+      x _ x + advance;
+      ENDLOOP;
+    END;
+
+  Glyph: PROCEDURE [ch: CHARACTER] RETURNS [CARDINAL] =
+    BEGIN
+    code: CARDINAL _ LOOPHOLE[ch];
+    IF code IN [141B..172B] THEN code _ code - 40B;
+    IF code NOT IN [40B..137B] THEN code _ 40B;
+    RETURN[(code - 40B)*7];
+    END;
+
+  StartScene: PROCEDURE [s: Scene] =
+    BEGIN
+    scene _ s;
+    sceneGen _ 0;
+    generation _ 0;
+    Clear[];
+    SELECT s FROM
+      title =>
+        BEGIN
+        BigText["CONWAY'S"L, fw/2, fh/2 - 170, 8];
+        BigText["GAME OF LIFE"L, fw/2, fh/2 - 90, 8];
+        BigText["BITBLT ONLY - BARE PILOT - NO DISK"L, fw/2, fh/2 + 20, 3];
+        BigText["MESATOOLS 2026"L, fw/2, fh/2 + 80, 4];
+        END;
+      soup =>
+        FOR y: CARDINAL IN [0..fh) DO
+          row: Words = LOOPHOLE[cur + LONG[y0 + y]*wpl + 1];
+          FOR w: CARDINAL IN [0..fw/16) DO
+            row[w] _ Random[];
+            ENDLOOP;
+          ENDLOOP;
+      guns =>
+        BEGIN
+        FOR i: CARDINAL IN [0..3) DO
+          Stamp[LOOPHOLE[@gun], 3, 36, 9, 60 + i*330, 60 + i*40];
+          Stamp[LOOPHOLE[@gunMirror], 3, 36, 9, 260 + i*330, fh - 220 + i*40];
+          ENDLOOP;
+        END;
+      acorns =>
+        BEGIN
+        Stamp[LOOPHOLE[@acorn], 1, 7, 3, fw/4, fh/3];
+        Stamp[LOOPHOLE[@acorn], 1, 7, 3, (3*fw)/4, fh/2];
+        Stamp[LOOPHOLE[@acorn], 1, 7, 3, fw/2, (3*fh)/4];
+        Stamp[LOOPHOLE[@glider], 1, 3, 3, fw/2, fh/4];
+        END;
+      ENDCASE;
+    DrawTitle[];
+    END;
+
+  -- the title bar: white text on black, written straight into the screen bitmap
+
+  PutText: PROCEDURE [s: LONG STRING, col: CARDINAL] =
+    BEGIN
+    sWpl: CARDINAL = CARDINAL[sBpl]/16;
+    FOR i: CARDINAL IN [0..s.length) DO
+      PutChar[s[i], col + i, sWpl];
+      ENDLOOP;
+    END;
+
+  PutChar: PROCEDURE [ch: CHARACTER, col, sWpl: CARDINAL] =
+    BEGIN
+    g: CARDINAL = Glyph[ch];
+    FOR r: CARDINAL IN [0..9) DO
+      p: LONG POINTER TO WORD = LOOPHOLE[screen + LONG[3 + r]*sWpl + col/2];
+      bits: WORD _ IF r IN [1..8) THEN Inline.BITSHIFT[font[g + r - 1], 2] ELSE 0;
+      bits _ Inline.BITXOR[bits, 377B];  -- white on black
+      -- the Guam display keeps each word's bytes in PC order: the left byte is the low one
+      IF (col MOD 2 = 1) = guam THEN
+        p^ _ LOOPHOLE[LOOPHOLE[p^, CARDINAL] MOD 400B + LOOPHOLE[bits, CARDINAL]*400B]
+      ELSE p^ _ LOOPHOLE[(LOOPHOLE[p^, CARDINAL]/400B)*400B + LOOPHOLE[bits, CARDINAL]];
+      ENDLOOP;
+    END;
+
+  sceneName: ARRAY Scene OF LONG STRING _ [
+    title: "TITLE      "L, soup: "RANDOM SOUP"L, guns: "GLIDER GUNS"L, acorns: "ACORNS     "L];
+
+  DrawTitle: PROCEDURE =
+    BEGIN
+    Fill[[word: screen, bit: 0], sBpl, CARDINAL[sBpl], top, TRUE];
+    PutText["CONWAY'S LIFE ON XEROX PILOT * BITBLT ONLY"L, 1];
+    PutText["SPACE: NEXT  LEFT: DRAW  RIGHT: GLIDER"L, 46];
+    PutText[sceneName[scene], 86];
+    DrawGeneration[];
+    END;
+
+  DrawGeneration: PROCEDURE =
+    BEGIN
+    digits: STRING _ [8];
+    n: LONG CARDINAL _ generation;
+    digits.length _ 8;
+    FOR i: CARDINAL DECREASING IN [0..8) DO
+      digits[i] _ LOOPHOLE[LOOPHOLE['0, CARDINAL] + Inline.LowHalf[n MOD 10]];
+      n _ n/10;
+      ENDLOOP;
+    PutText["GEN"L, 99];
+    PutText[digits, 103];
+    PutText[" "L, 111];
+    END;
+
+  -- input
+
+  Poll: PROCEDURE =
+    BEGIN
+    m: UserTerminal.Coordinate = UserTerminal.mouse^;
+    spaceDown: BOOLEAN = keys[KeyStations.A7] = down;
+    leftDown: BOOLEAN = keys[KeyStations.M1] = down;
+    rightDown: BOOLEAN = keys[KeyStations.M3] = down;
+    UserTerminal.SetCursorPosition[m];
+    IF spaceDown AND NOT spaceWas THEN
+      StartScene[IF scene = LAST[Scene] THEN FIRST[Scene] ELSE SUCC[scene]];
+    spaceWas _ spaceDown;
+    IF m.y >= INTEGER[top] AND m.x >= 0 AND m.x < INTEGER[fw] THEN
+      BEGIN
+      cx: CARDINAL = m.x;
+      cy: CARDINAL = m.y - top;
+      IF leftDown THEN
+        Block[cur, x0 + MIN[cx, fw - 3], y0 + MIN[cy, fh - 3], 3];
+      IF rightDown AND NOT rightWas THEN
+        Stamp[LOOPHOLE[@glider], 1, 3, 3, cx, cy];
+      END;
+    rightWas _ rightDown;
+    END;
+
+  -- main
+
+  Run: PUBLIC PROCEDURE =
+    BEGIN
+    bbSpace: BitBlt.BBTableSpace;  -- BitBlt wants its table in the MDS: this frame is
+    planePages: CARDINAL;
+    bbt: BitBlt.BBTable;
+    cbSpace: ColorBlt.CBTableSpace;
+    bb _ BitBlt.AlignedBBTable[@bbSpace];
+    cb _ ColorBlt.AlignedCBTable[@cbSpace];
+    guam _ ProcessorFaceExtras.Version[].machineType # dandelion;
+    [] _ UserTerminal.SetState[on];
+    bbt _ UserTerminal.GetBitBltTable[];
+    screen _ LOOPHOLE[bbt.dst.word];
+    sBpl _ bbt.dstBpl;
+    fw _ (UserTerminal.screenWidth/16)*16;
+    fh _ UserTerminal.screenHeight - top;
+    wpl _ fw/16 + 2;
+    bpl _ wpl*16;
+    planePages _ CARDINAL[(LONG[wpl]*(fh + 2) + 255)/256];
+    cur _ LOOPHOLE[Space.ScratchMap[planePages]];
+    s0 _ LOOPHOLE[Space.ScratchMap[planePages]];
+    s1 _ LOOPHOLE[Space.ScratchMap[planePages]];
+    s2 _ LOOPHOLE[Space.ScratchMap[planePages]];
+    c0 _ LOOPHOLE[Space.ScratchMap[planePages]];
+    c1 _ LOOPHOLE[Space.ScratchMap[planePages]];
+    keys _ LOOPHOLE[UserTerminal.keyboard];
+    rngA _ Inline.LowHalf[System.GetClockPulses[]];
+    IF rngA = 0 THEN rngA _ 1;
+    UserTerminal.SetCursorPattern[cursorGlider];
+    StartScene[title];
+    Show[];
+    Process.Pause[Process.SecondsToTicks[3]];  -- let the title be read before it explodes
+    DO
+      Poll[];
+      Step[];
+      Show[];
+      IF generation MOD 8 = 0 THEN DrawGeneration[];
+      IF sceneGen >= sceneLength THEN
+        StartScene[IF scene = LAST[Scene] THEN FIRST[Scene] ELSE SUCC[scene]];
+      Process.Yield[];
+      ENDLOOP;
+    END;
+
+  END.
