@@ -103,11 +103,54 @@ impl BootImage {
 }
 
 pub struct LoadedBcd { pub index: usize, pub base: u32, pub pages: usize, pub exports: bool }
+
+/// Where a loaded module's global frame and code base are.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FrameModel {
+    /// Pilot 14 and later (PrincOpsExtras2, the Mesa 14 MakeBoot): the load
+    /// state holds GFT handles, and the GFT at 400000B holds each module's
+    /// long global frame and its code base.
+    Gft,
+    /// Earlier Pilots, such as Star OS 5.2's (PrincOps.GlobalOverhead): the
+    /// load state holds MDS-relative global frames, and a frame's code base
+    /// is in its overhead, two words before the frame.
+    Mds,
+}
+
 pub struct LoadState {
     pub va: u32,
     pub bcds: Vec<LoadedBcd>,
-    /// (bcd index, gfi in that bcd) -> GFT handle
+    /// (bcd index, gfi in that bcd) -> GFT handle, or the global frame (FrameModel::Mds)
     pub gft: HashMap<(u16, u16), u16>,
+    pub model: FrameModel,
+    /// The MDS base (FrameModel::Mds frames are relative to it).
+    pub mds: u32,
+}
+
+impl LoadState {
+    /// The global frame of the module whose load-state entry holds `gfh`.
+    pub fn global_frame(&self, img: &BootImage, gfh: u16) -> Option<u32> {
+        match self.model {
+            FrameModel::Gft => img.read_long(GFT_BASE + gfh as u32),
+            FrameModel::Mds => Some(self.mds + gfh as u32),
+        }
+    }
+    /// Its code base (bit 0 set: the code traps on first use).
+    pub fn code_base(&self, img: &BootImage, gfh: u16) -> Option<u32> {
+        match self.model {
+            FrameModel::Gft => img.read_long(GFT_BASE + gfh as u32 + 2),
+            FrameModel::Mds => img.read_long(self.mds + gfh as u32 - 2),
+        }
+    }
+    /// Whether `link`, the first word of a procedure control link (as in
+    /// SD[sBoot]), names a procedure of the module whose entry holds `gfh`.
+    pub fn is_procedure_of(&self, gfh: u16, link: u16) -> bool {
+        match self.model {
+            FrameModel::Gft => gfh.wrapping_add(3) == link,
+            // PrincOps.ControlLink procedure: [gf, pc], with the proc tag in gf's low bits.
+            FrameModel::Mds => link & 3 == 1 && link & !3 == gfh,
+        }
+    }
 }
 
 pub fn load_state(img: &BootImage) -> Result<LoadState> {
@@ -138,7 +181,21 @@ pub fn load_state(img: &BootImage) -> Result<LoadState> {
         let gfh = r(mi + 3 * i + 2)?;
         gft.entry((bcd, bits(w0, 1, 15))).or_insert(gfh);
     }
-    Ok(LoadState { va: ls, bcds, gft })
+    let mut st = LoadState { va: ls, bcds, gft, model: FrameModel::Gft, mds: (img.mds as u32) << 16 };
+    st.model = frame_model(img, &st);
+    Ok(st)
+}
+
+/// The two layouts can't be told apart by any version number, so take the
+/// one under which more modules have their code where the image has pages
+/// (Pilot 14's on a tie).
+fn frame_model(img: &BootImage, st: &LoadState) -> FrameModel {
+    let count = |model: FrameModel| {
+        let probe = LoadState { model, va: st.va, bcds: Vec::new(), gft: HashMap::new(), mds: st.mds };
+        st.gft.values().filter(|&&g| g != 0)
+            .filter(|&&g| probe.code_base(img, g).is_some_and(|cb| img.map.contains_key(&(cb >> 8)))).count()
+    };
+    if count(FrameModel::Mds) > count(FrameModel::Gft) { FrameModel::Mds } else { FrameModel::Gft }
 }
 
 /// Rebuild loaded configuration `lb` as a stand-alone BCD with its code.
@@ -157,7 +214,7 @@ fn extract(img: &BootImage, ls: &LoadState, lb: &LoadedBcd, notes: &mut Vec<Stri
     for m in b.modules() {
         let gfi = b.module_gfi(m.off);
         let Some(&gfh) = ls.gft.get(&(lb.index as u16, gfi)) else { missing += 1; continue };
-        let Some(cb) = img.read_long(GFT_BASE + gfh as u32 + 2) else { missing += 1; continue };
+        let Some(cb) = ls.code_base(img, gfh) else { missing += 1; continue };
         let start = (cb & !1).wrapping_sub(m.code_offset as u32);
         match seg_va.get(&m.sgi) {
             Some(&s) if s != start => notes.push(format!("{}: code base {:#x} disagrees with segment start {s:#x}", b.name(m.name), cb & !1)),
@@ -256,7 +313,10 @@ pub fn unboot(boot: &Path, dir: &Path, split: bool) -> Result<String> {
             std::fs::write(&parm, &p.text)?;
             let _ = writeln!(report, "{}{}", parm.display(), if p.notes.is_empty() { String::new() } else { format!("  ({})", p.notes.join("; ")) });
             let names: Vec<&str> = loaded.iter().flatten().map(|(_, n)| n.as_str()).collect();
-            if let Some((main, rest)) = names.split_first() {
+            if ls.model == FrameModel::Mds {
+                let _ = writeln!(summary, "-- parameters: {boot_stem}.bootmesa");
+                let _ = writeln!(summary, "-- rebuild: not with makeboot, which lays out Pilot 14's global frame table; this boot file keeps code bases in the global frames");
+            } else if let Some((main, rest)) = names.split_first() {
                 let mut cmd = format!("mesatools makeboot {main}");
                 for n in rest { let _ = write!(cmd, " -b {n}"); }
                 let like = std::fs::canonicalize(boot).unwrap_or_else(|_| boot.to_path_buf());
@@ -271,4 +331,61 @@ pub fn unboot(boot: &Path, dir: &Path, split: bool) -> Result<String> {
     std::fs::write(dir.join("unboot.txt"), &summary)?;
     let _ = writeln!(report, "{}", dir.join("unboot.txt").display());
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A boot image holding just the given virtual pages, each with some words set.
+    fn image(mds: u16, pages: &[(u32, &[(u16, u16)])]) -> BootImage {
+        let mut file = vec![0u16; WORDS_PER_PAGE * (pages.len() + 1)];
+        let mut map = HashMap::new();
+        for (k, (vp, words)) in pages.iter().enumerate() {
+            let fp = k + 1;
+            map.insert(*vp, fp as u32);
+            for &(off, v) in words.iter() { file[fp * WORDS_PER_PAGE + off as usize] = v; }
+        }
+        BootImage { file, map, start_list: 0, mds, count_data: pages.len() as u32, backed_pages: 0 }
+    }
+    /// A load state whose modules (bcd 0, gfi 1, 2, ...) have these entries.
+    fn state(img: &BootImage, entries: &[u16]) -> LoadState {
+        let gft = entries.iter().enumerate().map(|(k, &g)| ((0, k as u16 + 1), g)).collect();
+        let mut st = LoadState { va: 0, bcds: Vec::new(), gft, model: FrameModel::Gft, mds: (img.mds as u32) << 16 };
+        st.model = frame_model(img, &st);
+        st
+    }
+
+    #[test]
+    fn star_frames_hold_their_code_bases() {
+        // As in Star OS 5.2's StarDLion.boot: MDS 2, PilotControl's frame at 1A04B
+        // (SD[sBoot] = 1A05B), a second module at 1A40B; code bases in the overheads.
+        let img = image(2, &[(0x21a, &[(0x02, 0x0101), (0x03, 0x0003), (0x3e, 0x0200), (0x3f, 0x0003)]), (0x301, &[]), (0x302, &[])]);
+        let ls = state(&img, &[0x1a04, 0x1a40]);
+        assert_eq!(ls.model, FrameModel::Mds);
+        assert_eq!(ls.global_frame(&img, 0x1a04), Some(0x21a04));
+        assert_eq!(ls.code_base(&img, 0x1a04), Some(0x30101));
+        assert_eq!(ls.code_base(&img, 0x1a40), Some(0x30200));
+        assert!(ls.is_procedure_of(0x1a04, 0x1a05));
+        assert!(!ls.is_procedure_of(0x1a04, 0x1a04), "a frame link is not a procedure");
+        assert!(!ls.is_procedure_of(0x1a40, 0x1a05));
+    }
+
+    #[test]
+    fn pilot_14_frames_are_in_the_frame_table() {
+        // GFT at 400000B: handle 4 holds the global frame 30040H and the code base 40000H.
+        let img = image(3, &[(GFT_BASE >> 8, &[(0x04, 0x0040), (0x05, 0x0003), (0x06, 0x0000), (0x07, 0x0004)]), (0x400, &[])]);
+        let ls = state(&img, &[4]);
+        assert_eq!(ls.model, FrameModel::Gft);
+        assert_eq!(ls.global_frame(&img, 4), Some(0x30040));
+        assert_eq!(ls.code_base(&img, 4), Some(0x40000));
+        assert!(ls.is_procedure_of(4, 7));
+        assert!(!ls.is_procedure_of(4, 5));
+    }
+
+    #[test]
+    fn no_evidence_means_pilot_14() {
+        let img = image(2, &[]);
+        assert_eq!(state(&img, &[0x1a04]).model, FrameModel::Gft);
+    }
 }
