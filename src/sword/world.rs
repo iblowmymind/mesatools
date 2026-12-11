@@ -605,6 +605,21 @@ impl World {
         Ok(())
     }
 
+    /// Forget saved breakpoints whose code byte no longer holds BRK: the machine
+    /// booted again or the module was reloaded, so the saved original byte is stale.
+    /// A byte that can't be read keeps its entry. Returns the dropped breakpoints.
+    pub fn drop_stale_breaks(&mut self) -> Vec<Break> {
+        let saved = std::mem::take(&mut self.breaks);
+        let mut dropped = Vec::new();
+        for b in saved {
+            match self.code_byte(b.codebase, b.pc) {
+                Ok((_, _, byte)) if byte != BRK => dropped.push(b),
+                _ => self.breaks.push(b),
+            }
+        }
+        dropped
+    }
+
     pub fn clear_break(&mut self, codebase: u32, pc: u16) -> Result<Break> {
         let i = self.breaks.iter().position(|b| b.codebase == codebase && b.pc == pc).ok_or_else(|| anyhow!("no breakpoint at {}+{}", oct(codebase), oct(pc as u32)))?;
         let b = self.breaks[i].clone();

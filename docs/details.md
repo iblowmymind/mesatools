@@ -378,6 +378,8 @@ again from its file gets the BRK back. When the machine stops at a breakpoint,
 `proceed` gives Pilot the original byte through the swap data's instruction
 byte receptacle. The original bytes are kept in a state file between runs
 (`--state FILE`, default one file per debuggee in the temporary directory).
+A saved breakpoint whose code byte no longer holds BRK is forgotten, with a
+note: the machine booted again or reloaded the module.
 
 ### Symbols
 

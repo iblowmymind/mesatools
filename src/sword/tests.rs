@@ -149,6 +149,25 @@ fn offline_synthesized_world() {
 }
 
 #[test]
+fn stale_breaks_are_forgotten() {
+    let Some(b) = boot() else { return };
+    let x = synthesize(&b, "stale");
+    let mut s = Session::new(World::new(Box::new(ImageTarget::open(&x.file).unwrap())).unwrap(), SymPath::new(vec![pilot_symbols()]));
+    s.exec_line(&format!("break PilotControl {}", x.pc_b)).unwrap();
+    let saved = s.w.breaks.clone();
+    // the code still holds BRK: the breakpoint stays
+    assert!(s.w.drop_stale_breaks().is_empty());
+    assert_eq!(s.w.breaks.len(), 1);
+    // a fresh world (the machine booted again) has the original byte back
+    let mut w = World::new(Box::new(ImageTarget::open(&x.file).unwrap())).unwrap();
+    w.breaks = saved;
+    let dropped = w.drop_stale_breaks();
+    assert_eq!(dropped.len(), 1);
+    assert!(w.breaks.is_empty());
+    let _ = std::fs::remove_file(&x.file);
+}
+
+#[test]
 fn teledebug_over_nethub() {
     let Some(b) = boot() else { return };
     let x = synthesize(&b, "remote");

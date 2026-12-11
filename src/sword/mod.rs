@@ -121,8 +121,18 @@ fn open(a: &SwordArgs) -> Result<Opened> {
         let state = a.state.clone().unwrap_or_else(|| default_state(peer));
         let saved = if state_guess.as_deref() == Some(state.as_path()) { saved } else { read_state(&state) };
         let mut w = World::new(Box::new(t))?;
-        if let Some(s) = saved { restore_breaks(&mut w, &s); }
-        Ok(Opened { session: Session::new(w, syms), state: Some(state) })
+        let mut stale = false;
+        if let Some(s) = saved {
+            restore_breaks(&mut w, &s);
+            for b in w.drop_stale_breaks() {
+                eprintln!("forgot the breakpoint at {}.{} (pc {}): its code no longer holds BRK, so the machine booted or reloaded it",
+                    b.module, b.proc_name, world::oct(b.pc as u32));
+                stale = true;
+            }
+        }
+        let mut session = Session::new(w, syms);
+        session.breaks_changed = stale;
+        Ok(Opened { session, state: Some(state) })
     } else {
         let path = Path::new(&a.target);
         if !path.exists() { bail!("{}: no such file (TARGET is an image file, nethub[:HOST[:PORT]] or pcap[:DEVICE])", path.display()); }
