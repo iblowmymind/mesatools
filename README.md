@@ -29,6 +29,7 @@ cargo build --release
 | `sword TARGET [COMMAND]...` | A Sword-style debugger for a Pilot world: a live machine over teledebug (Dodo's NetHub, or Ethernet through libpcap/Npcap), or a boot or outload file. Processes, stacks, variables with symbols, memory, disassembly, breakpoints, patching and proceed, as a TUI, text lines or JSON. |
 | `pcfa INPUT [OUT] [--application] [--type N]` | Packs a host file or folder into a GlobalView PC File Access (NSInterop) file. A folder becomes an NSFile folder, or an application with `--application`. |
 | `unpcfa FILE [OUT] [--keep-applications]` | Unpacks a PC File Access file into a host file or folder, with `.nsinterop` sidecars so `pcfa` can rebuild it exactly. |
+| `unflop FILE [OUT]` | Unpacks a serialized Star/ViewPoint folder or application folder copied off an 8010 floppy by `extractXeroxFloppy`. |
 
 ## Examples
 
@@ -50,6 +51,7 @@ mesatools sword nethub:localhost status
 mesatools sword TajoDuke.boot modules
 mesatools pcfa Tetris --application
 mesatools unpcfa Tetris.VP
+mesatools unflop "VP TCP"
 ```
 
 ## Layout
@@ -71,6 +73,7 @@ mesatools unpcfa Tetris.VP
 | `src/harness.rs` | The test that compiles archive sources and compares the result with their original BCDs |
 | `src/sword/` | `sword`: teledebug over XNS (NetHub, pcap), world images, symbols, commands and the TUI |
 | `src/pcfa.rs` | `pcfa` and `unpcfa` |
+| `src/unflop.rs` | `unflop` |
 | `src/words.rs` | Word and byte helpers |
 | `src/tip.rs`, `src/keys.rs` | TIP tables and GPM |
 | `src/messages.rs`, `src/xstring.rs`, `src/jis0208.txt` | `.messages` files and XString text |
@@ -81,7 +84,7 @@ mesatools unpcfa Tetris.VP
 
 mesatools (its original code and generated tables) is licensed under the MIT license, see `LICENSE`.
 
-Formats and algorithms come from the Xerox Mesa and Pilot sources in yokwe/mesa-archive: BcdDefs, the Binder (BcdControl, BcdLoad, BcdBind, BcdWrite and their companions), MakeBoot (MBMain, MBParse, MBScript, MBOutput, MBVMemory and their companions), LoaderCoreImplA/B, the compiler (Scanner, Parser, Pass1T, Pass2, Pass3, Pass4, Pass5, CrossJump, ObjectOut, TreePack and Debug), Sword and its TeledebugProtocol, NSFile and PC File Access (NSInterop), LoadStateFormat, BootFile, StartList, PrincOps, OpTable, ESCAlpha, TIPTable, TIPTableBuilder, GPMImpl and Keys.
+Formats and algorithms come from the Xerox Mesa and Pilot sources in yokwe/mesa-archive: BcdDefs, the Binder (BcdControl, BcdLoad, BcdBind, BcdWrite and their companions), MakeBoot (MBMain, MBParse, MBScript, MBOutput, MBVMemory and their companions), LoaderCoreImplA/B, the compiler (Scanner, Parser, Pass1T, Pass2, Pass3, Pass4, Pass5, CrossJump, ObjectOut, TreePack and Debug), Sword and its TeledebugProtocol, NSFile and PC File Access (NSInterop), NSFile serialization (StreamOps and NSFileCourier), LoadStateFormat, BootFile, StartList, PrincOps, OpTable, ESCAlpha, TIPTable, TIPTableBuilder, GPMImpl and Keys.
 They were cross-checked against yokwe/mesa-emulator (guam) and mesa-archive.
 
 Xerox and Fuji Xerox material is © Xerox Corporation. This project is not affiliated with or endorsed by Xerox.

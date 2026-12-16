@@ -233,3 +233,32 @@ Then `S` and a choice series, or `F` and the fast arrays. Integers in results
 are 4 bytes, in the order: high byte of the low word, low byte of the low
 word, high byte of the high word, low byte of the high word. Key numbers are
 keystations, named as in TIPTableBuilder's key-name table.
+
+## NSFile serialization (versions 2 and 3)
+
+Star/ViewPoint folder and application-folder files copied from 8010 floppies
+are `NSFile.Serialize` streams (StreamOpsAImpl/StreamOpsBImpl). The stream
+starts with a LONG version, then the root item in preorder. Each item is:
+
+1. an attribute list: a word count, then each attribute as a LONG type, a
+   word length in words, and the value;
+2. content groups: each group is (lastGroup, lengthInWords), then that many
+   words. A zero-length last group ends the data and is followed by a word
+   saying whether the final byte is significant (odd unsegmented files have
+   one padding byte);
+3. a word child count, then that many serialized children.
+
+The standard attribute numbers are in NSAssignedTypes: checksum 0,
+childrenUniquelyNamed 1, createdBy 2, createdOn 3, fileID 4, isDirectory 5,
+isTemporary 6, modifiedBy 7, modifiedOn 8, name 9, numberOfChildren 10,
+ordering 11, parentID 12, position 13, readBy 14, readOn 15, sizeInBytes 16,
+type 17, version 18, accessList 19, defaultAccessList 20, pathname 21,
+service 22, backedUpOn 23, filedBy 24, filedOn 25, sizeInPages 26,
+subtreeSize 27 and subtreeSizeLimit 28. Strings inside values are a word
+length followed by XString bytes padded to a word.
+
+A segmented file's content starts with a page-sized group holding the segment
+index: a word count, then (word segment ID, LONG byte length) per segment,
+zero padded. Segment contents follow in page-sized groups, each padded to a
+whole page. Segment 0 is the ordinary data segment; non-default segment
+lengths are page multiples.

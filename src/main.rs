@@ -21,6 +21,7 @@ mod symbols;
 mod sword;
 mod tip;
 mod unbind;
+mod unflop;
 mod words;
 mod xstring;
 
@@ -304,6 +305,17 @@ make it longer, up to the end of its code segment.")]
         /// applications again (by default an application becomes a plain folder)
         #[arg(long)]
         keep_applications: bool,
+    },
+    /// Unpack a serialized Star/ViewPoint folder file copied off an 8010 floppy
+    #[command(long_about = "Unpack a serialized Star/ViewPoint file, folder or application folder into a host file or directory.\n\
+\n\
+These are the files produced when extractXeroxFloppy copies a floppy's folder or application\n\
+folder as one file. Only segment 0 of a segmented file is written as the host file, as in unpcfa.")]
+    Unflop {
+        /// The serialized folder file
+        input: PathBuf,
+        /// The file or directory to create (default: the item's NS name, in the current directory)
+        output: Option<PathBuf>,
     },
 }
 
@@ -623,6 +635,15 @@ fn run(cmd: Cmd) -> Result<()> {
             let u = pcfa::unpack(&i, &out, !no_meta, keep_applications)?;
             println!("{}: {} (written as files: {}, folders: {}, from applications: {})", out.display(),
                 pcfa::describe(&i), u.files, u.folders, u.applications);
+            Ok(())
+        }
+        Cmd::Unflop { input, output } => {
+            let d = std::fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
+            let root = unflop::parse(&d).with_context(|| input.display().to_string())?;
+            let out = output.unwrap_or_else(|| PathBuf::from(pcfa::host_name(&root.name)));
+            let u = unflop::unpack(&root, &out)?;
+            println!("{}: {} (written as files: {}, folders: {}, from applications: {})", out.display(),
+                unflop::describe(&root), u.files, u.folders, u.applications);
             Ok(())
         }
     }

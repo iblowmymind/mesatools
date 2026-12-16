@@ -655,6 +655,76 @@ Not done:
 The machine can't be interrupted over the network: it only listens after it
 has called the debugger.
 
+## unflop
+
+Star and ViewPoint serialize a file, folder or application folder with
+`NSFile.Serialize`. On an 8010 floppy such a serialized object is stored as
+one logical file; bitsavers' `extractXeroxFloppy` copies it to the host as
+one binary file. `unflop` turns that binary back into a host file or folder:
+
+```
+mesatools unflop FILE [OUT]
+```
+
+The default output is the item's NS name in the current directory. Folders
+and application folders become ordinary directories recursively; ordinary
+files become ordinary files. Applications (NSFile type 0x1123) are counted
+in the summary but, as with `unpcfa` without `--keep-applications`, the host
+result is simply a directory. Names are XString and use the same host text
+form as `unpcfa`. The modification time is the serialized createdOn time
+(modifiedOn is not part of this serialization).
+
+A segmented file's segment 0 becomes the host file, as in `unpcfa`. The other
+segments are parsed but not written as separate host files.
+
+The layout comes from StreamOpsAImpl, StreamOpsBImpl,
+NSFileCourierUtilityAImpl and NSAssignedTypes. It starts with a version
+number (2 or 3), then a preorder tree. Each item is:
+
+1. an attribute list: a word count, then attributes as (LONG type, word
+   length in words, value);
+2. the content in groups. A group is (word lastGroup, word lengthInWords),
+   followed by that many words. Data ends with a zero-length last group and
+   a flag saying whether the final byte is significant (an odd-length
+   unsegmented file has one padding byte);
+3. a word child count, then that many serialized children.
+
+Relevant attributes include accessList (19), backedUpOn (23), checksum (0),
+createdBy (2), createdOn (3), isDirectory (5), name (9), sizeInBytes (16),
+sizeInPages (26), subtreeSize (27), type (17), and for directories
+childrenUniquelyNamed (1), defaultAccessList (20), ordering (11) and
+subtreeSizeLimit (28). Extended attributes use the same type/length/value
+form with type values above the standard range.
+
+For a segmented file, the content starts with one page-sized group holding a
+segment index: the segment count, then (segment ID, LONG byte length) for
+each segment, zero padded to one page. The segment contents follow in
+page-sized groups, each padded to a whole page. Non-default segments have
+page-multiple lengths. Since the serialization does not itself record whether
+a type is segmented, `unflop` recognizes this layout structurally from the
+index and the exact padded lengths.
+
+### Tested
+
+The ViewPoint 2.0.6 floppy images on bitsavers contain 195 serialized files
+with versions 2 or 3, including application folders, nested folders,
+documents and fonts. Every complete one parses; the one failure is the first
+part of `VP Document Editor`, whose serialization continues on another
+floppy. Unit tests cover a nested tree, an odd-length file, unpacking and a
+segmented file.
+
+### Limits
+
+- Only serialization versions 2 and 3 are accepted. Version 2 is what
+  ViewPoint/Star writes for floppy folder files; version 3 uses the same
+  tree and attribute framing.
+- Non-default segments are not represented in the output. Files whose
+  segment-0 data is not meaningful by itself (some document-like files) may
+  therefore need further conversion.
+- A pathological unsegmented 512-byte file can theoretically look like a
+  segmented file index, although the zero-padding and exact-length checks
+  make this unlikely.
+
 ## pcfa and unpcfa
 
 GlobalView PC File Access keeps NS files on the PC in NSInterop
