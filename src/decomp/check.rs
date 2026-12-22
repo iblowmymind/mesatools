@@ -243,6 +243,8 @@ fn meaning(s: &Side, p: (usize, usize), slots: bool) -> Vec<String> {
         let f = if k.is_none() && base.len() > 1 && !ops.is_empty() { base.strip_suffix('B').or_else(|| base.strip_suffix('W')).unwrap_or(base) } else { base };
         let (hi, lo) = ops.first().map_or((0, 0), |&b| (b as u32 >> 4, b as u32 & 15));
         let first = v.len();
+        // (the link goes in the first word)
+        if base == "LKB" { slot(0); }
         let mut new: Vec<(usize, String)> = vec![];
         let mut put = |t: String| new.push((pc, t));
         let global = |n: u32| s.globals.iter().find(|g| g.0 <= n && n < g.0 + g.1.max(1)).map_or(format!("?{n}"), |g| format!("{}+{}", g.2, n - g.0));
@@ -294,5 +296,20 @@ fn meaning(s: &Side, p: (usize, usize), slots: bool) -> Vec<String> {
     }
     // jumps by how many instructions on they go
     for (k, t) in targets { let to = v.partition_point(|x| x.0 < t); v[k].1 += &format!(" {}", to as i64 - k as i64); }
-    v.into_iter().map(|x| x.1).collect()
+    let mut v: Vec<String> = v.into_iter().map(|x| x.1).collect();
+    // the first global is only where the frame starts in a nested procedure's descriptor
+    let frame = format!("GA {}", s.globals.iter().find(|g| g.0 == 0).map_or("?0".into(), |g| format!("{}+0", g.2)));
+    for k in 1..v.len() { if v[k].starts_with("LI or DESC") && v[k - 1] == frame { v[k - 1] = "GA frame".into(); } }
+    // the words of the frame around it that a nested procedure uses
+    if slots && v.first().is_some_and(|t| t.starts_with("LKB")) {
+        v[0] = "LKB".into();
+        let mut seen: Vec<String> = vec![];
+        for k in 1..v.len() {
+            if v[k - 1] != "LL 0" { continue; }
+            let Some((op, n)) = v[k].split_once(' ').filter(|t| matches!(t.0, "R" | "RD" | "W" | "WD" | "PS" | "PSD" | "ADDSB")) else { continue };
+            let i = seen.iter().position(|x| x == n).unwrap_or_else(|| { seen.push(n.to_string()); seen.len() - 1 });
+            v[k] = format!("{op} outer {i}");
+        }
+    }
+    v
 }

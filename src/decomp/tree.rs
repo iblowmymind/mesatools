@@ -206,7 +206,10 @@ fn guards(v: &mut Vec<A>, after: Option<&A>) {
 fn limits(v: &mut Vec<A>, n: &BTreeMap<u32, u32>) {
     let mut i = 0;
     while i < v.len() {
-        if let [.., A::S(_, S::Set(t, e)), A::Loop(_, Head::For { a, b, .. }, _)] = &mut v[..=i] {
+        // the loop can start a block
+        fn first(a: &mut A) -> Option<&mut Head> { match a { A::Block(_, b, _) => first(b.first_mut()?), A::Loop(_, h, _) => Some(h), _ => None } }
+        let head = if let [.., A::S(_, S::Set(t, e)), l] = &mut v[..=i] { first(l).map(|h| (t, e, h)) } else { None };
+        if let Some((t, e, Head::For { a, b, .. })) = head {
             if let E::Tmp { id, .. } = &**t { if b == t && n.get(id) == Some(&2) && !a.acts() { *b = e.clone(); v.remove(i - 1); i -= 1; } }
         }
         match &mut v[i] {
