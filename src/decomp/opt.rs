@@ -974,7 +974,8 @@ fn zones(cx: &Cx, p: &mut Proc) -> bool {
                             }
                             let w = Ren::new(cx, s);
                             let st = w.split_constants(r, st)?;
-                            w.fields_value(r, &st, 0)
+                            // (not every field can be left without a value)
+                            w.fields_value(r, &st, 0).filter(|t| !t.split(|c: char| !c.is_alphanumeric()).any(|w| w == "NULL"))
                         };
                         if sets.len() > 1 && fits().is_some() {
                             let n = sets.len() - merged;
