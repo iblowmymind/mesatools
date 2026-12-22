@@ -762,6 +762,13 @@ impl<'c, 'a> Ren<'c, 'a> {
             if sum && pl.sel.is_empty() { continue; }
             if matches!(pl.sel.last(), Some(Sel::Base | Sel::Length)) { continue; }
             if matches!(pl.sel.last(), Some(Sel::Index(..))) && s.bits(pl.ty) < 16 { continue; }
+            // (nor what is packed, even if it fills whole words)
+            if let Some(Sel::Index(..)) = pl.sel.last() {
+                let mut q = pl.clone();
+                q.sel.pop();
+                let u = self.step_type(&q).map_or(0, |t| s.under(t));
+                if u != 0 && match s.st.cons_tag(u) { tc::ARRAY => s.st.arr_packed(u), tc::SEQUENCE => s.st.seq_packed(u), _ => false } { continue; }
+            }
             let Some(x) = self.place_text(&pl) else { continue };
             return V { s: format!("@{x}"), p: UNARY, ty: 0, addr: Some((pl.ty, long)), fits: false };
         }
@@ -999,15 +1006,21 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
         }
         (t, ty)
     }
+    /// Whether this is the tag of a variant record or the length of a sequence.
+    fn is_tag(&self, d: &E) -> bool {
+        let Some(mut p) = self.cx.place(d, 0) else { return false };
+        let Some(Sel::Field(n)) = p.sel.pop() else { return false };
+        self.step_type(&p).is_some_and(|t| self.s.union_of(t).is_some_and(|u| self.s.id(self.s.st.union_tag_sei(u)) == n) || self.seq_tag(t).is_some_and(|g| g == n))
+    }
     fn dest1(&self, d: &E) -> (String, Ty) {
         match d {
             E::Tmp { id, .. } => { let x = self.val(d, 0); (self.tmp(*id), x.ty) }
             // a part of a temporary, by its address
             E::Sub { e, off, n } if matches!(&**e, E::Tmp { .. }) => {
-                if let Some(p) = self.cx.place(d, 0) { if let Some(t) = self.place_text(&p) { return (t, p.ty); } }
+                if let Some(p) = self.cx.place(d, 0).filter(|_| !self.is_tag(d)) { if let Some(t) = self.place_text(&p) { return (t, p.ty); } }
                 (self.part_of(e, *off, &format!("{}]^", raw_type(*n))), if *n == 1 { T_UNSPEC } else { 0 })
             }
-            E::Bits { e, pos, size } if tmp_part(e).is_some() && self.cx.place(d, 0).is_none() => {
+            E::Bits { e, pos, size } if tmp_part(e).is_some() && (self.cx.place(d, 0).is_none() || self.is_tag(d)) => {
                 let (t, off) = tmp_part(e).unwrap();
                 (self.part_of(&t, off, &format!("{}].f", self.bits_type(*pos, *size))), T_CARD)
             }
@@ -1022,11 +1035,11 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
                     }
                 }
                 // nor can the tag of a variant record
-                if let Some(mut p) = self.cx.place(d, 0) { if let Some(Sel::Field(n)) = p.sel.pop() { if self.step_type(&p).is_some_and(|t| self.s.union_of(t).is_some_and(|u| self.s.id(self.s.st.union_tag_sei(u)) == n) || self.seq_tag(t).is_some_and(|g| g == n)) {
+                if self.is_tag(d) {
                     let (inner, bits) = match d { E::Bits { e, pos, size } => (&**e, Some((*pos, *size))), e => (e, None) };
                     let y = self.raw(inner, bits, 0);
                     return (y.s, y.ty);
-                } } }
+                }
                 // nor a condition variable or a lock
                 if x.ty != 0 && [T_CONDITION, T_LOCK].iter().any(|&t| self.s.under(t) == self.s.under(x.ty)) { let y = self.raw(d, None, 0); return (y.s, y.ty); }
                 // a string's maximum can't be assigned to

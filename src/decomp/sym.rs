@@ -27,6 +27,8 @@ pub struct Sym<'a> {
     /// Where interfaces' BCDs may be, and those looked up.
     pub search: Vec<std::path::PathBuf>,
     others: RefCell<BTreeMap<MDIndex, Option<std::rc::Rc<SymTab>>>>,
+    /// The names in an included context, in their interface's order.
+    orders: RefCell<BTreeMap<CTXIndex, Vec<String>>>,
     /// For an interface's own symbols: what the module that uses it calls it.
     home: Option<String>,
 }
@@ -37,7 +39,7 @@ pub struct Field { pub sei: SEIndex, pub name: String, pub bit: u32, pub bits: u
 
 impl<'a> Sym<'a> {
     pub fn new(st: &'a SymTab) -> Sym<'a> {
-        let mut s = Sym { st, alias: BTreeMap::new(), import_names: BTreeMap::new(), used: Default::default(), shares: Default::default(), globals: BTreeMap::new(), long_string: 0, search: vec![], others: Default::default(), home: None };
+        let mut s = Sym { st, alias: BTreeMap::new(), import_names: BTreeMap::new(), used: Default::default(), shares: Default::default(), globals: BTreeMap::new(), long_string: 0, search: vec![], others: Default::default(), orders: Default::default(), home: None };
         if st.header.len() > sth::IMPORT_CTX as usize {
             for id in s.ids(sth_directory_ctx(&st.header)) {
                 let u = s.under(st.id_type(id));
@@ -131,7 +133,15 @@ impl<'a> Sym<'a> {
             Field { sei: s, name: self.id(s), bit: a.wd * 16 + a.bd, bits: self.st.id_info(s), ty: self.st.id_type(s) }
         }).collect();
         // only what the module uses of another's record is here, as it came
-        if self.ctx_ok(ctx) && self.st.ctx_tag(ctx) == ctx_tag::INCLUDED { v.sort_by_key(|f| (f.bit, f.bits)); }
+        if self.ctx_ok(ctx) && self.st.ctx_tag(ctx) == ctx_tag::INCLUDED {
+            v.sort_by_key(|f| (f.bit, f.bits));
+            // the order in which the interface declares them
+            if v.len() > 1 && v.iter().all(|f| !f.name.is_empty()) {
+                let mut m = self.orders.borrow_mut();
+                let o = m.entry(ctx).or_insert_with(|| self.abroad(v[0].sei, |t, i| t.ids(t.st.id_ctx(i)).into_iter().map(|k| t.id(k)).collect()).unwrap_or_default());
+                if v.iter().all(|f| o.contains(&f.name)) { v.sort_by_key(|f| o.iter().position(|n| *n == f.name)); }
+            }
+        }
         v
     }
     /// The fields of a record, those of the records it is a variant of first.
