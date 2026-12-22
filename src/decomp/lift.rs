@@ -167,7 +167,7 @@ impl Scope {
 }
 
 /// `LL5` as ("LL", 5).
-fn split(name: &str) -> (&str, Option<u32>) {
+pub fn split(name: &str) -> (&str, Option<u32>) {
     let i = name.trim_end_matches(|c: char| c.is_ascii_digit()).len();
     (&name[..i], name[i..].parse().ok())
 }
@@ -181,7 +181,7 @@ fn local(i: &Inst) -> Option<(u32, u32, bool)> {
 
 struct Flow { leaders: BTreeSet<usize>, insts: BTreeMap<usize, Inst> }
 
-fn jump_target(i: &Inst) -> Option<usize> {
+pub fn jump_target(i: &Inst) -> Option<usize> {
     let rel = |d: i32| Some((i.pc as i64 + d as i64) as usize);
     let sb = |b: u8| b as i8 as i32;
     match (i.name.as_str(), i.operands.as_slice()) {
@@ -246,7 +246,7 @@ fn flow(code: &[u8], start: usize, extra: &[usize]) -> Result<Flow> {
     Ok(f)
 }
 
-fn konst(i: &Inst) -> Option<u16> {
+pub fn konst(i: &Inst) -> Option<u16> {
     Some(match (i.name.as_str(), i.operands.as_slice()) {
         ("LIN1", _) => 0xFFFF,
         ("LINI", _) => 0x8000,

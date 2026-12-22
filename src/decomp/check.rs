@@ -16,14 +16,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 #[derive(Default, Clone)]
-struct Tally { modules: usize, whole: usize, compiled: usize, same_module: usize, procs: usize, written: usize, same: usize, shape: usize, again: usize, tried: usize }
+struct Tally { modules: usize, whole: usize, compiled: usize, same_module: usize, procs: usize, written: usize, same: usize, named: usize, slots: usize, again: usize, tried: usize }
 
 /// What the test says of one module.
 struct Report { t: Tally, lines: Vec<String>, name: String,
     /// How like its source each procedure is, in thousandths.
     like: Vec<usize> }
 
-struct Side { code: Vec<u8>, procs: BTreeMap<String, (usize, usize)>, entries: BTreeMap<usize, String>, names: BTreeMap<String, u32> }
+struct Side { code: Vec<u8>, procs: BTreeMap<String, (usize, usize)>, entries: BTreeMap<usize, String>, names: BTreeMap<String, u32>,
+    /// Globals: first word, words, name.
+    globals: Vec<(u32, u32, String)>, links: BTreeMap<u32, String>, signals: BTreeMap<u32, String> }
 
 fn side(bytes: &[u8]) -> Option<Side> {
     let b = Bcd::parse(&to_words(bytes)).ok()?;
@@ -43,7 +45,11 @@ fn side(bytes: &[u8]) -> Option<Side> {
         names.insert(n.clone(), e);
         procs.insert(n, (start, start + st.bb_bytes(k) as usize));
     }
-    Some(Side { code: u.code, procs, entries, names })
+    let cx = super::place::Cx::new(&u, Some(&s));
+    let globals = cx.globals.iter().map(|g| (g.bit / 16, g.bits.div_ceil(16), g.name.clone())).collect();
+    let signals = cx.signals.iter().map(|(&k, &i)| (k, s.id(i))).collect();
+    let links = (0..256).filter_map(|n| s.link_id(n).map(|i| (n as u32, s.id(i)))).collect();
+    Some(Side { globals, links, signals, code: u.code.clone(), procs, entries, names })
 }
 
 /// The instructions of a procedure, free of where the procedure is: its jumps
@@ -129,10 +135,14 @@ fn one(index: &Index, path: &Path, work: &Path, show: bool) -> Report {
         let Some(&us) = ours.procs.get(p) else { r.lines.push(format!("MISSING {p}")); continue };
         r.t.tried += 1;
         let (a, b) = (listing(&theirs, at), listing(&ours, us));
-        if a == b { r.t.same += 1; r.t.shape += 1; continue; }
-        let ops = |v: &[String]| v.iter().skip(1).map(|s| s.split(' ').next().unwrap().trim_end_matches(|c: char| c.is_ascii_digit()).to_string()).collect::<Vec<_>>();
-        let shape = ops(&a) == ops(&b);
-        if shape { r.t.shape += 1; }
+        if a == b { r.t.same += 1; continue; }
+        // the same but for where globals, links and constants are, or
+        // variables in the frame too
+        let named = meaning(&theirs, at, false) == meaning(&ours, us, false);
+        let (a, b) = if named { (a, b) } else { (meaning(&theirs, at, true), meaning(&ours, us, true)) };
+        let shape = named || a == b;
+        if named { r.t.named += 1; } else if shape { r.t.slots += 1; }
+        if shape { if show { r.lines.push(format!("PLACES {p}")); } continue; }
         let again = matches!((theirs.names.get(p).and_then(|e| out.texts.get(e)), ours.names.get(p).and_then(|e| twice.as_ref()?.texts.get(e))), (Some(x), Some(y)) if x == y);
         if again && !shape { r.t.again += 1; }
         if let (false, false, Some(d)) = (again, shape, std::env::var_os("DECOMP_KEEP")) {
@@ -190,14 +200,14 @@ pub fn run(target: &Path) -> Result<String> {
     let mut scores: Vec<usize> = vec![];
     for (i, r) in &all {
         let a = &r.t;
-        t.modules += a.modules; t.whole += a.whole; t.compiled += a.compiled; t.same_module += a.same_module; t.procs += a.procs; t.written += a.written; t.same += a.same; t.shape += a.shape; t.again += a.again; t.tried += a.tried;
+        t.modules += a.modules; t.whole += a.whole; t.compiled += a.compiled; t.same_module += a.same_module; t.procs += a.procs; t.written += a.written; t.same += a.same; t.named += a.named; t.slots += a.slots; t.again += a.again; t.tried += a.tried;
         if a.modules == 0 { continue; }
         scores.extend(&r.like);
         writeln!(o, "{} ({}): {}/{} procedures the same{}", r.name, files[*i].strip_prefix(&root).unwrap_or(&files[*i]).display(), a.same, a.procs, if a.same_module == 1 { ", code identical" } else if a.compiled == 0 { ", NOT COMPILED" } else { "" })?;
         for l in &r.lines { writeln!(o, "  {l}")?; }
     }
-    writeln!(o, "{} modules: {} written whole, {} compile, {} with identical code; {} procedures: {} written, {} compiled again: {} to the same instructions, {} to the same but for operands, {} otherwise to code with the same statements and jumps",
-        t.modules, t.whole, t.compiled, t.same_module, t.procs, t.written, t.tried, t.same, t.shape - t.same, t.again)?;
+    writeln!(o, "{} modules: {} written whole, {} compile, {} with identical code; {} procedures: {} written, {} compiled again: {} to the same instructions, {} to the same with globals, links or constants elsewhere, {} with variables elsewhere in the frame too, {} to others with the same statements",
+        t.modules, t.whole, t.compiled, t.same_module, t.procs, t.written, t.tried, t.same, t.named, t.slots, t.again)?;
     if !scores.is_empty() {
         scores.sort();
         let n = scores.len();
@@ -205,4 +215,76 @@ pub fn run(target: &Path) -> Result<String> {
             scores[n / 2] / 10, scores.iter().sum::<usize>() / n / 10, scores.iter().filter(|&&s| s >= 900).count(), scores.iter().filter(|&&s| s >= 750).count(), scores.iter().filter(|&&s| s < 500).count())?;
     }
     Ok(o)
+}
+
+/// The instructions of a procedure by what they refer to: globals, links,
+/// procedures and constants by name or content whatever their place, short
+/// and long forms of an instruction alike, jumps by the instruction they go
+/// to.  With `slots` the words of the frame are numbered as they first come.
+fn meaning(s: &Side, p: (usize, usize), slots: bool) -> Vec<String> {
+    let end = p.1.min(s.code.len());
+    let mut v: Vec<(usize, String)> = if slots { vec![] } else { vec![(p.0, format!("fsi {}", s.code.get(p.0).copied().unwrap_or(0)))] };
+    let mut seen: Vec<u32> = vec![];
+    let mut slot = |n: u32| if slots { seen.iter().position(|&x| x == n).unwrap_or_else(|| { seen.push(n); seen.len() - 1 }) as u32 } else { n };
+    let mut pc = p.0 + 1;
+    // what the stack holds of constants, for the block transfers from the code
+    let mut last: Vec<(usize, u32)> = vec![];
+    let mut targets: Vec<(usize, usize)> = vec![];
+    while pc < end {
+        let i = decode(&s.code, pc);
+        let ops = &i.operands;
+        let len = full_len(&s.code, pc).max(1);
+        let (base, k) = lift::split(&i.name);
+        let w = if ops.len() == 2 { (ops[0] as u32) << 8 | ops[1] as u32 } else { 0 };
+        let n = k.unwrap_or(match ops.len() { 1 => ops[0] as u32, 2 => w, _ => 0 });
+        let f = if k.is_none() && base.len() > 1 && !ops.is_empty() { base.strip_suffix('B').or_else(|| base.strip_suffix('W')).unwrap_or(base) } else { base };
+        let (hi, lo) = ops.first().map_or((0, 0), |&b| (b as u32 >> 4, b as u32 & 15));
+        let first = v.len();
+        let mut new: Vec<(usize, String)> = vec![];
+        let mut put = |t: String| new.push((pc, t));
+        let global = |n: u32| s.globals.iter().find(|g| g.0 <= n && n < g.0 + g.1.max(1)).map_or(format!("?{n}"), |g| format!("{}+{}", g.2, n - g.0));
+        let link = |n: u32| s.links.get(&n).cloned().unwrap_or_else(|| format!("?{n}"));
+        if let Some(c) = lift::konst(&i) { last.push((first, c as u32)); v.push((pc, format!("LI {c:x}"))); pc += len; continue; }
+        if let Some(t) = lift::jump_target(&i) {
+            targets.push((first + usize::from(matches!(base, "JEP" | "JNEP" | "JEBB" | "JNEBB")), t));
+            match base {
+                "JEP" | "JNEP" => { put(format!("LI {hi:x}")); put(if base == "JEP" { "JE" } else { "JNE" }.into()); }
+                "JEBB" | "JNEBB" => { put(format!("LI {:x}", ops[0])); put(if base == "JEBB" { "JE" } else { "JNE" }.into()); }
+                _ => put(if base == "JB" || base == "JW" { "J".into() } else { f.to_string() }),
+            }
+            v.extend(new);
+            pc += len;
+            continue;
+        }
+        match (base, f) {
+            (_, "LL" | "SL" | "PL" | "LA") => put(format!("{f} {}", slot(n))),
+            (_, "LLD" | "SLD" | "PLD") => { let a = slot(n); let b = slot(n + 1); put(format!("{f} {a} {b}")); }
+            (_, "LG" | "LGD" | "SG" | "SGD" | "GA" | "LGA") => put(format!("{f} {}", global(n))),
+            (_, "LLK" | "RKI" | "RKDI" | "EFC") | ("LKB", _) if base != "LKB" => put(format!("{f} {}", link(n))),
+            ("LFC", _) => put(format!("LFC {}", s.entries.get(&(w as usize)).cloned().unwrap_or_else(|| "?".into()))),
+            ("DESC", _) => put(format!("DESC {}", s.entries.get(&(w as usize)).filter(|e| *e != "(main body)").or_else(|| s.signals.get(&w)).cloned().unwrap_or_else(|| format!("?{w}")))),
+            ("RLI" | "RLDI", _) if ops.is_empty() => { let a = slot(n / 10); put(format!("LL {a}")); put(format!("{} {}", if base == "RLI" { "R" } else { "RD" }, n % 10)); }
+            ("RLIP" | "WLIP" | "RLIPF" | "RLDIP", _) => { let a = slot(hi); put(format!("LL {a}")); put(format!("{} {lo}{}", match base { "RLIP" => "R", "WLIP" => "W", "RLDIP" => "RD", _ => "RF" }, if base == "RLIPF" { format!(" {:x}", ops[1]) } else { String::new() })); }
+            ("RLILP" | "WLILP" | "RLILPF" | "RLDILP" | "WLDILP", _) => { let (a, b) = (slot(hi), slot(hi + 1)); put(format!("LLD {a} {b}")); put(format!("{} {lo}{}", match base { "RLILP" => "RL", "WLILP" => "WL", "RLDILP" => "RDL", "WLDILP" => "WDL", _ => "RLF" }, if base == "RLILPF" { format!(" {:x}", ops[1]) } else { String::new() })); }
+            ("RGIP", _) => { put(format!("LG {}", global(hi))); put(format!("R {lo}")); }
+            ("RGILP", _) => { put(format!("LGD {}", global(hi))); put(format!("RL {lo}")); }
+            ("BLTC" | "BLTCL", _) => {
+                // the source, the count
+                if let Some(&(c, m)) = last.last() { if let Some(&(a, wd)) = last.iter().rev().nth(1) { if c == a + 1 {
+                    let words: Vec<String> = (wd..wd + m.min(64)).filter_map(|k| lift::word(&s.code, k as usize)).map(|k| format!("{k:x}")).collect();
+                    v[a].1 = format!("CODE [{}]", words.join(" "));
+                } } }
+                put(base.to_string());
+            }
+            ("CATCH" | "RCFS" | "CAW" | "JIB" | "JIW", _) => put(base.to_string()),
+            ("R" | "RL" | "RD" | "RDL" | "W" | "WL" | "WD" | "WDL" | "PS" | "PSL" | "PSD" | "PSDL", _) => put(format!("{base} {n}")),
+            (_, "R" | "RL" | "RD" | "RDL" | "W" | "WL" | "WD" | "WDL" | "PS" | "PSL" | "PSD" | "PSDL") => put(format!("{f} {n}")),
+            _ => put(format!("{} {}", i.name, ops.iter().map(|b| format!("{b:x}")).collect::<Vec<_>>().join(" "))),
+        }
+        v.extend(new);
+        pc += len;
+    }
+    // jumps by how many instructions on they go
+    for (k, t) in targets { let to = v.partition_point(|x| x.0 < t); v[k].1 += &format!(" {}", to as i64 - k as i64); }
+    v.into_iter().map(|x| x.1).collect()
 }
