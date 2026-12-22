@@ -45,7 +45,9 @@ pub struct Proc {
 pub const NO_BODY: u32 = BT_NULL;
 
 #[derive(Clone, Debug)]
-struct Slot { e: X, k: u32, n: u32 }
+struct Slot { e: X, k: u32, n: u32,
+    /// Where it was pushed.
+    at: usize }
 
 pub struct Lifter<'c, 'a> {
     cx: &'c Cx<'a>,
@@ -386,7 +388,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
             let done: Vec<usize> = preds[b].iter().copied().filter(|p| exits[*p].is_some()).collect();
             let later = done.len() < preds[b].len();
             if b == e0 {
-                self.st = (0..self.nparams).map(|k| Slot { e: self.param.clone(), k, n: self.nparams }).collect();
+                self.st = (0..self.nparams).map(|k| Slot { e: self.param.clone(), k, n: self.nparams, at: 0 }).collect();
                 self.sp = self.nparams as usize;
             } else if done.is_empty() { self.st = vec![]; self.sp = 0; }
             else {
@@ -415,9 +417,15 @@ impl<'c, 'a> Lifter<'c, 'a> {
                     self.st = vec![];
                     for w in cuts.windows(2) {
                         let nw = (w[1] - w[0]) as u32;
+                        // what was there before the ways parted is still there
+                        if !later && (w[0]..w[1]).all(|i| got.iter().all(|g| (g[i].k, g[i].n, g[i].at) == (got[0][i].k, got[0][i].n, got[0][i].at) && g[i].e == got[0][i].e)) {
+                            self.st.extend(got[0][w[0]..w[1]].iter().cloned());
+                            ts.push(join(&got[0][w[0]..w[1]]));
+                            continue;
+                        }
                         let ty = got.iter().map(|g| self.cx.ty(&join(&g[w[0]..w[1]]))).find(|&t| t != 0).unwrap_or(0);
                         let t = self.cx.new_tmp(nw, ty);
-                        for k in 0..nw { self.st.push(Slot { e: t.clone(), k, n: nw }); }
+                        for k in 0..nw { self.st.push(Slot { e: t.clone(), k, n: nw, at: leaders[b] }); }
                         ts.push(t);
                     }
                     self.sp = sp;
@@ -481,7 +489,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
         if self.again.is_some_and(|a| self.sp <= a) { self.again = None; }
         if self.kept.is_some_and(|k| self.sp < k.1) { self.kept = None; }
         for k in 0..n {
-            let s = Slot { e: e.clone(), k, n };
+            let s = Slot { e: e.clone(), k, n, at: self.pc };
             if self.sp < self.st.len() { self.st[self.sp] = s; } else { self.st.push(s); }
             self.sp += 1;
         }
@@ -500,7 +508,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
             for (d, at) in self.last.clone() {
                 let v = &self.st[self.sp].e;
                 let bare = matches!(&**v, E::K(_) | E::KK(_) | E::Tmp { .. }) || matches!(&**v, E::Sub { e, .. } if *e == self.param);
-                if at == self.sp && d.words() as usize == n && bare && matches!(&*d, E::Loc { v: 1.., .. } | E::Glo { .. }) { for k in 0..n { self.st[self.sp + k] = Slot { e: d.clone(), k: k as u32, n: n as u32 }; } }
+                if at == self.sp && d.words() as usize == n && bare && matches!(&*d, E::Loc { v: 1.., .. } | E::Glo { .. }) { for k in 0..n { self.st[self.sp + k] = Slot { e: d.clone(), k: k as u32, n: n as u32, at: self.pc }; } }
             }
         }
         self.sp += n;
@@ -537,7 +545,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
                 for s in self.st.iter_mut() { if s.e == v { s.e = dx.clone(); } }
                 // the words of a double stored one at a time
                 let (sv, n) = (v.clone(), v.words());
-                if n == 1 { for s in self.st.iter_mut() { if s.n > 1 && x(sub_e(s.e.clone(), s.k, 1)) == sv { *s = Slot { e: dx.clone(), k: 0, n: 1 }; } } }
+                if n == 1 { for s in self.st.iter_mut() { if s.n > 1 && x(sub_e(s.e.clone(), s.k, 1)) == sv { *s = Slot { e: dx.clone(), k: 0, n: 1, at: s.at }; } } }
             }
         }
         let taken = &self.taken;
@@ -1013,7 +1021,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
                     let (lo, hi) = (&self.st[self.sp - 1], &self.st[self.sp]);
                     if lo.n == 2 && lo.k == 0 && hi.k == 1 && lo.e == hi.e && self.cx.sym.is_some_and(|s| { let t = self.cx.ty(&lo.e); t != 0 && s.tag(s.under(t)) == tc::LONG }) {
                         let e = x(E::Inst { code: vec![0o244], args: vec![lo.e.clone()], n: 1 });
-                        self.st[self.sp - 1] = Slot { e, k: 0, n: 1 };
+                        self.st[self.sp - 1] = Slot { e, k: 0, n: 1, at: self.pc };
                     }
                 }
             }
@@ -1079,7 +1087,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
     }
 
     fn push_cmp(&mut self, e: X) {
-        let s = Slot { e, k: 0, n: 1 };
+        let s = Slot { e, k: 0, n: 1, at: self.pc };
         if self.sp < self.st.len() { self.st[self.sp] = s; } else { self.st.push(s); }
         self.sp += 1;
     }
