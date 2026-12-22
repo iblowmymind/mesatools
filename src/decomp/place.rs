@@ -151,7 +151,7 @@ impl<'a> Cx<'a> {
             E::Sub { e: v, off, n } => self.place(e, 0).map_or_else(|| { let _ = (v, off, n); 0 }, |p| p.ty),
             E::Call(c) => self.result_ty(c),
             E::Tmp { id, .. } => self.tmp_ty(*id),
-            E::Cond { a, b, .. } => { let t = self.ty(a); if t != 0 { t } else { self.ty(b) } }
+            E::Cond { a, b, .. } => { let t = if is_error(a) { 0 } else { self.ty(a) }; if t != 0 { t } else { self.ty(b) } }
             E::Case { arms, other, .. } => arms.iter().map(|a| self.ty(&a.1)).find(|&t| t != 0).unwrap_or_else(|| self.ty(other)),
             E::Set(d, _) => self.ty(d),
             E::Inst { code, n, .. } => match (code.first(), n) {

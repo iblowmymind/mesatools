@@ -9,6 +9,7 @@ use super::sym::Ty;
 use anyhow::{bail, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use std::rc::Rc;
 pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
     super::big::run(cx, p)?;
     signals(cx, p);
@@ -30,8 +31,9 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
         again |= zones(cx, p);
         again |= thread(p);
         again |= shorts(p);
-        again |= diamonds(p);
+        again |= diamonds(p, false);
         if !again { again = pull(p); }
+        if !again { again = diamonds(p, true); }
         if !again { again = coalesce(p, &[]); }
         if !again { break; }
     }
@@ -42,6 +44,7 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
         let Some((_, S::Set(d, v))) = b.s.last() else { continue };
         if let (E::K(_), E::K(_), E::Loc { v: 1.., .. }) = (&**a, &**z, &**d) { if a == v { *c = x(E::Bin { op: *op, num: *num, w: 1, a: d.clone(), b: z.clone() }); } }
     }
+    names(p);
     extracts(p);
     split(cx, p);
     while dead(p) | inline(p) {}
@@ -50,6 +53,29 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
     super::rows::settle(cx, p);
     while dead(p) | inline(p) {}
     Ok(())
+}
+
+/// Descriptors whose two words have come together only now.
+fn names(p: &mut Proc) {
+    fn go(e: &X) -> X {
+        let e = x(e.map(&mut go));
+        match &*e {
+            E::Cat(v) => if let [d, z] = &v[..] { if let (E::PDesc(_), E::K(0)) = (&**d, &**z) { return d.clone(); } },
+            E::Call(c) if matches!(c.to, Callee::Sys(0o40..=0o45)) => if let Some(E::Cat(v)) = c.args.last().map(|a| &**a) {
+                if let [g, k] = &v[..] { if let (E::GA { wd: 0 | 1, .. }, E::K(k)) = (&**g, &**k) {
+                    let mut c = (**c).clone();
+                    *c.args.last_mut().unwrap() = x(E::SDesc(*k as u32));
+                    return x(E::Call(Rc::new(c)));
+                } }
+            },
+            _ => {}
+        }
+        e
+    }
+    for b in p.b.iter_mut() {
+        for (_, s) in b.s.iter_mut() { *s = s.map(&mut go); }
+        b.t = b.t.map(&mut go);
+    }
 }
 
 /// The first and last fields of a word, which the code gets by shifting and
@@ -938,16 +964,64 @@ pub fn cond(c: &X, a: X, b: X) -> X {
     x(E::Cond { c: c.clone(), a, b, n })
 }
 
-/// Two ways that set the same temporary.
-fn diamonds(p: &mut Proc) -> bool {
+/// What a way with more than one statement leaves in a temporary, if one
+/// expression can say it: `IF (v ← a) > b THEN ERROR e ELSE v`.  These come
+/// from INLINE procedures in expressions.
+fn arm_value(p: &Proc, pr: &[Vec<usize>], k: usize) -> Option<(X, X, usize)> {
+    let b = &p.b[k];
+    if !b.x.is_empty() { return None; }
+    let (t, mut v, j, sets) = match &b.t {
+        T::Jump(j) => { let ((_, l), r) = b.s.split_last()?; let S::Set(t, v) = l else { return None }; (t.clone(), v.clone(), *j, r) }
+        T::If(c, e, o) if c.words() > 0 => {
+            let err = |q: usize| match &p.b[q] { Block { s, t: T::Never, x, .. } if x.is_empty() && pr[q].len() == 1 => match &s[..] { [(_, S::Do(e))] if matches!(&**e, E::Call(c) if c.catch.is_none() && matches!(c.to, Callee::Sys(0o42..=0o47))) => Some(e.clone()), _ => None }, _ => None };
+            let (c, e, o) = if let Some(e) = err(*e) { (c.clone(), e, *o) } else { (not(c), err(*o)?, *e) };
+            if pr[o].len() != 1 { return None; }
+            let (t, v, j) = arm_value(p, pr, o)?;
+            let n = t.words();
+            // whichever comes first in the code
+            let first = p.b[k].t.succs().iter().all(|&q| p.b[o].pc >= p.b[q].pc);
+            (t.clone(), x(if first { E::Cond { c, a: e, b: v, n } } else { E::Cond { c: not(&c), a: v, b: e, n } }), j, &b.s[..])
+        }
+        _ => return None,
+    };
+    if !matches!(&*t, E::Tmp { .. }) || matches!(&*v, E::Row { t: 0, .. }) { return None; }
+    for (_, s) in sets.iter().rev() {
+        let S::Set(d, y) = s else { return None };
+        if !matches!(&**d, E::Loc { v: 1.., .. } | E::Glo { .. }) { return None; }
+        v = set_first(&v, d, y)?;
+    }
+    Some((t, v, j))
+}
+
+/// `v` with its first operand `d` set to `y` on the way.
+fn set_first(v: &X, d: &X, y: &X) -> Option<X> {
+    if v == d { return Some(x(E::Set(d.clone(), y.clone()))); }
+    let k = match &**v { E::Set(_, v) => v, E::Bin { a, .. } => a, E::Cond { c, .. } => c, E::AndIf(a, _) | E::OrIf(a, _) | E::Not(a) | E::Neg(a) | E::Lint(a) | E::Lp(a) | E::Sem(a) => a, E::Sub { e, .. } | E::Bits { e, .. } => e, E::Mem { p, .. } => p, _ => return None };
+    let new = set_first(k, d, y)?;
+    let mut first = true;
+    Some(x(v.map(&mut |e| if std::mem::take(&mut first) { new.clone() } else { e.clone() })))
+}
+
+/// Two ways that set the same temporary.  What follows them stands after
+/// both, or else the compiler has merged the ends of the two (`pull`).
+fn diamonds(p: &mut Proc, all: bool) -> bool {
     let pr = preds(&p.b);
     for i in 0..p.b.len() {
         match p.b[i].t.clone() {
             T::If(c, a, b) => {
                 if a == b { continue; }
                 let one = |k: usize| pr[k].len() == 1;
+                if let (true, true, Some((t1, v1, j1)), Some((t2, v2, j2))) = (one(a), one(b), arm_value(p, &pr, a), arm_value(p, &pr, b)) {
+                    if t1 == t2 && j1 == j2 && (all || p.b[j1].pc > p.b[a].pc.max(p.b[b].pc)) {
+                        let (pa, pb) = (p.b[a].pc, p.b[b].pc);
+                        let v = if pb < pa { cond(&not(&c), v2, v1) } else { cond(&c, v1, v2) };
+                        p.b[i].s.push((pa.max(pb), S::Set(t1, v)));
+                        p.b[i].t = T::Jump(j1);
+                        return true;
+                    }
+                }
                 let (Some((t1, v1, j1)), Some((t2, v2, j2))) = (sets_tmp(&p.b[a]), sets_tmp(&p.b[b])) else { continue };
-                if t1 != t2 || j1 != j2 || !one(a) || !one(b) { continue; }
+                if t1 != t2 || j1 != j2 || !one(a) || !one(b) || !all && p.b[j1].pc < p.b[a].pc.max(p.b[b].pc) { continue; }
                 let pc = p.b[a].s[0].0;
                 let v = if p.b[b].pc < p.b[a].pc { cond(&not(&c), v2, v1) } else { cond(&c, v1, v2) };
                 p.b[i].s.push((pc, S::Set(t1, v)));

@@ -148,6 +148,11 @@ impl<'c, 'a> Ren<'c, 'a> {
         }
         if x.ty != 0 && s.assignable(want, x.ty) { return x; }
         if x.ty == 0 && s.is_unspec(want) && words == 1 { return x; }
+        // the one element of an array
+        if s.tag(want) == tc::ARRAY && s.words(want) == words && x.s.starts_with('"') {
+            let c = s.st.arr_component_type(s.under(want));
+            if s.words(c) == words { let x = self.coerce(x, c, words); return fit(format!("[{}]", x.s), PRIM, want); }
+        }
         if s.words(want) == words { return self.loophole(x, want); }
         // one word where a long number is wanted lengthens itself
         if words == 1 && s.is_num(want) && (x.ty == 0 || s.is_num(x.ty)) { return x; }
@@ -292,14 +297,14 @@ impl<'c, 'a> Ren<'c, 'a> {
             E::Cond { c, a, b, .. } => {
                 let t = if want != 0 { want } else { self.cx.ty(e) };
                 if let Some(m) = self.least(c, a, b, want) { return m; }
-                V { s: format!("IF {} THEN {} ELSE {}", self.expr(c, T_BOOL), self.at(a, t, 1), self.at(b, t, 1)), p: ANY, ty: t, addr: None, fits: want != 0 }
+                V { s: format!("IF {} THEN {} ELSE {}", self.expr(c, T_BOOL), self.way(a, t), self.way(b, t)), p: ANY, ty: t, addr: None, fits: want != 0 }
             }
             E::Case { on, arms, other, .. } => {
                 let t = if want != 0 { want } else { self.cx.ty(e) };
                 let (head, kt) = match on { Some(x) => { let y = self.val(x, 0); (y.s.clone(), y.ty) } None => ("TRUE".into(), T_BOOL) };
                 let mut o = format!("SELECT {head} FROM ");
-                for (ks, a) in arms { o += &format!("{} => {}, ", ks.iter().map(|k| if on.is_none() { self.expr(k, T_BOOL) } else { self.test(k, kt) }).collect::<Vec<_>>().join(", "), self.at(a, t, 1)); }
-                o += &format!("ENDCASE => {}", self.at(other, t, 1));
+                for (ks, a) in arms { o += &format!("{} => {}, ", ks.iter().map(|k| if on.is_none() { self.expr(k, T_BOOL) } else { self.test(k, kt) }).collect::<Vec<_>>().join(", "), self.way(a, t)); }
+                o += &format!("ENDCASE => {}", self.way(other, t));
                 V { s: o, p: ANY, ty: t, addr: None, fits: want != 0 }
             }
             E::Set(d, x) => { let (t, ty) = self.dest(d); V { s: format!("{t} ← {}", self.expr(x, ty)), p: ANY, ty, addr: None, fits: false } }
@@ -808,6 +813,20 @@ impl<'c, 'a> Ren<'c, 'a> {
         // two words of which only the parts have names
         // through a pointer to what is wanted
         let n = inner.words();
+        // a half of a long number
+        if (n, bits) == (1, None) {
+            for low in [true, false] {
+                let whole = match inner {
+                    E::Loc { lvl, wd, v, .. } if low || *wd > 0 => E::Loc { lvl: *lvl, wd: wd - !low as u32, n: 2, v: *v },
+                    E::Glo { wd, .. } if low || *wd > 0 => E::Glo { wd: wd - !low as u32, n: 2 },
+                    E::Mem { p, off, .. } if low || *off > 0 => E::Mem { p: p.clone(), off: off - !low as u32, n: 2 },
+                    _ => continue,
+                };
+                let Some(p) = self.cx.place(&whole, 0) else { continue };
+                if s.words(p.ty) != 2 || s.tag(p.ty) != tc::LONG { continue; }
+                if let Some(t) = self.place_text(&p) { return v(format!("{}[{t}]", self.half(low)), PRIM, T_UNSPEC); }
+            }
+        }
         let (target, tty) = match bits {
             Some((pos, size)) => {
                 (self.bits_type(pos, size), T_CARD)
@@ -857,6 +876,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             }
             Root::Rel(b, r) => {
                 let bt = self.val(b, 0);
+                let bt = if s.is_base(bt.ty) || self.cx.ty(b) == 0 && bt.ty == 0 { bt } else { v(format!("LOOPHOLE[{}, {}BASE POINTER]", bt.s, if b.words() == 2 { "LONG " } else { "" }), PRIM, 0) };
                 let rt = self.cx.ty(r);
                 let rr = s.referent(s.range_root(s.st.rel_offset_type(s.range_root(rt))))?;
                 fresh = false;
@@ -963,6 +983,15 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
         format!("LOOPHOLE[{a}, POINTER TO {target}")
     }
     pub fn dest(&self, d: &E) -> (String, Ty) {
+        let (t, ty) = self.dest1(d);
+        // a half of a long number
+        for part in ["low", "high"] {
+            if !t.contains("Half[") { break; }
+            if let Some(q) = t.strip_prefix(&self.half(part == "low")).and_then(|q| q.strip_prefix('[')).and_then(|q| q.strip_suffix(']')) { return (format!("LOOPHOLE[{q}, {}].{part}", self.long_words()), ty); }
+        }
+        (t, ty)
+    }
+    fn dest1(&self, d: &E) -> (String, Ty) {
         match d {
             E::Tmp { id, .. } => { let x = self.val(d, 0); (self.tmp(*id), x.ty) }
             // a part of a temporary, by its address
@@ -1272,6 +1301,10 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
         out.join(", ")
     }
 
+    /// One way of an IF or SELECT expression, which may be an ERROR.
+    fn way(&self, e: &X, t: Ty) -> String {
+        if is_error(e) { self.val(e, 0).s } else { self.at(e, t, 1) }
+    }
     fn call(&self, c: &Call, want: Ty) -> V {
         let s = self.s;
         let catch = c.catch.map(|k| self.catch_text(k)).unwrap_or_default();
@@ -1898,7 +1931,7 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
                 // raw words take the type of the value
                 if ty == 0 || self.s.is_unspec(ty) && t.starts_with("LOOPHOLE[") { let w = self.cx.ty(x); if w != 0 && self.s.words(w) == n && !self.transient(w) && matches!(&**d, E::Mem { .. }) { let y = self.storage(d, w); if y.ty != 0 { t = y.s; ty = y.ty; } } }
                 let ty = if ty != 0 && self.s.words(ty) != n && !(self.s.words(ty) == 1 && n == 1) { 0 } else { ty };
-                vec![format!("{t} ← {}", if ty == 0 { let y = self.expr(x, ty); if t.ends_with(".BASE") && y == "LONG[0]" { "NIL".into() } else { y } } else { self.given(x, ty) })]
+                vec![format!("{t} ← {}", if ty == 0 { let y = self.expr(x, ty); if !t.ends_with(".BASE") { y } else if y == "LONG[0]" { "NIL".into() } else if y.contains("NEW[") { format!("LOOPHOLE[{y}]") } else { y } } else { self.given(x, ty) })]
             }
             S::Extract(ds, x) => {
                 let fs = if let E::Call(c) = &**x { self.call_results(c) } else { vec![] };
@@ -1914,6 +1947,13 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
                     let mut at = 0;
                     for (d, o, n) in ds { while at < *o { out.push(String::new()); at += 1; } out.push(d.as_ref().map_or(String::new(), |d| self.dest(d).0)); at += n; }
                 } else if used != ds.len() { self.bad(format!("the results of a call: {:?} of {:?}", ds.iter().map(|d| (d.1, d.2)).collect::<Vec<_>>(), fs.iter().map(|f| (f.bit / 16, f.bits)).collect::<Vec<_>>())); }
+                // one result as another type
+                if let ([(Some(d), o, n)], true) = (&ds[..], fs.len() > 1) {
+                    if let Some(f) = fs.iter().find(|f| f.bit == o * 16 && f.bits == n * 16) {
+                        let (t, ty) = self.dest(d);
+                        if ty != 0 && f.ty != 0 && !f.name.is_empty() && !self.s.assignable(ty, f.ty) { return vec![format!("{t} ← LOOPHOLE[{}.{}]", self.val(x, 0).s, f.name)]; }
+                    }
+                }
                 while out.last().is_some_and(|s| s.is_empty()) { out.pop(); }
                 vec![format!("[{}] ← {}", out.join(", "), self.val(x, 0).s)]
             }

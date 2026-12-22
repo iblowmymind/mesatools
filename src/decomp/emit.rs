@@ -35,6 +35,9 @@ struct M<'c, 'a> {
     enables: Vec<Enable>,
     failed: Vec<(String, String)>,
     procs: usize,
+    /// Internal procedures that others than ENTRY and INTERNAL ones call: from
+    /// INLINE entry procedures.
+    outside: BTreeSet<u32>,
     texts: BTreeMap<u32, String>,
     /// The catch phrases of the procedure at hand.
     caught: RefCell<BTreeMap<u32, Proc>>,
@@ -51,7 +54,7 @@ pub fn module(u: &Unit) -> Output {
     let cx = Cx::new(u, u.syms.as_ref().map(|_| &s));
     let (catch_pcs, enables) = catch_table(u);
     let r = Ren::new(&cx, &s);
-    let mut m = M { gstrings: Default::default(), u, s: &s, cx: &cx, r, catch_pcs, enables, failed: vec![], procs: 0, texts: BTreeMap::new(), caught: Default::default(), descs: Default::default(), locks: None };
+    let mut m = M { gstrings: Default::default(), u, s: &s, cx: &cx, r, catch_pcs, enables, failed: vec![], procs: 0, outside: Default::default(), texts: BTreeMap::new(), caught: Default::default(), descs: Default::default(), locks: None };
     if u.syms.is_none() { m.bare() } else { m.module() }
 }
 
@@ -375,6 +378,13 @@ impl<'c, 'a> M<'c, 'a> {
         self.caught.borrow_mut().clear();
         let (t, p) = self.body(Kind::Proc(e), start, b, 0, &[])?;
         self.cx.variants.borrow_mut().clear();
+        let mut top = b;
+        while top != lift::NO_BODY && lift::outer(self.s, top) != crate::mesac::symtab::BT_NULL && self.s.st.bb_nesting(top) != crate::mesac::symtab::body::OUTER { top = lift::outer(self.s, top); }
+        if top != lift::NO_BODY && !self.s.st.bb_entry(top) && !self.s.st.bb_internal(top) {
+            let mut to = BTreeSet::new();
+            tree::each(&t, &mut |x| x.count(&mut |x| if let E::Call(c) = x { if let Callee::Entry(k) = c.to { to.insert(k); } }));
+            self.outside.extend(to);
+        }
         self.flat(e, &p);
         self.r.trouble.borrow_mut().clear();
         let s = self.s;
@@ -587,6 +597,11 @@ impl<'c, 'a> M<'c, 'a> {
         for (_, l) in items { let p = l.len() > 1; if p && !was_proc && !out.last().is_some_and(|l| l.is_empty()) { out.push(String::new()); } was_proc = p; out.extend(l); }
         if !main.is_empty() { if !out.last().is_some_and(|l| l.is_empty()) { out.push(String::new()); } out.extend(main); }
         out.push("  END.".into());
+        for &e in &self.outside {
+            let Some(&id) = self.cx.procs.get(&e) else { continue };
+            let head = format!("  {}: ", self.r.names.borrow().get(&id).cloned().unwrap_or_else(|| s.id(id)));
+            for l in out.iter_mut().filter(|l| l.starts_with(&head)) { *l = l.replacen("INTERNAL PROC", "PROC", 1); }
+        }
         Output { text: out.join("\n") + "\n", failed: std::mem::take(&mut self.failed), procs: self.procs, texts: std::mem::take(&mut self.texts) }
     }
 

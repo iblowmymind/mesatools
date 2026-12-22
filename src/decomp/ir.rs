@@ -252,6 +252,8 @@ pub fn not(c: &X) -> X {
     }
 }
 
+pub fn is_error(e: &X) -> bool { matches!(&**e, E::Call(c) if matches!(c.to, Callee::Sys(0o42..=0o47))) }
+
 pub fn map_tmp(e: &X, id: u32, to: &X) -> X {
     if let E::Tmp { id: i, .. } = &**e { if *i == id { return to.clone(); } }
     if e.uses_tmp(id) == 0 { return e.clone(); }

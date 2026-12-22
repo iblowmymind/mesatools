@@ -868,7 +868,9 @@ impl<'c, 'a> Lifter<'c, 'a> {
         let k32 = k as u32;
         match k {
             0o41 | 0o43 | 0o45 | 0o40 | 0o42 | 0o44 => {
-                let d = self.pop(2)?;
+                let mut d = self.pop(2)?;
+                // one of this module's signals
+                if let E::Cat(v) = &*d { if let [g, k] = &v[..] { if let (E::GA { wd: 0 | 1, .. }, E::K(k)) = (&**g, &**k) { d = x(E::SDesc(*k as u32)); } } }
                 let t = self.cx.ty(&d);
                 let widths = |o: bool| -> Option<Vec<u32>> { Some(large(s?.args(t, o)?.iter().map(|f| s.unwrap().words(f.ty)).collect(), 11)) };
                 let mut args = self.all(widths(false).filter(|_| t != 0))?;
