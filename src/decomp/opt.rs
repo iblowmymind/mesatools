@@ -1109,11 +1109,16 @@ fn diamonds(p: &mut Proc, all: bool) -> bool {
             T::Switch(v, ts, d) => {
                 let mut arms: Vec<(Vec<X>, X)> = vec![];
                 let mut at: Vec<usize> = vec![];
-                let Some((t, dv, j)) = sets_tmp(&p.b[d]) else { continue };
+                // a way may be an ERROR
+                let err = |q: usize| match &p.b[q] { Block { s, t: T::Never, x, .. } if x.is_empty() => match &s[..] { [(_, S::Do(e))] if is_error(e) => Some(e.clone()), _ => None }, _ => None };
+                let Some((t, _, j)) = ts.iter().chain([&d]).find_map(|&q| sets_tmp(&p.b[q])) else { continue };
+                let sets_tmp = |b: &Block, q: usize| err(q).map(|e| (t.clone(), e, j)).or_else(|| sets_tmp(b));
+                let Some((t1, dv, j1)) = sets_tmp(&p.b[d], d) else { continue };
+                if t1 != t || j1 != j || err(d).is_some() && p.b[j].pc < p.b[d].pc { continue; }
                 let mut ok = pr[d].len() == 1;
                 for (k, &q) in ts.iter().enumerate() {
                     if q == d { continue; }
-                    let Some((t2, v2, j2)) = sets_tmp(&p.b[q]) else { ok = false; break };
+                    let Some((t2, v2, j2)) = sets_tmp(&p.b[q], q) else { ok = false; break };
                     if t2 != t || j2 != j || pr[q].len() != 1 { ok = false; break; }
                     let kx = x(E::K(k as u16));
                     match at.iter().position(|&w| w == q) { Some(i) => arms[i].0.push(kx), None => { at.push(q); arms.push((vec![kx], v2)); } }
@@ -1121,7 +1126,7 @@ fn diamonds(p: &mut Proc, all: bool) -> bool {
                 if !ok || v.acts() { continue; }
                 let (v, low) = from_low(&v);
                 for a in &mut arms { for k in &mut a.0 { if let E::K(n) = **k { *k = x(E::K(low.wrapping_add(n))); } } }
-                let n = dv.words();
+                let n = t.words();
                 let pc = p.b[d].s[0].0;
                 p.b[i].s.push((pc, S::Set(t, x(E::Case { on: Some(v), arms, other: dv, n }))));
                 p.b[i].t = T::Jump(j);

@@ -1848,6 +1848,7 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
         let at = crate::mesac::symops::BitAddress::from_unspec(s.st.id_value(*id)).wd;
         if *wd < at { return false; }
         let (mut off, mut ty) = ((*wd - at) * 16 + bits.map_or(0, |b| b.0), s.st.id_type(*id));
+        if off == 0 && bits.is_none() && *n == s.words(ty) && self.empty(ty, v) { return true; }
         let size = bits.map_or(n * 16, |b| b.1);
         loop {
             let u = s.under(ty);
@@ -1874,11 +1875,20 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
         let d: Vec<String> = s.fields(t).iter().map(|f| s.default_known(f.sei)).filter(|d| !d.is_empty()).collect();
         !d.is_empty() && d.iter().all(|d| d.split(" | ").any(|x| x.trim_start_matches(" ← ") == "NULL")) && d.iter().any(|d| d != " ← NULL")
     }
+    /// NIL for a procedure variable (or an array of them), which any gets.
+    fn empty(&self, t: Ty, v: &X) -> bool {
+        let s = self.s;
+        // (a named type can have another default)
+        if !s.st.se_is_cons(t) && !s.type_default_known(t).is_empty() { return false; }
+        let zero = |v: &X| matches!(&**v, E::K(0) | E::KK(0));
+        match s.tag(t) { tc::TRANSFER => zero(v), tc::ARRAY => s.tag(s.st.arr_component_type(s.under(t))) == tc::TRANSFER && matches!(&**v, E::All(k, _) if zero(k)), _ => false }
+    }
     /// A first value: Some(true) when the type gives it by itself.
     fn implied(&self, t: Ty, x: &X) -> Option<bool> {
         let s = self.s;
         if room(x).is_some() { return Some(false); }
         let u = s.under(t);
+        if self.empty(t, x) { return Some(true); }
         if (u == s.under(T_CONDITION) || u == s.under(T_LOCK)) && matches!(&**x, E::K(_) | E::KK(_)) { return Some(true); }
         if !s.st.se_is_cons(t) {
             let d = s.type_default_known(t);
