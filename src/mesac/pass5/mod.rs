@@ -421,6 +421,8 @@ pub struct State {
     pub body_out_record: RecordSEIndex,
     pub body_file_index: u32,
     pub main_body: bool,
+    /// The bits above 14 of the code table's indexes, by word (see codedefs).
+    pub high: Vec<u8>,
     /// ZEROlexeme: word literal Lexeme
     pub zero_lexeme: Lexeme,
     pub stking: bool,

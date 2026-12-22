@@ -220,8 +220,12 @@ pub mod lit {
 /// Tree.Link: tag in bits 0-1 (subtree 0, hash 1, symbol 2, literal 3) and
 /// the index in bits 2-15; a literal holds litTag (word 0, string 1) in bit 2
 /// and its LTIndex or STIndex in bits 3-15.
+///
+/// That word is the low half here. The shipped compiler took trees of more
+/// than 16384 words (Script8 and Script9 of the archive have them), so the
+/// upper half has the bits of a subtree's index above the 14.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct Link(pub u16);
+pub struct Link(pub u32);
 
 /// A Tree.Link taken apart, for `match`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -235,30 +239,34 @@ pub enum L {
 
 pub const TREE_NULL: Link = Link(0);
 pub const NULL_ID: Link = Link(0x4000);
-pub const END_INDEX: TreeIndex = 0x3FFF;
-pub const END_MARK: Link = Link(0x3FFF);
+pub const END_INDEX: TreeIndex = 0x3FFF_FFFF;
+pub const END_MARK: Link = Link(0xFFFF_3FFF);
 pub const MAX_N_SONS: u32 = 7;
 
 impl Link {
     pub fn subtree(i: TreeIndex) -> Link {
-        if i > 0x3FFF { panic!("Alloc.Failure: the tree is too large") }
-        Link(i as u16)
+        if i > 0xFFFF { panic!("Alloc.Failure: the tree is too large") }
+        Link(i & 0x3FFF | (i >> 14) << 16)
     }
-    pub fn hash(i: HTIndex) -> Link { Link(0x4000 | (i as u16 & 0x3FFF)) }
-    pub fn symbol(i: ISEIndex) -> Link { Link(0x8000 | (i as u16 & 0x3FFF)) }
-    pub fn lit(i: LTIndex) -> Link { Link(0xC000 | (i as u16 & 0x1FFF)) }
-    pub fn string(i: STIndex) -> Link { Link(0xE000 | (i as u16 & 0x1FFF)) }
+    pub fn hash(i: HTIndex) -> Link { Link(0x4000 | (i & 0x3FFF)) }
+    pub fn symbol(i: ISEIndex) -> Link { Link(0x8000 | (i & 0x3FFF)) }
+    pub fn lit(i: LTIndex) -> Link { Link(0xC000 | (i & 0x1FFF)) }
+    pub fn string(i: STIndex) -> Link { Link(0xE000 | (i & 0x1FFF)) }
+    /// The link in a word of a symbol segment.
+    pub fn from_word(w: u16) -> Link { if w == 0x3FFF { END_MARK } else { Link(w as u32) } }
+    /// The word of it in a symbol segment.
+    pub fn word(self) -> u16 { self.0 as u16 }
     /// The tag: 0 subtree, 1 hash, 2 symbol, 3 literal.
-    pub fn tag(self) -> u32 { (self.0 >> 14) as u32 }
-    pub fn index(self) -> u32 { (self.0 & 0x3FFF) as u32 }
+    pub fn tag(self) -> u32 { (self.0 >> 14) & 3 }
+    pub fn index(self) -> u32 { (self.0 & 0x3FFF) | (self.0 >> 16) << 14 }
     pub fn is_subtree(self) -> bool { self.tag() == 0 }
     pub fn is_null(self) -> bool { self == TREE_NULL }
     pub fn kind(self) -> L {
-        match self.0 >> 14 {
-            0 => L::Subtree((self.0 & 0x3FFF) as u32),
-            1 => L::Hash((self.0 & 0x3FFF) as u32),
-            2 => L::Symbol((self.0 & 0x3FFF) as u32),
-            _ => if self.0 & 0x2000 == 0 { L::Lit((self.0 & 0x1FFF) as u32) } else { L::Str((self.0 & 0x1FFF) as u32) },
+        match self.tag() {
+            0 => L::Subtree(self.index()),
+            1 => L::Hash(self.index()),
+            2 => L::Symbol(self.index()),
+            _ => if self.0 & 0x2000 == 0 { L::Lit(self.0 & 0x1FFF) } else { L::Str(self.0 & 0x1FFF) },
         }
     }
 }
@@ -305,6 +313,8 @@ pub struct SymTab {
     pub st_limit: STIndex,
     pub local_start: STIndex,
     pub tree_stack: Vec<Link>,
+    /// The upper halves of the links in the tree and the extension tables.
+    pub link_high: [Vec<u8>; 2],
     pub current_body: BTIndex,
     /// True for a table read from a symbol segment (it is never changed).
     pub pickled: bool,
@@ -317,7 +327,7 @@ impl Default for SymTab {
             main_ctx: CTX_NULL, source_file: String::new(), header: Vec::new(), fg_table: Vec::new(),
             lit_hash_vec: [LT_NULL; LIT_HV_LENGTH], lit_shash_vec: [ST_NULL; SLIT_HV_LENGTH],
             local_strings: false, strings_mark_bit: false, st_limit: 0, local_start: 0,
-            tree_stack: Vec::new(), current_body: BT_NULL, pickled: false,
+            tree_stack: Vec::new(), link_high: Default::default(), current_body: BT_NULL, pickled: false,
         }
     }
 }
@@ -674,8 +684,22 @@ fields!(alloc::TREE;
 
 impl SymTab {
     /// tb[node].son[n], n from 1.
-    #[inline] pub fn son(&self, node: TreeIndex, n: u32) -> Link { Link(self.word(alloc::TREE, node + 1 + n)) }
-    #[inline] pub fn set_son(&mut self, node: TreeIndex, n: u32, v: Link) { self.set_word(alloc::TREE, node + 1 + n, v.0) }
+    #[inline] pub fn son(&self, node: TreeIndex, n: u32) -> Link { self.link(alloc::TREE, node + 1 + n) }
+    #[inline] pub fn set_son(&mut self, node: TreeIndex, n: u32, v: Link) { self.set_link(alloc::TREE, node + 1 + n, v) }
+    /// A link in a table, and the upper half of it from beside the table
+    /// (0x80: the node at END_MARK's index).
+    fn link(&self, table: usize, i: u32) -> Link {
+        let w = self.word(table, i);
+        let high = self.link_high[(table == alloc::EXT) as usize].get(i as usize).copied().unwrap_or(0) as u32;
+        if high == 0 || w >> 14 != 0 { Link::from_word(w) } else { Link(w as u32 | (high & 0x7F) << 16) }
+    }
+    fn set_link(&mut self, table: usize, i: u32, v: Link) {
+        self.set_word(table, i, v.word());
+        let high = &mut self.link_high[(table == alloc::EXT) as usize];
+        let h = if v == END_MARK || v.tag() != 0 { 0 } else if v.0 == 0x3FFF { 0x80 } else { (v.0 >> 16) as u8 };
+        if high.len() <= i as usize { if h == 0 { return; } high.resize(i as usize + 1024, 0); }
+        high[i as usize] = h;
+    }
     pub fn tn_attr(&self, node: TreeIndex, attr: u32) -> bool {
         match attr { 1 => self.tn_attr1(node), 2 => self.tn_attr2(node), _ => self.tn_attr3(node) }
     }
@@ -737,8 +761,8 @@ fields!(alloc::EXT;
     ext_sei, set_ext_sei: 0, 2, 14;
 );
 impl SymTab {
-    pub fn ext_tree(&self, i: ExtIndex) -> Link { Link(self.word(alloc::EXT, i + 1)) }
-    pub fn set_ext_tree(&mut self, i: ExtIndex, t: Link) { self.set_word(alloc::EXT, i + 1, t.0) }
+    pub fn ext_tree(&self, i: ExtIndex) -> Link { self.link(alloc::EXT, i + 1) }
+    pub fn set_ext_tree(&mut self, i: ExtIndex, t: Link) { self.set_link(alloc::EXT, i + 1, t) }
 }
 
 // ---------------------------------------------------------------- STHeader

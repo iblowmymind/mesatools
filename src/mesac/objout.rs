@@ -685,8 +685,8 @@ mod tests {
         // links to its sons relocated; writing them again puts each node
         // where it was written.
         let mut map = std::collections::HashMap::new();
-        let reloc = |map: &std::collections::HashMap<u32, u32>, w: u16| match Link(w).kind() {
-            L::Subtree(i) if i != 0 && Link(w) != END_MARK => Link::subtree(map[&i]).0,
+        let reloc = |map: &std::collections::HashMap<u32, u32>, w: u16| match Link::from_word(w).kind() {
+            L::Subtree(i) if i != 0 && Link::from_word(w) != END_MARK => Link::subtree(map[&i]).word(),
             _ => w,
         };
         if h[sth::EXT as usize + 1] != 0 {
@@ -697,7 +697,7 @@ mod tests {
                 let w0 = tree[p];
                 let mut nw = SIZE_TREE_NODE as usize + (w0 & 7) as usize;
                 if ((w0 >> 7) & 0xFF) as u32 == nn::LIST && w0 & 7 == 0 {
-                    nw = SIZE_TREE_NODE as usize + 1 + tree[p + 2..].iter().position(|&w| w == END_MARK.0).unwrap();
+                    nw = SIZE_TREE_NODE as usize + 1 + tree[p + 2..].iter().position(|&w| w == END_MARK.word()).unwrap();
                 }
                 let q = c.own.a.get_chunk(nw as u32, alloc::TREE);
                 for k in 0..nw {

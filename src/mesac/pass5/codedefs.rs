@@ -19,6 +19,24 @@ macro_rules! cfields {
         )* }
     };
 }
+/// A 14-bit index. The shipped compiler took modules whose code table outgrows
+/// 14 bits (Script8 and ScriptGenericCopy of the archive), so the bits above
+/// them are kept beside the table.
+macro_rules! cindexes {
+    ($($get:ident, $set:ident : $w:expr, $b:expr;)*) => {
+        impl Compiler { $(
+            #[inline] pub fn $get(&self, i: u32) -> u32 {
+                self.own.rd(CODE, i + $w, $b, 14) | (self.p5.high.get((i + $w) as usize).copied().unwrap_or(0) as u32) << 14
+            }
+            #[inline] pub fn $set(&mut self, i: u32, v: u32) {
+                self.own.wr(CODE, i + $w, $b, 14, v);
+                let at = (i + $w) as usize;
+                if self.p5.high.len() <= at { self.p5.high.resize(at + 1024, 0); }
+                self.p5.high[at] = (v >> 14) as u8;
+            }
+        )* }
+    };
+}
 macro_rules! cflags {
     ($($get:ident, $set:ident : $w:expr, $b:expr, $n:expr;)*) => {
         impl Compiler { $(
@@ -46,6 +64,14 @@ pub const SIZE_VAR_ITEM: u32 = 14;
 pub const SIZE_CJ_ITEM: u32 = 2;
 
 // ---------------------------------------------------------------- CCItem
+cindexes!(
+    cc_blink, set_cc_blink: 1, 0;
+    cc_lei, set_cc_lei: 2, 2;
+    cc_jumplist, set_cc_jumplist: 3, 2;
+    cc_destlabel, set_cc_destlabel: 3, 2;
+    si_downlink, set_si_downlink: 1, 0;
+    cj_inst, set_cj_inst: 0, 0;
+);
 cflags!(
     cc_free, set_cc_free: 0, 0, 1;
     // code
@@ -67,15 +93,12 @@ cflags!(
 );
 cfields!(
     cc_flink, set_cc_flink: 0, 1, 15;
-    cc_blink, set_cc_blink: 1, 0, 14;
     cc_tag, set_cc_tag: 1, 14, 2;
     // code
     cc_inst, set_cc_inst: 2, 1, 8;
     cc_isize, set_cc_isize: 2, 9, 3;
     cc_fill, set_cc_fill: 2, 13, 3;
     // label: generating
-    cc_lei, set_cc_lei: 2, 2, 14;
-    cc_jumplist, set_cc_jumplist: 3, 2, 14;
     // label: binding / coding
     cc_lmin_pc, set_cc_lmin_pc: 2, 1, 15;
     cc_lmax_pc, set_cc_lmax_pc: 3, 0, 16;
@@ -85,7 +108,6 @@ cfields!(
     cc_jsize, set_cc_jsize: 2, 0, 3;
     cc_jtype, set_cc_jtype: 2, 3, 5;
     cc_jparam, set_cc_jparam: 2, 8, 8;
-    cc_destlabel, set_cc_destlabel: 3, 2, 14;
     // jump: generating
     cc_jei, set_cc_jei: 4, 1, 15;
     cc_thread, set_cc_thread: 5, 0, 16;
@@ -167,7 +189,6 @@ cflags!(
 );
 cfields!(
     si_uplink, set_si_uplink: 0, 1, 15;
-    si_downlink, set_si_downlink: 1, 0, 14;
     // mark 0, data 1
     si_tag, set_si_tag: 1, 14, 1;
     si_label, set_si_label: 2, 0, 16;
@@ -274,7 +295,6 @@ impl Compiler {
 
 // ---------------------------------------------------------------- CJItem (CrossJump)
 cfields!(
-    cj_inst, set_cj_inst: 0, 0, 14;
     // fallIn 0, jumpIn 1
     cj_tag, set_cj_tag: 0, 14, 2;
     // lc of fallIn, jc of jumpIn
