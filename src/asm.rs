@@ -6,7 +6,10 @@
 //! its pc, its bytes, its mnemonic and its operands, and hex lines for
 //! data.  It does not hold the module's links, entry vector, frame size or
 //! symbols, so `assemble` patches the code of an existing BCD instead of
-//! writing a new one.
+//! writing a new one.  That BCD is either given next to the listing, or
+//! rebuilt from the listing itself when `disassemble --full` wrote it: such
+//! a listing ends with the rest of the file, in `--=` lines (see
+//! `full_section`).
 //!
 //! Each line is put at the pc it is listed at; nothing is relocated.  The
 //! mnemonic and operands are what count: the raw byte column is only used
@@ -337,6 +340,187 @@ pub fn parse_listing(text: &str, file: &str, force_octal: bool) -> Result<Vec<Mo
     Ok(mods)
 }
 
+// ------------------------------------------------------------------ full listings
+
+/// The marker of a full listing's object file lines.  They are comments to
+/// anything else that reads listings.
+const OBJ: &str = "--=";
+const WORDS_PER_LINE: usize = 8;
+/// Runs of a word at least this long are written `word*count`.
+const MIN_RUN: usize = 8;
+
+/// CRC-32 (IEEE) of a file's bytes, to tell an unedited full listing.
+fn crc32(words: &[u16]) -> u32 {
+    let mut c = !0u32;
+    for b in to_bytes(words) {
+        c ^= b as u32;
+        for _ in 0..8 { c = if c & 1 != 0 { c >> 1 ^ 0xEDB8_8320 } else { c >> 1 }; }
+    }
+    !c
+}
+
+/// The BCD module each module listing belongs to: by name, and where several
+/// modules have the name, in order.
+fn match_modules(b: &Bcd, mods: &[ModuleListing]) -> Vec<Option<Module>> {
+    let bcd_mods: Vec<Module> = b.modules().into_iter().filter(|m| module_code(b, m).is_ok()).collect();
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    mods.iter().map(|ml| {
+        let k = seen.entry(&ml.name).or_insert(0);
+        *k += 1;
+        let named: Vec<&Module> = bcd_mods.iter().filter(|m| b.name(m.name) == ml.name).collect();
+        named.get(*k - 1).or(named.first()).map(|m| (*m).clone())
+    }).collect()
+}
+
+/// The byte offset in the BCD's file of a module's pc 0.
+fn code_start(b: &Bcd, m: &Module) -> Option<usize> {
+    let sg = b.segment(m.sgi)?;
+    if sg.file != FT_SELF || sg.base == 0 { return None; }
+    Some(((sg.base as usize - 1) * WORDS_PER_PAGE + m.code_offset as usize) * 2)
+}
+
+/// What starts at each word of a BCD's file, for the headings of `full_section`.
+fn regions(b: &Bcd) -> BTreeMap<usize, String> {
+    let mut r = BTreeMap::new();
+    for sg in b.segments() {
+        if sg.file != FT_SELF || sg.base == 0 { continue; }
+        let class = match sg.class { SegClass::Code => "code", SegClass::Symbols => "symbols", SegClass::AcMap => "ac map", SegClass::Other => "other" };
+        r.insert((sg.base as usize - 1) * WORDS_PER_PAGE, format!("segment {} ({class})", sg.off));
+    }
+    const NAMES: [&str; 16] = ["names", "configurations", "modules", "imports", "exports", "entry vectors", "segments", "files",
+        "spaces", "name table", "types", "type map", "frame packs", "links", "atoms", "atom pointers"];
+    for (t, name) in TABLES.iter().zip(NAMES) {
+        let (o, l) = b.table(*t);
+        if l != 0 { r.insert(o as usize, format!("table: {name}")); }
+    }
+    r.insert(0, "header".into());
+    r
+}
+
+/// The part `disassemble --full` adds to `listing`: every word of the BCD's
+/// file the listing's own lines don't give, so the listing alone rebuilds
+/// the BCD.  The first line gives the file's length and CRC; the others are
+/// `--= OFFSET: words`, all in hex, a repeated word as `word*count`, with
+/// `--= heading` lines between them.
+pub fn full_section(b: &Bcd, listing: &str) -> Result<String> {
+    let mods = parse_listing(listing, "listing", false)?;
+    let mut have = vec![false; b.file.len() * 2];
+    for (ml, m) in mods.iter().zip(match_modules(b, &mods)) {
+        let Some(start) = m.and_then(|m| code_start(b, &m)) else { continue };
+        for l in &ml.lines {
+            for (k, &v) in l.bytes.iter().enumerate() {
+                let at = start + l.pc + k;
+                if at < have.len() && byte_at(&b.file, at) == v { have[at] = true; }
+            }
+        }
+    }
+    let missing = |i: usize| !(have[2 * i] && have[2 * i + 1]);
+    let regions = regions(b);
+    let mut out = String::new();
+    let _ = writeln!(out, "-- The rest of the BCD: with it, `assemble` needs only this listing.");
+    let _ = writeln!(out, "{OBJ} object file: {} words, crc {:08x}", b.file.len(), crc32(&b.file));
+    let mut heading: Option<usize> = None;
+    let mut i = 0;
+    while i < b.file.len() {
+        if !missing(i) { i += 1; continue; }
+        let (&at, name) = regions.range(..=i).next_back().unwrap();
+        if heading != Some(at) {
+            let _ = writeln!(out, "{OBJ} {name}");
+            heading = Some(at);
+        }
+        let limit = regions.range(i + 1..).next().map_or(b.file.len(), |(&n, _)| n.min(b.file.len()));
+        let _ = write!(out, "{OBJ} {i:05x}:");
+        let mut tokens = 0;
+        while tokens < WORDS_PER_LINE && i < limit && missing(i) {
+            let v = b.file[i];
+            let run = (i..limit).take_while(|&j| missing(j) && b.file[j] == v).count();
+            if run >= MIN_RUN { let _ = write!(out, " {v:04x}*{run}"); i += run; }
+            else { let _ = write!(out, " {v:04x}"); i += 1; }
+            tokens += 1;
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// A BCD rebuilt from a full listing.
+pub struct Embedded {
+    pub bcd: Bcd,
+    crc: u32,
+}
+
+impl Embedded {
+    /// Whether `file` is, word for word, the BCD the listing was made from.
+    pub fn is_original(&self, file: &[u16]) -> bool { crc32(file) == self.crc }
+}
+
+/// Rebuild the BCD a full listing was made from (None for a plain listing).
+/// The code comes from the raw byte column where a line has one, so that
+/// `assemble_into` sees an edited instruction as a change to this BCD.
+pub fn embedded_bcd(text: &str, file: &str, octal: bool) -> Result<Option<Embedded>> {
+    let mut words: Vec<Option<u16>> = Vec::new();
+    let mut crc = None;
+    for (i, line) in text.lines().enumerate() {
+        let Some(rest) = line.trim().strip_prefix(OBJ) else { continue };
+        let rest = rest.trim();
+        let bad = |what: &str| anyhow::anyhow!("{file}:{}: {what}", i + 1);
+        if let Some(h) = rest.strip_prefix("object file:") {
+            if crc.is_some() { return Err(bad("a second object file")); }
+            let t: Vec<&str> = h.split_whitespace().collect();
+            let [n, "words,", "crc", c] = t[..] else { return Err(bad("bad object file line")) };
+            let n: usize = n.parse().map_err(|_| bad("bad object file length"))?;
+            // a BCD's segments start at a 16-bit page number and have at most 255 pages
+            if n > (0x10000 + 0x100) * WORDS_PER_PAGE { return Err(bad("the object file is too long for a BCD")); }
+            crc = Some(u32::from_str_radix(c, 16).map_err(|_| bad("bad object file crc"))?);
+            words = vec![None; n];
+            continue;
+        }
+        let Some((at, data)) = rest.split_once(':') else { continue };
+        let Ok(mut at) = usize::from_str_radix(at, 16) else { continue }; // a heading
+        if crc.is_none() { return Err(bad("object file words before the \"--= object file:\" line")); }
+        for t in data.split_whitespace() {
+            let (v, n) = t.split_once('*').unwrap_or((t, "1"));
+            let (Ok(v), Ok(n)) = (u16::from_str_radix(v, 16), n.parse::<usize>()) else { return Err(bad(&format!("bad word {t:?}"))) };
+            if n > words.len().saturating_sub(at) { return Err(bad("words past the end of the object file")); }
+            for w in &mut words[at..at + n] {
+                if w.replace(v).is_some() { return Err(bad(&format!("word {at:#x} is given twice"))); }
+                at += 1;
+            }
+        }
+    }
+    let Some(crc) = crc else { return Ok(None) };
+
+    // the tables are all in the object file lines; with them, find each module's code
+    let flat: Vec<u16> = words.iter().map(|w| w.unwrap_or(0)).collect();
+    let mut b = Bcd::parse(&flat).map_err(|e| anyhow::anyhow!("{file}: the object file lines: {e}"))?;
+    let mods = parse_listing(text, file, octal)?;
+    let mut bytes: Vec<Option<u8>> = words.iter().flat_map(|w| [w.map(|w| (w >> 8) as u8), w.map(|w| w as u8)]).collect();
+    let starts: Vec<Option<usize>> = match_modules(&b, &mods).iter().map(|m| m.as_ref().and_then(|m| code_start(&b, m))).collect();
+    let put = |bytes: &mut Vec<Option<u8>>, at: usize, data: &[u8]| {
+        for (k, &v) in data.iter().enumerate() {
+            if let Some(x) = bytes.get_mut(at + k) { x.get_or_insert(v); }
+        }
+    };
+    for (ml, start) in mods.iter().zip(&starts) {
+        let Some(start) = start else { continue };
+        for l in &ml.lines { if let Some(raw) = &l.raw { put(&mut bytes, start + l.pc, raw); } }
+    }
+    for (ml, start) in mods.iter().zip(&starts) {
+        let Some(start) = start else { continue };
+        for l in &ml.lines { put(&mut bytes, start + l.pc, &l.bytes); }
+    }
+    if let Some(hole) = bytes.iter().position(|x| x.is_none()) {
+        let n = bytes.iter().filter(|x| x.is_none()).count();
+        let near = mods.iter().zip(&starts).filter_map(|(ml, s)| s.filter(|&s| s <= hole).map(|s| (s, ml)))
+            .max_by_key(|x| x.0).map(|(s, ml)| format!(" (pc {:#x} of {})", hole - s, ml.name)).unwrap_or_default();
+        bail!("{file}: {n} byte{} missing from the listing, from byte {hole:#x}{near}: \
+            a line was deleted. Put it back, write NOOPs there, or give the original BCD", if n == 1 { " is" } else { "s are" });
+    }
+    let bytes: Vec<u8> = bytes.into_iter().flatten().collect();
+    b = Bcd::parse(&to_words(&bytes))?;
+    Ok(Some(Embedded { bcd: b, crc }))
+}
+
 // ------------------------------------------------------------------ assembling
 
 pub struct Options {
@@ -425,7 +609,8 @@ pub struct Assembled {
 /// Put the listing's code into a copy of `b`'s file.
 pub fn assemble_into(b: &Bcd, text: &str, listing_name: &str, opts: &Options) -> Result<Assembled> {
     let mods = parse_listing(text, listing_name, opts.octal)?;
-    let mods = selected(&mods, &opts.module)?;
+    let matched = match_modules(b, &mods);
+    let mods_sel = selected(&mods, &opts.module)?;
     let mut file = b.file.clone();
     let mut report = String::new();
     let bcd_mods = b.modules();
@@ -434,8 +619,10 @@ pub fn assemble_into(b: &Bcd, text: &str, listing_name: &str, opts: &Options) ->
     // code must not change the same byte differently
     let mut writes: BTreeMap<usize, (u8, String, usize)> = BTreeMap::new();
     let mut total = 0;
-    for ml in mods {
-        let Some(m) = bcd_mods.iter().find(|m| b.name(m.name) == ml.name)
+    for ml in mods_sel {
+        let own = mods.iter().position(|x| std::ptr::eq(x, ml)).and_then(|k| matched[k].as_ref());
+        let Some(m) = own
+            .or_else(|| bcd_mods.iter().find(|m| b.name(m.name) == ml.name))
             .or_else(|| bcd_mods.iter().find(|m| b.name(m.name).eq_ignore_ascii_case(&ml.name))) else {
             bail!("{listing_name}:{}: this BCD has no module {}", ml.lineno, ml.name);
         };
@@ -546,6 +733,13 @@ pub fn assemble_raw(b: Option<&Bcd>, text: &str, listing_name: &str, opts: &Opti
 
 // ------------------------------------------------------------------ archive test
 
+/// Assemble a full listing with no BCD at hand.
+fn rebuild(text: &str, name: &str) -> Result<Vec<u16>> {
+    let Some(e) = embedded_bcd(text, name, false)? else { bail!("{name} is not a full listing") };
+    if parse_listing(text, name, false)?.is_empty() { return Ok(e.bcd.file); }
+    Ok(assemble_into(&e.bcd, text, name, &Options { module: None, octal: false, force: false })?.file)
+}
+
 /// Disassemble every BCD under `dir` and assemble each listing back into
 /// its BCD (in decimal and in octal); the result must be the original file
 /// word for word.
@@ -565,11 +759,22 @@ pub fn archive_test(dir: &std::path::Path) -> Result<String> {
     files.sort();
     let (mut n_bcds, mut n_mods, mut n_packed, mut n_ok_bcds, mut n_insts) = (0, 0, 0, 0, 0usize);
     let (mut n_alone, mut n_alone_ok) = (0, 0);
+    let (mut n_full, mut n_full_ok) = (0, 0);
     let mut failures = String::new();
     for p in &files {
         let Ok(bytes) = std::fs::read(p) else { continue };
         let words = to_words(&bytes);
         let Ok(b) = Bcd::parse(&words) else { continue };
+        // a full listing alone rebuilds the whole BCD, code or not
+        for octal in [false, true] {
+            let Ok(text) = disasm::disassemble(&b, &[], &disasm::Options { octal, module: None }) else { break };
+            n_full += 1;
+            match full_section(&b, &text).and_then(|s| rebuild(&(text + &s), &p.display().to_string())) {
+                Ok(f) if f == words => n_full_ok += 1,
+                Ok(_) => { let _ = writeln!(failures, "{}: the full listing gives another BCD", p.display()); }
+                Err(e) => { let _ = writeln!(failures, "{}: the full listing: {e}", p.display()); }
+            }
+        }
         let with_code: Vec<Module> = b.modules().into_iter().filter(|m| module_code(&b, m).is_ok()).collect();
         if with_code.is_empty() { continue; }
         n_bcds += 1;
@@ -619,7 +824,8 @@ pub fn archive_test(dir: &std::path::Path) -> Result<String> {
     }
     Ok(format!("{failures}{n_ok_bcds} of {n_bcds} BCDs with code ({n_mods} modules, {n_packed} of them packaged, about {n_insts} instructions) \
         assemble back to the original word for word, in decimal and in octal\n\
-        {n_alone_ok} of {n_alone} unpackaged modules' code is rebuilt byte for byte from the listing alone\n"))
+        {n_alone_ok} of {n_alone} unpackaged modules' code is rebuilt byte for byte from the listing alone\n\
+        {n_full_ok} of {n_full} full listings (decimal and octal, of every BCD with modules) rebuild their BCD word for word, without it\n"))
 }
 
 #[cfg(test)]
@@ -727,6 +933,54 @@ mod tests {
         // an overlap
         let bad = format!("{text}\x20     9: LIB 1\n");
         assert!(assemble_raw(None, &bad, "t", &Options { module: None, octal: false, force: false }).is_err());
+    }
+
+    /// A BCD with symbols and strings, from our own compiler.
+    fn compiled() -> Bcd {
+        let src = b"Test: PROGRAM = BEGIN\r  x: INTEGER _ 3;\r  c: LONG CARDINAL _ 12345678;\r\
+            P: PROC [a: CARDINAL] RETURNS [CARDINAL] = {IF a = 7 THEN RETURN [99]; RETURN [a+1]};\rEND.\r";
+        let r = crate::mesac::compile(src, &crate::mesac::Options { source_name: "Test.mesa".into(), object_name: "Test.bcd".into(), ..Default::default() }).unwrap();
+        assert_eq!(r.errors, 0, "{}", r.log);
+        Bcd::parse(&to_words(&r.object.unwrap())).unwrap()
+    }
+
+    fn full(b: &Bcd, octal: bool) -> String {
+        let text = crate::disasm::disassemble(b, &[], &crate::disasm::Options { octal, module: None }).unwrap();
+        let s = full_section(b, &text).unwrap();
+        text + &s
+    }
+
+    #[test]
+    fn full_listing() {
+        let b = compiled();
+        for octal in [false, true] {
+            let text = full(&b, octal);
+            assert!(rebuild(&text, "t").unwrap() == b.file);
+            let e = embedded_bcd(&text, "t", false).unwrap().unwrap();
+            assert!(e.is_original(&e.bcd.file));
+        }
+        let text = full(&b, false);
+        // still a listing for its BCD
+        let o = Options { module: None, octal: false, force: false };
+        assert!(assemble_into(&b, &text, "t", &o).unwrap().file == b.file);
+        // an edited instruction changes that byte alone
+        let line = text.lines().find(|l| l.contains(" LIB ") && l.contains("63")).unwrap();
+        let edited = text.replacen(line, &line.replacen("99", "98", 1), 1);
+        let f = rebuild(&edited, "t").unwrap();
+        assert!(!embedded_bcd(&edited, "t", false).unwrap().unwrap().is_original(&f));
+        let (x, y) = (to_bytes(&b.file), to_bytes(&f));
+        let diff: Vec<(u8, u8)> = x.into_iter().zip(y).filter(|(p, q)| p != q).collect();
+        assert_eq!(diff, vec![(99, 98)]);
+        // a deleted line is missed, not made up
+        let err = rebuild(&text.replacen(&format!("{line}\n"), "", 1), "t").unwrap_err().to_string();
+        assert!(err.contains("missing from the listing") && err.contains("of Test"), "{err}");
+        // damaged object file lines
+        let last = text.lines().last().unwrap();
+        assert!(rebuild(&format!("{text}{last}\n"), "t").is_err());
+        assert!(rebuild(&text.replace("--= object file:", "--= object:"), "t").is_err());
+        // a plain listing has none
+        let plain = crate::disasm::disassemble(&b, &[], &crate::disasm::Options { octal: false, module: None }).unwrap();
+        assert!(embedded_bcd(&plain, "t", false).unwrap().is_none());
     }
 
     /// Round trip and an edit, on archive modules (skipped without the archive).

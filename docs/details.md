@@ -422,6 +422,7 @@ code reachable from the module's entries.
 - An instruction cut off by the end of the code is listed as data.
 - `--octal` listings say so in a `-- operands in octal` line, for `assemble`.
 - Checked against Xerox Lister `.cl` listings.
+- `--full` adds the rest of the BCD after the listing (see `assemble`).
 
 ## assemble
 
@@ -435,7 +436,27 @@ mesatools asm Foo.dis Foo.bcd -o FooPatched.bcd
 mesatools asm Foo.dis --raw -o Foo.bin     # the code bytes alone
 ```
 
-- A listing holds a module's code, but not its links, entry vector, frame
+A listing made with `--full` needs no BCD:
+
+```
+mesatools dis Foo.bcd Foo.dis --full
+mesatools asm Foo.dis -o FooRebuilt.bcd
+```
+
+- A full listing ends with `--=` lines that hold every word of the file the
+  listing itself doesn't give: the header, the tables, the symbols, and the
+  code the disassembler didn't list. They are comments to anything else that
+  reads listings. `--= object file: N words, crc X` comes first, then
+  `--= OFFSET: words` in hex (`word*count` for a repeated word) under
+  headings such as `--= table: links`. The words can be edited too.
+- `assemble` says whether the result is word for word the BCD the listing
+  was made from (by the crc) or an edited one. With no BCD to fill gaps
+  from, a deleted line is an error.
+- A plain listing can't be turned into a BCD without the original. It lacks
+  the interface version stamps, the module's flags and segments, exports and
+  symbols, and `assemble` stops rather than make them up.
+
+- A plain listing holds a module's code, but not its links, entry vector, frame
   size or symbols. So `assemble` writes a copy of the BCD with the new code
   in place. The copy keeps the BCD's version stamp, so its symbols still
   match.
@@ -458,7 +479,7 @@ mesatools asm Foo.dis --raw -o Foo.bin     # the code bytes alone
   `ESC123B` and `ESC123B/L`.
 - Data lines are hex bytes followed by their `|text|` column; a hand-written
   data line needs at least the `|`.
-- Bytes the listing leaves out keep the BCD's values. That covers the
+- When a BCD is given, bytes the listing leaves out keep its values. That covers the
   "bytes not reached" runs of packaged code and any line you delete.
 - Lines past the end of a module's code make the code longer (a patch
   area: jump there, do the work, jump back), up to the end of the module's
@@ -482,6 +503,8 @@ from its listing alone. On the archive (December 2026): all 2785 BCDs with
 code (13015 modules, 5170 of them packaged, about 15.8 million instruction
 lines) come back word for word, and all 7839 unpackaged modules (with a
 unique name in their BCD) are rebuilt byte for byte from the listing alone.
+All 4680 BCDs with modules, definitions included, also come back word for
+word from their `--full` listing alone, in decimal and in octal.
 
 ## tip and untip
 

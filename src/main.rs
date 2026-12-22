@@ -66,6 +66,10 @@ enum Cmd {
         /// Print operands in octal (as the Xerox Lister does)
         #[arg(long)]
         octal: bool,
+        /// Append the rest of the BCD (tables, links, symbols) in hex, so that `assemble` can
+        /// rebuild the .bcd from the listing alone
+        #[arg(long)]
+        full: bool,
     },
     /// Split a bound configuration BCD into its module BCDs plus the C/Mesa .config that binds them
     Unbind {
@@ -204,10 +208,11 @@ time and net/host from the processor ID. To reproduce an existing BCD byte for b
         #[arg(long, hide = true)]
         archive_test: bool,
     },
-    /// Assemble a disassembly listing (.dis) back into code: patch it into the BCD it was made from
+    /// Assemble a disassembly listing (.dis) back into a BCD
     #[command(long_about = "Assemble a disassembly listing (as `disassemble` writes it) back into PrincOps code.\n\n\
-The listing holds a module's code but not its links, entry vector, frame size or symbols, so the\n\
-code goes into a copy of the BCD the listing was made from, keeping its version stamp. Each line is\n\
+A listing made with `disassemble --full` holds the whole BCD and needs nothing else. A plain listing\n\
+holds a module's code but not its links, entry vector, frame size or symbols, so give the BCD it was\n\
+made from: the code goes into a copy of it, keeping its version stamp. Each line is\n\
 put at the pc it is listed at; nothing moves. The mnemonic and operands are what count (the raw\n\
 byte column only checks that the listing belongs to the BCD); a jump may give its target as\n\
 `-> 0x1a`, and a two-byte operand may be one word (`LIW 0x1234`). Data lines need their |text|\n\
@@ -217,7 +222,7 @@ make it longer, up to the end of its code segment.")]
     Assemble {
         /// The listing (.dis)
         listing: PathBuf,
-        /// The BCD the listing was made from
+        /// The BCD the listing was made from (not needed for a `disassemble --full` listing)
         bcd: Option<PathBuf>,
         /// The output (default: the listing's name with .bcd, or .bin with --raw; never the input BCD,
         /// which becomes NAME.assembled.bcd)
@@ -492,28 +497,47 @@ fn run_assemble(listing: PathBuf, bcd: Option<PathBuf>, output: Option<PathBuf>,
         octal: bool, force: bool) -> Result<()> {
     let text = std::fs::read_to_string(&listing).with_context(|| format!("reading {}", listing.display()))?;
     let name = listing.display().to_string();
-    let b = match &bcd { Some(p) => Some(bcd::Bcd::read(p)?), None => None };
+    // without a BCD, a full listing brings its own
+    let embedded = if bcd.is_none() { asm::embedded_bcd(&text, &name, octal)? } else { None };
+    let given = match &bcd { Some(p) => Some(bcd::Bcd::read(p)?), None => None };
+    let b = given.as_ref().or(embedded.as_ref().map(|e| &e.bcd));
     let opts = asm::Options { module, octal, force };
     if raw {
-        let (bytes, report) = asm::assemble_raw(b.as_ref(), &text, &name, &opts)?;
+        let (bytes, report) = asm::assemble_raw(b, &text, &name, &opts)?;
         let out = output.unwrap_or_else(|| listing.with_extension("bin"));
         std::fs::write(&out, &bytes).with_context(|| format!("writing {}", out.display()))?;
         print!("{report}");
         println!("{} bytes -> {}", bytes.len(), out.display());
         return Ok(());
     }
-    let (Some(b), Some(bcd)) = (b, bcd) else {
-        bail!("give the BCD {} was made from (or --raw for the code bytes alone)", listing.display());
+    let Some(b) = b else {
+        bail!("{name} is a plain listing: it holds the code, but not the links, imports and exports, entry vectors,\n\
+            version stamps or symbols a BCD needs. Either\n  \
+            - give the BCD it was made from: assemble {name} ORIGINAL.bcd\n  \
+            - list the BCD again with `disassemble --full`, whose listings assemble on their own\n  \
+            - or use --raw for the code bytes alone");
     };
     let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) { (Ok(x), Ok(y)) => x == y, _ => a == b };
     let out = output.unwrap_or_else(|| {
         let o = listing.with_extension("bcd");
-        if same(&o, &bcd) {
-            let stem = bcd.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            bcd.with_file_name(format!("{stem}.assembled.bcd"))
+        // never write over the original: the BCD given, or for a full listing one of its name
+        let original = match &bcd { Some(p) => same(&o, p), None => o.exists() };
+        if original {
+            let stem = o.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            o.with_file_name(format!("{stem}.assembled.bcd"))
         } else { o }
     });
-    let a = asm::assemble_into(&b, &text, &name, &opts)?;
+    if let Some(e) = &embedded {
+        // a BCD of definitions has no code to assemble
+        let (file, report) = if asm::parse_listing(&text, &name, octal)?.is_empty() { (e.bcd.file.clone(), String::new()) }
+            else { let a = asm::assemble_into(b, &text, &name, &opts)?; (a.file, a.report) };
+        std::fs::write(&out, words::to_bytes(&file)).with_context(|| format!("writing {}", out.display()))?;
+        print!("{report}");
+        println!("{} -> {}", if e.is_original(&file) { "word for word the BCD the listing was made from" }
+            else { "edited: differs from the BCD the listing was made from" }, out.display());
+        return Ok(());
+    }
+    let a = asm::assemble_into(b, &text, &name, &opts)?;
     std::fs::write(&out, words::to_bytes(&a.file)).with_context(|| format!("writing {}", out.display()))?;
     print!("{}", a.report);
     println!("{} byte{} changed -> {}", a.changed, if a.changed == 1 { "" } else { "s" }, out.display());
@@ -531,7 +555,7 @@ fn run(cmd: Cmd) -> Result<()> {
             print!("{}", info::describe(&b, verbose));
             Ok(())
         }
-        Cmd::Disassemble { bcd, output, symbols, module, octal } => {
+        Cmd::Disassemble { bcd, output, symbols, module, octal, full } => {
             let b = bcd::Bcd::read(&bcd)?;
             let mut syms = Vec::new();
             for s in &symbols {
@@ -541,7 +565,11 @@ fn run(cmd: Cmd) -> Result<()> {
                 syms.push(disasm::SymSource { name: s.display().to_string(), words, bcd });
             }
             let opts = disasm::Options { octal, module };
-            let text = disasm::disassemble(&b, &syms, &opts)?;
+            let mut text = disasm::disassemble(&b, &syms, &opts)?;
+            if full {
+                let rest = asm::full_section(&b, &text)?;
+                text.push_str(&rest);
+            }
             write_out(&output, &text)
         }
         Cmd::Unbind { bcd, output } => {
