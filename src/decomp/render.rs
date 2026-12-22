@@ -54,13 +54,15 @@ pub struct Ren<'c, 'a> {
     pub scopes: RefCell<Vec<Vec<Field>>>,
     pub results: RefCell<Vec<Field>>,
     pub consts: RefCell<BTreeMap<u32, (SEIndex, Ty, u32)>>,
+    /// Constants of procedures, which are declared with the module when used.
+    pub inner_consts: RefCell<HashMap<SEIndex, Vec<u16>>>,
 }
 
 fn paren(v: &V, p: u8) -> String { if v.p < p { format!("({})", v.s) } else { v.s.clone() } }
 
 impl<'c, 'a> Ren<'c, 'a> {
     pub fn new(cx: &'c Cx<'a>, s: &'a Sym<'a>) -> Self {
-        Ren { cx, s, catches: Default::default(), msg: Default::default(), trouble: Default::default(), names: Default::default(), declared: Default::default(), loop_vars: Default::default(), loop_tmps: Default::default(), inner: Cell::new(usize::MAX), ind: Cell::new(0), scopes: Default::default(), results: Default::default(), consts: Default::default() }
+        Ren { cx, s, catches: Default::default(), msg: Default::default(), trouble: Default::default(), names: Default::default(), declared: Default::default(), loop_vars: Default::default(), loop_tmps: Default::default(), inner: Cell::new(usize::MAX), ind: Cell::new(0), scopes: Default::default(), results: Default::default(), consts: Default::default(), inner_consts: Default::default() }
     }
     fn bad(&self, s: impl Into<String>) { let s = s.into(); let mut t = self.trouble.borrow_mut(); if !t.contains(&s) { t.push(s); } }
 
@@ -340,6 +342,9 @@ impl<'c, 'a> Ren<'c, 'a> {
             let base = *self.consts.borrow().range(..=wd).next_back().unwrap().0;
             let d: Vec<(X, u32)> = i.iter().map(|i| (i.clone(), 16)).collect();
             if let Some((sel, ty)) = self.cx.inside(t, (wd - base) as i64 * 16, n * 16, &d, want) {
+                if let Some(w) = self.inner_consts.borrow().get(&id) {
+                    if let Some(x) = self.const_words(t, w) { self.cx.ops.borrow_mut().insert(self.s.id(id), format!("{} = {x}", self.s.type_text(t))); }
+                }
                 if let Some(x) = self.place_text(&Place { root: Root::Var(id), sel, ty }) { return v(x, PRIM, ty); }
             }
         }

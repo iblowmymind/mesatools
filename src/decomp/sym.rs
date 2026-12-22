@@ -64,6 +64,32 @@ impl<'a> Sym<'a> {
     fn se_ok(&self, t: SEIndex) -> bool { t != 0 && t + 1 < self.st.a.top[alloc::SE] }
     fn ctx_ok(&self, c: CTXIndex) -> bool { c != 0 && c < self.st.a.top[alloc::CTX] }
 
+    /// The words of a constant record or array that the symbols keep.
+    pub fn const_lit(&self, id: SEIndex) -> Option<Vec<u16>> {
+        let st = self.st;
+        if !st.id_extended(id) { return None; }
+        let (k, mut t) = st.find_extension(id);
+        if k != ext_type::VALUE { return None; }
+        for _ in 0..8 {
+            match t.kind() {
+                L::Lit(i) => return Some(st.lit_words(i)).filter(|w| w.len() as u32 == self.words(st.id_type(id))),
+                L::Subtree(n) if n != 0 && matches!(st.tn_name(n), nn::MWCONST | nn::CAST) => t = st.son(n, 1),
+                _ => return None,
+            }
+        }
+        None
+    }
+    /// Every constant with words in the code, the module's own or another's.
+    pub fn const_tables(&self) -> Vec<(SEIndex, Vec<u16>)> {
+        let mut v = vec![];
+        let mut c = crate::mesac::symtab::SIZE_CTX_NIL;
+        while self.ctx_ok(c) {
+            for id in self.ids(c) { if self.st.id_constant(id) && !self.id(id).is_empty() { if let Some(w) = self.const_lit(id) { if w.len() > 1 { v.push((id, w)); } } } }
+            c += self.st.ctx_size(c).max(1);
+        }
+        v
+    }
+
     pub fn ids(&self, ctx: CTXIndex) -> Vec<SEIndex> {
         let mut v = Vec::new();
         if !self.ctx_ok(ctx) { return v; }

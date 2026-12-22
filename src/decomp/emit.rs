@@ -442,7 +442,15 @@ impl<'c, 'a> M<'c, 'a> {
         let root = lift::bodies(s).first().copied().unwrap_or(lift::NO_BODY);
         let ids = s.ids(s.outer_ctx());
         // constant tables, for references to the code
-        for &id in &ids { self.const_table(id); }
+        let code: Vec<u16> = (0..self.u.code.len() / 2).filter_map(|w| lift::word(&self.u.code, w)).collect();
+        for (id, w) in s.const_tables() {
+            let mine = ids.contains(&id) || st.ctx_tag(st.id_ctx(id)) == crate::mesac::symtab::ctx_tag::INCLUDED;
+            for (k, _) in code.windows(w.len()).enumerate().filter(|(_, c)| *c == w) {
+                let mut m = self.r.consts.borrow_mut();
+                if mine || !m.contains_key(&(k as u32)) { m.insert(k as u32, (id, st.id_type(id), w.len() as u32)); }
+            }
+            if !mine { self.r.inner_consts.borrow_mut().insert(id, w); }
+        }
         let mut items: Vec<(SEIndex, Vec<String>)> = vec![];
         let entry: HashMap<SEIndex, u32> = self.cx.procs.iter().map(|(&e, &i)| (i, e)).collect();
         // the main body first: its first assignments belong to the declarations
@@ -550,8 +558,6 @@ impl<'c, 'a> M<'c, 'a> {
         Ok((out, inits))
     }
 
-    fn const_table(&self, _id: SEIndex) {}
-
     fn constant(&self, id: SEIndex, name: &str, public: &str) -> Vec<String> {
         let s = self.s;
         let st = s.st;
@@ -566,7 +572,7 @@ impl<'c, 'a> M<'c, 'a> {
             };
         }
         if s.tag(t) == tc::DEFINITION { return vec![]; }
-        let val = if st.id_extended(id) {
+        let val = if let Some(w) = s.const_lit(id) { self.r.const_words(t, &w) } else if st.id_extended(id) {
             let (k, x) = st.find_extension(id);
             if k == ext_type::VALUE { s.tree_text(x, t, 0).filter(|x| !x.is_empty()) } else { None }
         } else if s.words(t) == 1 { Some(self.r.const_words(t, &[st.id_value(id) as u16]).unwrap_or_else(|| s.const_text(t, st.id_value(id) as u16))) } else { None };
