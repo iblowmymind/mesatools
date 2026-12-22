@@ -874,7 +874,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                     ty = ct;
                 }
                 Sel::Variant(c) => {
-                    let known = self.cx.variants.borrow().iter().rev().find(|v| v.0 == t && v.2 == *c).map(|v| v.1.clone());
+                    let known = self.cx.variants.borrow().iter().rev().find(|v| v.0 == t && v.2 == *c && !v.1.is_empty()).map(|v| v.1.clone());
                     if let Some(n) = known { t = n; }
                     else if s.st.id_info(*c) != 0 && s.under(ty) == s.under(*c) {}
                     else {
@@ -1448,16 +1448,12 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
             A::Catch(..) => vec![],
             A::S(_, s) => self.simple(s).into_iter().map(|t| format!("{pad}{t};")).collect(),
             A::If(c, a, b) => {
-                let c = self.expr(c, T_BOOL);
-                if b.is_empty() { return self.hang(format!("IF {c} THEN"), a, ind, last, ";"); }
-                // a dangling ELSE
-                let open = matches!(a.last(), Some(A::If(..)));
-                let mut v = if open { let mut v = vec![format!("{pad}IF {c} THEN {{")]; v.extend(self.block(a, ind + 1, last)); v.push(format!("{pad}  }}")); v } else { self.hang(format!("IF {c} THEN"), a, ind, last, "") };
-                if let [A::If(..)] = &b[..] {
-                    let w = self.stmt(&b[0], ind, last);
-                    v.push(format!("{pad}ELSE {}", w[0].trim_start()));
-                    v.extend(w.into_iter().skip(1));
-                } else { v.extend(self.hang("ELSE".into(), b, ind, last, ";")); }
+                // a test of a variant record's tag
+                if let E::Bin { op: Op::Eq, a: on, b: k, w: 1, .. } = &**c { if let E::K(_) = &**k { if let Some(v) = self.with(on, &[(vec![k.clone()], a.clone())], b, ind, last) { return v; } } }
+                let n = self.cx.variants.borrow().len();
+                self.told(c);
+                let v = self.if_text(c, a, b, ind, last);
+                self.cx.variants.borrow_mut().truncate(n);
                 v
             }
             A::Loop(id, h, b) => {
@@ -1706,8 +1702,18 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
         }
     }
 
-    /// `WITH x SELECT FROM` for a SELECT on a variant record's tag.
-    fn with(&self, on: &X, arms: &[(Vec<X>, Vec<A>)], other: &[A], ind: usize, last: bool) -> Option<Vec<String>> {
+    /// What a condition says of variant records' tags, for what depends on it.
+    fn told(&self, c: &X) {
+        match &**c {
+            E::AndIf(a, b) => { self.told(a); self.told(b); }
+            E::Bin { op: Op::Eq, a: on, b: k, w: 1, .. } => if let (E::K(k), Some((un, base))) = (&**k, self.tag_of(on)) {
+                if let Some(c) = self.s.case_for(un, *k as u32) { self.cx.variants.borrow_mut().push((base, String::new(), c)); }
+            },
+            _ => {}
+        }
+    }
+    /// The variant part of a record and the record's text, where an expression is a tag.
+    fn tag_of(&self, on: &X) -> Option<(Ty, String)> {
         let s = self.s;
         let mut p = self.cx.place(on, 0)?;
         let Some(Sel::Field(tag)) = p.sel.pop() else { return None };
@@ -1716,6 +1722,27 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
         if s.id(s.st.union_tag_sei(un)) != tag { return None; }
         // worth it when an arm uses the variant
         let base = if p.sel.is_empty() { match &p.root { Root::Ptr(x) => self.at(x, 0, PRIM), _ => self.place_text(&p)? } } else { self.place_text(&p)? };
+        Some((un, base))
+    }
+    fn if_text(&self, c: &X, a: &[A], b: &[A], ind: usize, last: bool) -> Vec<String> {
+        let pad = "  ".repeat(ind);
+        let c = self.expr(c, T_BOOL);
+        if b.is_empty() { return self.hang(format!("IF {c} THEN"), a, ind, last, ";"); }
+        // a dangling ELSE
+        let open = matches!(a.last(), Some(A::If(..)));
+        let mut v = if open { let mut v = vec![format!("{pad}IF {c} THEN {{")]; v.extend(self.block(a, ind + 1, last)); v.push(format!("{pad}  }}")); v } else { self.hang(format!("IF {c} THEN"), a, ind, last, "") };
+        if let [A::If(..)] = &b[..] {
+            let w = self.stmt(&b[0], ind, last);
+            v.push(format!("{pad}ELSE {}", w[0].trim_start()));
+            v.extend(w.into_iter().skip(1));
+        } else { v.extend(self.hang("ELSE".into(), b, ind, last, ";")); }
+        v
+    }
+
+    /// `WITH x SELECT FROM` for a SELECT on a variant record's tag.
+    fn with(&self, on: &X, arms: &[(Vec<X>, Vec<A>)], other: &[A], ind: usize, last: bool) -> Option<Vec<String>> {
+        let s = self.s;
+        let (un, base) = self.tag_of(on)?;
         let pad = "  ".repeat(ind);
         let mut v = vec![];
         let mut k = 0;
