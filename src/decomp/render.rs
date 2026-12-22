@@ -847,6 +847,12 @@ impl<'c, 'a> Ren<'c, 'a> {
             E::Mem { p, off, .. } => {
                 let l = p.words() == 2;
                 let b = self.val(p, 0);
+                // a field that far into a record, so that the code is the same
+                if *off > 0 && off + n < 4096 && (bits.is_some() || tty == 0 || tty == T_UNSPEC || s.bits(tty) >= 16) {
+                    let name: String = target.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(|w| { let mut c = w.chars(); let h = c.next().unwrap(); let t: String = c.collect(); format!("{}{}", h.to_uppercase(), if t.chars().all(|c| c.is_uppercase()) { t.to_lowercase() } else { t }) }).collect();
+                    let t = self.type_op(&format!("At{off}{name}"), format!("RECORD [a: ARRAY [0..{off}) OF CARDINAL, f: {target}]"));
+                    return v(format!("LOOPHOLE[{}, {}POINTER TO {t}].f{}", b.s, if l { "LONG " } else { "" }, if bits.is_some() { ".f" } else { "" }), PRIM, tty);
+                }
                 let b = if *off == 0 { b.s } else if b.ty != 0 && s.referent(b.ty).is_some() { format!("{} + {off}", paren(&b, ADD)) } else { format!("LOOPHOLE[{}, {}CARDINAL] + {off}", b.s, if l { "LONG " } else { "" }) };
                 v(format!("LOOPHOLE[{b}, {}POINTER TO {target}]{tail}", if l { "LONG " } else { "" }), PRIM, tty)
             }
