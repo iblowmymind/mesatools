@@ -395,6 +395,10 @@ impl<'a> Cx<'a> {
         let mut all = Vec::new();
         self.find(t, at, bits, d, &mut vec![], &mut all, 0);
         let s = self.s()?;
+        // the variant that the arm of a SELECT around it is for
+        let known = |c: &(Vec<Sel>, Ty)| c.0.iter().filter(|k| matches!(k, Sel::Variant(c) if self.variants.borrow().iter().any(|v| v.2 == *c))).count();
+        let most = all.iter().map(known).max().unwrap_or(0);
+        if most > 0 { all.retain(|c| known(c) == most); }
         if want != 0 {
             if let Some(i) = all.iter().position(|c| c.1 == want || s.same(c.1, want)) { return Some(all.swap_remove(i)); }
             if let Some(i) = all.iter().position(|c| s.assignable(want, c.1)) { return Some(all.swap_remove(i)); }
@@ -472,7 +476,10 @@ impl<'a> Cx<'a> {
             let a = crate::mesac::symops::BitAddress::from_unspec(s.st.id_value(tag));
             if (a.wd * 16 + a.bd) as i64 == at && s.st.id_info(tag) == bits { path.push(Sel::Field(s.id(tag))); out.push((path.clone(), s.st.id_type(tag))); path.pop(); return; }
         }
-        for c in s.ids(s.st.union_case_ctx(un)) {
+        // (the variant that a SELECT is about first: there is a limit to how many we try)
+        let mut cases = s.ids(s.st.union_case_ctx(un));
+        cases.sort_by_key(|c| !self.variants.borrow().iter().any(|v| v.2 == *c));
+        for c in cases {
             let r = s.under(c);
             if r == 0 || s.st.cons_tag(r) != tc::RECORD { continue; }
             path.push(Sel::Variant(c));

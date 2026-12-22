@@ -681,6 +681,22 @@ impl<'a> Sym<'a> {
     }
     fn enum_ctx(&self, t: Ty) -> Option<CTXIndex> { let r = self.range_root(t); (r != 0 && self.st.cons_tag(r) == tc::ENUMERATED).then(|| self.st.enum_value_ctx(r)) }
 
+    /// The name of an enumeration's value, from the interface it is in.
+    fn far_name(&self, t: Ty, v: u16) -> Option<String> {
+        let mut t = t;
+        for _ in 0..8 {
+            if t == 0 { return None; }
+            if self.st.se_is_cons(t) { if self.st.cons_tag(t) != tc::SUBRANGE { return None; } t = self.st.sub_range_type(t); continue; }
+            if let Some(Some(n)) = self.abroad(t, |s, i| {
+                let r = s.range_root(i);
+                if r == 0 || s.st.cons_tag(r) != tc::ENUMERATED { return None; }
+                s.ids(s.st.enum_value_ctx(r)).into_iter().find(|&k| s.st.id_value(k) == v as u32).map(|k| s.id(k)).filter(|n| !n.is_empty())
+            }) { return Some(n); }
+            t = self.st.id_info(t);
+        }
+        None
+    }
+
     /// A one word constant where a `t` is expected.
     pub fn const_text(&self, t: Ty, v: u16) -> String {
         let r = self.range_root(t);
@@ -691,7 +707,8 @@ impl<'a> Sym<'a> {
                 if self.is_bool(r) && v < 2 { return if v == 0 { "FALSE" } else { "TRUE" }.into(); }
                 match self.ids(self.st.enum_value_ctx(r)).into_iter().find(|&s| self.st.id_value(s) == v as u32) {
                     Some(s) if !self.id(s).is_empty() => self.id(s),
-                    _ => format!("LOOPHOLE[{}, {}]", num(v), self.type_text(t)),
+                    // only the names that a module uses are in its symbols
+                    _ => self.far_name(t, v).unwrap_or_else(|| format!("LOOPHOLE[{}, {}]", num(v), self.type_text(t))),
                 }
             }
             tc::BASIC if self.st.basic_code(r) == CODE_CHAR => char_text(v),
