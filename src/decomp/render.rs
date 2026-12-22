@@ -297,6 +297,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             E::Cond { c, a, b, .. } => {
                 let t = if want != 0 { want } else { self.cx.ty(e) };
                 if let Some(m) = self.least(c, a, b, want) { return m; }
+                if let Some(k) = super::tree::case(e) { return self.val(&k, want); }
                 V { s: format!("IF {} THEN {} ELSE {}", self.expr(c, T_BOOL), self.way(a, t), self.way(b, t)), p: ANY, ty: t, addr: None, fits: want != 0 }
             }
             E::Case { on, arms, other, .. } => {

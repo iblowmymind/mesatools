@@ -749,6 +749,27 @@ pub fn picks(c: &X) -> Option<(X, Vec<X>)> {
 }
 fn kept(c: &X) -> bool { match &**c { E::Bin { num: Num::Again, .. } => true, E::AndIf(p, _) | E::OrIf(p, _) => kept(p), _ => false } }
 
+/// `IF x = 1 THEN a ELSE IF x = 2 THEN b ELSE c` that tests one value on the
+/// stack, as a SELECT.
+pub fn case(e: &E) -> Option<E> {
+    fn way(e: &E) -> Option<(X, Vec<X>, &X, &X, bool)> {
+        let E::Cond { c, a, b, .. } = e else { return None };
+        if let Some((v, ks)) = tests(c) { return Some((v, ks, a, b, kept(c))); }
+        let n = not(c);
+        tests(&n).map(|(v, ks)| (v, ks, b, a, kept(&n)))
+    }
+    let E::Cond { n, .. } = e else { return None };
+    let (on, ks, a, mut rest, _) = way(e)?;
+    let mut arms = vec![(ks, a.clone())];
+    while let Some((v, ks, a, b, true)) = way(rest) {
+        if v != on { break; }
+        arms.push((ks, a.clone()));
+        rest = b;
+    }
+    if arms.len() < 2 { return None; }
+    Some(E::Case { on: Some(on), arms, other: rest.clone(), n: *n })
+}
+
 /// `b ← x; a ← x` as `a ← b ← x`, where the code keeps x on the stack.
 pub fn chains(cx: &Cx, v: &mut Vec<A>) {
     fn has(v: &X, d: &X, e: &X) -> bool { if d == e || v == e { return true; } if let E::Set(d, v) = &**v { has(v, d, e) } else { false } }
