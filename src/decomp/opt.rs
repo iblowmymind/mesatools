@@ -731,6 +731,18 @@ fn pairs(cx: &Cx, p: &mut Proc) -> bool {
             let j = match (&**d1, &**d2) {
                 (E::Sub { e: a, off: o1, n: n1 }, E::Sub { e: c, off: o2, n: n2 }) if a == c && matches!(&**a, E::Tmp { .. }) => if o1 + n1 == *o2 { Some((false, sub_e(a.clone(), *o1, n1 + n2))) } else if o2 + n2 == *o1 { Some((true, sub_e(a.clone(), *o2, n1 + n2))) } else { None },
                 (E::Loc { lvl, wd, n, v }, E::Loc { lvl: l2, wd: w2, n: m, v: q }) if lvl == l2 && v == q && *v != 0 => if wd + n == *w2 { Some((false, E::Loc { lvl: *lvl, wd: *wd, n: n + m, v: *v })) } else if w2 + m == *wd { Some((true, E::Loc { lvl: *lvl, wd: *w2, n: n + m, v: *v })) } else { None },
+                // a descriptor stored in two pieces
+                (E::Glo { wd, n }, E::Glo { wd: w2, n: m }) if w2 + m == *wd && m + n == 3 => {
+                    let v = cat_e(vec![v2.clone(), v1.clone()]);
+                    let whole = cx.globals.iter().any(|g| g.bit == w2 * 16 && g.bits == 48 && cx.sym.is_some_and(|s| s.descriptor(g.ty).is_some()));
+                    if whole && matches!(&v, E::Cat(p) if p.len() == 2 && p[0].words() == 2) && !clash(&b.s[k].1, v2) {
+                        b.s[k].1 = S::Set(x(E::Glo { wd: *w2, n: 3 }), x(v));
+                        b.s.remove(k + 1);
+                        ch = true;
+                        continue;
+                    }
+                    None
+                }
                 _ => None,
             };
             let Some((rev, d)) = j else { k += 1; continue };
@@ -1010,10 +1022,17 @@ fn split(cx: &Cx, p: &mut Proc) {
         for k in 0..p.b[i].s.len() {
             let S::Set(t, c) = p.b[i].s[k].1.clone() else { continue };
             let (E::Tmp { id, n }, E::Call(call)) = (&*t, &*c) else { continue };
-            if *n < 2 || d.get(id) != Some(&1) { continue; }
-            let Some(ty) = xfer(cx, call) else { continue };
-            let Some(fs) = s.args(ty, true) else { continue };
-            if fs.len() < 2 || fs.iter().map(|f| s.words(f.ty)).sum::<u32>() != *n { continue; }
+            if *n < 2 { continue; }
+            let results = |call: &Call| -> Option<Vec<super::sym::Field>> {
+                let fs = s.args(xfer(cx, call)?, true)?;
+                (fs.len() > 1 && fs.iter().map(|f| s.words(f.ty)).sum::<u32>() == *n).then_some(fs)
+            };
+            let Some(fs) = results(call) else { continue };
+            // every call that sets it has results of the same sizes
+            let sizes = |fs: &[super::sym::Field]| fs.iter().map(|f| s.words(f.ty)).collect::<Vec<_>>();
+            let mut sets: Vec<(usize, usize)> = vec![];
+            for (i, b) in p.b.iter().enumerate() { for (k, (_, st)) in b.s.iter().enumerate() { if let S::Set(u, c) = st { if *u == t { if let E::Call(c) = &**c { if results(c).is_some_and(|f| sizes(&f) == sizes(&fs)) { sets.push((i, k)); } } } } } }
+            if d.get(id) != Some(&(sets.len() as u32)) { continue; }
             let parts: Vec<(u32, u32, X)> = fs.iter().map(|f| { let w = s.words(f.ty); (f.bit / 16, w, cx.new_tmp(w, f.ty)) }).collect();
             let id = *id;
             fn go(e: &X, id: u32, parts: &[(u32, u32, X)]) -> X {
@@ -1026,7 +1045,10 @@ fn split(cx: &Cx, p: &mut Proc) {
                 x(e.map(&mut |k| go(k, id, parts)))
             }
             for b in p.b.iter_mut() { for (_, s) in b.s.iter_mut() { if s.uses(id) > 0 { *s = s.map(&mut |e| go(e, id, &parts)); } } b.t = b.t.map(&mut |e| go(e, id, &parts)); }
-            p.b[i].s[k].1 = S::Extract(parts.into_iter().map(|q| (Some(q.2), q.0, q.1)).collect(), c);
+            for (i, k) in sets {
+                let S::Set(_, c) = p.b[i].s[k].1.clone() else { continue };
+                p.b[i].s[k].1 = S::Extract(parts.iter().map(|q| (Some(q.2.clone()), q.0, q.1)).collect(), c);
+            }
         }
     }
     // the first of several results without names

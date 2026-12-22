@@ -422,6 +422,21 @@ fn swap(v: &mut [A], w: &A, to: &A, deep: bool) {
     }
 }
 
+/// GO TO `to` in place of every RETURN; whether there were any.
+pub fn no_returns(v: &mut [A], to: usize) -> bool {
+    let mut any = false;
+    for a in v {
+        match a {
+            A::Ret(..) => { *a = A::Goto(to); any = true; }
+            A::If(_, a, b) | A::Block(_, a, b) => { any |= no_returns(a, to); any |= no_returns(b, to); }
+            A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) => any |= no_returns(b, to),
+            A::Select(_, arms, d) => { for a in arms { any |= no_returns(&mut a.1, to); } any |= no_returns(d, to); }
+            _ => {}
+        }
+    }
+    any
+}
+
 fn short(v: &[A]) -> bool { v.len() == 1 && matches!(v[0], A::Goto(_) | A::Exit(_) | A::Next(_) | A::Ret(..) | A::Never | A::Reject) }
 
 fn size(v: &[A]) -> usize { v.iter().map(|a| 1 + match a { A::If(_, a, b) | A::Block(_, a, b) => size(a) + size(b), A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => size(b), A::Select(_, arms, d) => arms.iter().map(|a| size(&a.1)).sum::<usize>() + size(d), _ => 0 }).sum() }

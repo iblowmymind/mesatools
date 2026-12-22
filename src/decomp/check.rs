@@ -167,7 +167,10 @@ pub fn run(target: &Path) -> Result<String> {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(f) = files.get(i) else { break };
+                    let log = std::env::var_os("DECOMP_LOG").is_some();
+                    if log { eprintln!("start {i} {}", f.display()); }
                     let r = one(index, f, &work, show);
+                    if log { eprintln!("done {i}"); }
                     all.lock().unwrap().push((i, r));
                 }
             });

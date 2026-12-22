@@ -414,6 +414,21 @@ impl<'c, 'a> M<'c, 'a> {
         out.extend(nested);
         let mut enable = None;
         let rest: Vec<A> = match &rest[..] { [A::Enable(k, b)] => { enable = Some(*k); b.to_vec() } [A::Enable(k, b), r @ A::Ret(..)] => { enable = Some(*k); let mut b = b.clone(); b.push(r.clone()); b } r => r.to_vec() };
+        // an ENABLE of the whole procedure is outside its declarations
+        if let Some(k) = enable {
+            let c = self.r.enable_text(k, ind);
+            let mut word = String::new();
+            let mut words: HashSet<String> = HashSet::new();
+            for ch in c.chars().chain(" ".chars()) { if ch.is_alphanumeric() { word.push(ch); } else if !word.is_empty() { words.insert(std::mem::take(&mut word)); } }
+            if out.iter().any(|l| l.strip_prefix(&pad).filter(|l| !l.starts_with(' ')).and_then(|l| l.split_once(':')).is_some_and(|(n, _)| n.split(", ").any(|n| words.contains(n)))) {
+                out.push(format!("{pad}BEGIN ENABLE {c};"));
+                out.extend(self.r.block(&rest, ind, true));
+                out.push(format!("{pad}END;"));
+                let bad = self.r.trouble.borrow().clone();
+                if !bad.is_empty() { bail!("{}", bad.join("; ")) }
+                return Ok((out, p.entry_lock.is_some()));
+            }
+        }
         let body = if enable.is_none() { self.r.body(&rest, ind) } else { self.r.block(&rest, ind, true) };
         if let Some(k) = enable { let c = self.r.enable_text(k, ind); out.insert(0, format!("{pad}ENABLE {c};")); }
         out.extend(body);
@@ -671,7 +686,11 @@ impl<'c, 'a> M<'c, 'a> {
         let mut sorted = vars.to_vec();
         sorted.sort_by_key(|f| s.ids(s.outer_ctx()).iter().position(|&i| i == f.sei));
         let (inits, n) = self.r.first_values(&sorted, &t);
-        let rest = &t[n..];
+        let mut rest = t.split_off(n);
+        // a module's own code can't RETURN: it goes to its end
+        if matches!(rest.last(), Some(A::Ret(..))) { rest.pop(); }
+        if tree::no_returns(&mut rest, p.b.len()) { rest = vec![A::Block(p.b.len(), rest, vec![])]; }
+        let rest = &rest[..];
         let mut out = vec![];
         out.extend(s.group(tmps(&outside(rest)).keys().filter(|id| !self.r.loop_tmps.borrow().contains(id)).map(|&id| (self.r.tmp(id), self.r.tmp_type(id))).collect()).into_iter().map(|d| format!("  {d};")));
         out.extend(self.r.block(rest, 1, true));

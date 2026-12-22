@@ -323,7 +323,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 let pad = if w.len() == 1 && whole < 16 { 16 - whole } else { 0 };
                 let mut out = vec![];
                 if fs.iter().any(|f| s.tag(f.ty) == tc::UNION) { return if pad == 0 && w.len() as u32 == s.words(t) { self.with_variant(t, &|off, n| Some(x(cat_e(w.get(off as usize..(off + n) as usize)?.iter().map(|&k| x(E::K(k))).collect())))) } else { None }; }
-                for f in &fs { if matches!(s.tag(f.ty), tc::SEQUENCE) { return None; } out.push(self.const_bits(f.ty, w, f.bit + pad, f.bits)?); }
+                for f in &fs { if matches!(s.tag(f.ty), tc::SEQUENCE) { return None; } s.share(f.sei); out.push(self.const_bits(f.ty, w, f.bit + pad, f.bits)?); }
                 Some(format!("[{}]", out.join(", ")))
             }
             tc::ARRAY => {
@@ -331,8 +331,10 @@ impl<'c, 'a> Ren<'c, 'a> {
                 let c = s.st.arr_component_type(u);
                 let eb = s.st.bits_per_element(c, s.st.arr_packed(u));
                 if n == 0 || eb == 0 || n > 4096 { return None; }
+                // a short array is at the right of its word
+                let pad = if w.len() == 1 && n * eb < 16 { 16 - n * eb } else { 0 };
                 let mut out = vec![];
-                for i in 0..n { out.push(self.const_bits(c, w, i * eb, eb)?); }
+                for i in 0..n { out.push(self.const_bits(c, w, i * eb + pad, eb)?); }
                 if n > 1 && out.iter().all(|x| *x == out[0]) { return Some(format!("ALL[{}]", out[0])); }
                 Some(format!("[{}]", out.join(", ")))
             }
@@ -559,7 +561,8 @@ impl<'c, 'a> Ren<'c, 'a> {
                 let mut y = self.val(x, 0);
                 if s.tag(y.ty) == tc::RECORD { y = self.as_int(x, false, ANY); }
                 let t = y.ty;
-                let r = format!("{} IN [{}..{}{close}", paren(&y, REL + 1), self.expr(&lo, t), self.expr(&hi, t));
+                let (lo, hi) = if s.is_num(t) && !matches!(&*hi, E::K(_)) { let g = s.is_signed(t); (self.as_int(&lo, g, ANY).s, self.as_int(&hi, g, ANY).s) } else { (self.expr(&lo, t), self.expr(&hi, t)) };
+                let r = format!("{} IN [{lo}..{hi}{close}", paren(&y, REL + 1));
                 if neg { fit(format!("NOT {r}"), NOT, T_BOOL) } else { fit(r, REL, T_BOOL) }
             };
             if let E::Bin { op: o, a: x0, b: lo, w: 1, .. } = &**a {
@@ -845,6 +848,14 @@ impl<'c, 'a> Ren<'c, 'a> {
             }
             _ => {
                 let x = self.storage(d, 0);
+                // storage a READONLY pointer goes to
+                {
+                    let (inner, bits) = match d { E::Bits { e, pos, size } => (&**e, Some((*pos, *size))), e => (e, None) };
+                    if let E::Mem { p, .. } = inner {
+                        let ro = p.any(&mut |e| self.s.read_only(self.cx.ty(e)) && matches!(e, E::Loc { .. } | E::Glo { .. } | E::Tmp { .. } | E::Mem { .. }));
+                        if ro { let y = self.raw(inner, bits, 0); return (y.s, y.ty); }
+                    }
+                }
                 // nor can the tag of a variant record
                 if let Some(mut p) = self.cx.place(d, 0) { if let Some(Sel::Field(n)) = p.sel.pop() { if self.step_type(&p).is_some_and(|t| self.s.union_of(t).is_some_and(|u| self.s.id(self.s.st.union_tag_sei(u)) == n) || self.seq_tag(t).is_some_and(|g| g == n)) {
                     let (inner, bits) = match d { E::Bits { e, pos, size } => (&**e, Some((*pos, *size))), e => (e, None) };
@@ -1114,6 +1125,8 @@ impl<'c, 'a> Ren<'c, 'a> {
                     let z = self.at(&c.args[0], 0, PRIM);
                     let p = self.expr(&c.args[1], 0);
                     let p = if p.starts_with('@') { p } else { format!("@{p}") };
+                    // (BASE[x] is no variable to the parser, but x.BASE is)
+                    let p = match p.strip_prefix("@BASE[").and_then(|q| q.strip_suffix(']')) { Some(q) => format!("@{q}.BASE"), None => p };
                     v(format!("{z}.FREE[{p}{}]", catch), PRIM, 0)
                 }
                 0o41 | 0o43 | 0o45 => {
@@ -1224,7 +1237,8 @@ impl<'c, 'a> Ren<'c, 'a> {
         let mut n = 0;
         let mut i = 0;
         while i < order.len() {
-            let mut k = order[i];
+            let head = order[i];
+            let mut k = head;
             out += &format!("{i}:\n");
             i += 1;
             let mut at = |t: usize| { let t = follow(t); match order.iter().position(|&q| q == t) { Some(p) => p, None => { order.push(t); order.len() - 1 } } };
@@ -1237,7 +1251,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 }
                 for e in b.t.exprs() { name(&mut n, e); }
                 match &b.t {
-                    T::Jump(t) if pr[follow(*t)].len() == 1 && follow(*t) == *t => { k = *t; continue; }
+                    T::Jump(t) if pr[follow(*t)].len() == 1 && follow(*t) == *t && *t != head => { k = *t; continue; }
                     T::Jump(t) => out += &format!("go {}\n", at(*t)),
                     T::If(c, a, b) => {
                         let mut l = c;

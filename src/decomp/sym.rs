@@ -191,6 +191,12 @@ impl<'a> Sym<'a> {
         r != 0 && self.st.cons_tag(r) == tc::REF && self.st.ref_basing(r)
     }
     /// An array descriptor: the array it describes, and whether it is long.
+    /// A pointer that may not be stored through.
+    pub fn read_only(&self, t: Ty) -> bool {
+        let u = self.under(t);
+        if u == 0 { return false; }
+        match self.st.cons_tag(u) { tc::REF => self.st.ref_read_only(u), tc::LONG => self.read_only(self.st.long_range_type(u)), _ => false }
+    }
     pub fn descriptor(&self, t: Ty) -> Option<(Ty, bool)> {
         let u = self.under(t);
         if u == 0 { return None; }
