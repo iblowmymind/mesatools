@@ -145,9 +145,9 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
         let heads: Vec<usize> = c.header.iter().enumerate().filter(|h| *h.1 && count(&body, &A::Goto(h.0)) > 0).map(|h| h.0).collect();
         if let [h] = heads[..] { if in_loop(&mut v, h, &mut |b| {
             swap(&mut body, &A::Goto(h), &A::Next(h), true);
-            enclose(b, &inside, &mut |b| A::Enable(k, vec![A::Catch(k, body.clone())].into_iter().chain(b).collect()));
+            enclose(b, &inside, &|_| false, &mut |b| A::Enable(k, vec![A::Catch(k, body.clone())].into_iter().chain(b).collect()));
         }) { continue; } }
-        enclose(&mut v, &inside, &mut |b| { if b.iter().any(|a| part(a) && !within(a) && calls(a, lo, hi)) { wide = true; } A::Enable(k, vec![A::Catch(k, body.clone())].into_iter().chain(b).collect()) });
+        enclose(&mut v, &inside, &|_| false, &mut |b| { if b.iter().any(|a| part(a) && !within(a) && calls(a, lo, hi)) { wide = true; } A::Enable(k, vec![A::Catch(k, body.clone())].into_iter().chain(b).collect()) });
         if wide { extra.spill.set(true); }
     }
     turns(&mut v, &mut vec![], &c.header);
@@ -919,6 +919,15 @@ fn uses(v: &[A], id: u32) -> u32 {
     each(v, &mut |e| n += e.uses_tmp(id));
     n
 }
+/// The statement without those in it.
+pub fn hollow(a: &A) -> A {
+    match a {
+        A::If(c, ..) => A::If(c.clone(), vec![], vec![]),
+        A::Loop(k, h, _) => A::Loop(*k, h.clone(), vec![]),
+        A::Select(e, arms, _) => A::Select(e.clone(), arms.iter().map(|a| (a.0.clone(), vec![])).collect(), vec![]),
+        a => a.clone(),
+    }
+}
 /// Every expression, including destinations.
 pub fn each(v: &[A], f: &mut dyn FnMut(&X)) {
     for a in v {
@@ -1114,10 +1123,12 @@ fn flatten(v: &mut Vec<A>, on: &dyn Fn(&A) -> bool, aims: &dyn Fn(usize, &A) -> 
     }
 }
 
-pub fn enclose(v: &mut Vec<A>, inside: &dyn Fn(&A) -> bool, wrap: &mut dyn FnMut(Vec<A>) -> A) -> bool {
+/// `deep` says of a statement whether what it consists of may be looked into
+/// although `inside` is true of it.
+pub fn enclose(v: &mut Vec<A>, inside: &dyn Fn(&A) -> bool, deep: &dyn Fn(&A) -> bool, wrap: &mut dyn FnMut(Vec<A>) -> A) -> bool {
     let hit: Vec<usize> = v.iter().enumerate().filter(|(_, a)| has(a, inside)).map(|(i, _)| i).collect();
     let (Some(&lo), Some(&hi)) = (hit.first(), hit.last()) else { return false };
-    if lo == hi && !inside(&v[lo]) {
+    if lo == hi && (!inside(&v[lo]) || deep(&v[lo])) {
         let mut lists: Vec<&mut Vec<A>> = match &mut v[lo] {
             A::If(_, a, b) | A::Block(_, a, b) => vec![a, b],
             A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) => vec![b],
@@ -1125,14 +1136,12 @@ pub fn enclose(v: &mut Vec<A>, inside: &dyn Fn(&A) -> bool, wrap: &mut dyn FnMut
             _ => vec![],
         };
         let with: Vec<usize> = lists.iter().enumerate().filter(|(_, l)| l.iter().any(|a| has(a, inside))).map(|(i, _)| i).collect();
-        if with.len() == 1 && !own(&v_head(lists.len(), &with), inside) { return enclose(lists[with[0]], inside, wrap); }
+        if with.len() == 1 { return enclose(lists[with[0]], inside, deep, wrap); }
     }
     let part: Vec<A> = v.drain(lo..=hi).collect();
     v.insert(lo, wrap(part));
     true
 }
-fn v_head(_: usize, _: &[usize]) -> Vec<A> { vec![] }
-fn own(_: &[A], _: &dyn Fn(&A) -> bool) -> bool { false }
 fn has(a: &A, f: &dyn Fn(&A) -> bool) -> bool {
     f(a) || match a {
         A::If(_, p, q) | A::Block(_, p, q) => p.iter().chain(q).any(|k| has(k, f)),

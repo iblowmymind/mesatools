@@ -208,7 +208,7 @@ impl<'c, 'a> M<'c, 'a> {
         let mut sc = p.scope.blocks.clone();
         sc.sort_by_key(|b| (std::cmp::Reverse(b.1 - b.0), b.0));
         let mut scopes = self.r.scopes.borrow_mut();
-        for (_, _, fs) in sc {
+        for (lo, hi, fs) in sc {
             let ids: HashSet<SEIndex> = fs.iter().map(|f| f.sei).collect();
             let k = scopes.len();
             let uses = |a: &A| { let mut y = false; tree::each(std::slice::from_ref(a), &mut |e| y |= e.any(&mut |e| matches!(e, E::Loc { v, .. } | E::LA { v, .. } if ids.contains(v)))); y };
@@ -225,7 +225,13 @@ impl<'c, 'a> M<'c, 'a> {
                 let n = (2..).map(|k| format!("{}{k}", f.name)).find(|n| !own.iter().any(|o| o.2.name == *n)).unwrap();
                 self.r.names.borrow_mut().insert(f.sei, n);
             }
-            if tree::enclose(&mut t, &uses, &mut |b| A::Scope(k, b)) { scopes.push(fs); }
+            // a block in the body of a loop, whose test is not in it
+            let deep = |a: &A| match a {
+                A::Loop(h, _, b) => !uses(&tree::hollow(a)) && p.b.get(*h).is_some_and(|q| q.pc < lo || q.pc >= hi || q.pc == lo && matches!(b.first(), Some(A::S(_, S::Set(d, _))) if matches!(&**d, E::Loc { v, .. } if ids.contains(v)))),
+                A::If(..) | A::Select(..) => !uses(&tree::hollow(a)),
+                _ => false,
+            };
+            if tree::enclose(&mut t, &uses, &deep, &mut |b| A::Scope(k, b)) { scopes.push(fs); }
         }
         drop(scopes);
         Ok((t, p))
