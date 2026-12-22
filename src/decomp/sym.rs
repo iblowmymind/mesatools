@@ -480,6 +480,11 @@ impl<'a> Sym<'a> {
                 let base = self.type_n(of, d + 1);
                 let base = if base == "INTEGER" { String::new() } else { base };
                 if st.sub_empty(t) { return format!("{base}[{}..{})", b(o), b(o)); }
+                // a pointer's range stands inside its type
+                if self.under(of) != 0 && st.cons_tag(self.under(of)) == tc::REF && base.contains("POINTER TO ") {
+                    let n = |v: u32| if v < 8 { v.to_string() } else { format!("{v:o}B") };
+                    return base.replacen("POINTER TO ", &format!("POINTER [{}..{}] TO ", n(o), n((o + r) & 0xFFFF)), 1);
+                }
                 format!("{base}[{}..{}]", b(o), b((o + r) & 0xFFFF))
             }
             tc::LONG => format!("LONG {}", self.type_n(st.long_range_type(t), d + 1)),
@@ -544,6 +549,10 @@ impl<'a> Sym<'a> {
         // the frame of a program
         let c = st.rec_field_ctx(t);
         if self.ctx_ok(c) && st.ctx_level(c) == 1 { if let Some(m) = self.frame_module(c) { return format!("FRAME [{m}]"); } }
+        // or of the module itself or one of its procedures
+        if self.ctx_ok(c) && st.ctx_tag(c) != ctx_tag::INCLUDED {
+            for b in super::lift::bodies(self) { if st.bb_kind(b) == body::CALLABLE && st.bb_local_ctx(b) == c && st.bb_id(b) != 0 { return format!("FRAME [{}]", self.id(st.bb_id(b))); } }
+        }
         let md = st.rec_machine_dep(t);
         let ind = "  ".repeat(d as usize + 2);
         // a variant part without a tag shows no positions: none were given

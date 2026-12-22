@@ -1438,7 +1438,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                     if !sets.is_empty() { self.bad(format!("a new object of unknown type {} {words:?} {}", s.type_text(want), s.words(r))); }
                     match words {
                         Some(n) => v(format!("{z}.NEW[{}{}]", raw_type(n), catch), PRIM, 0),
-                        None => { let t = self.type_op("Words", "RECORD [SEQUENCE COMPUTED CARDINAL OF UNSPECIFIED]".into()); v(format!("{z}.NEW[{t}[{}]{}]", self.as_int(&c.args[1], false, ANY).s, catch), PRIM, 0) }
+                        None => { let t = self.type_op("WordSequence", "RECORD [SEQUENCE COMPUTED CARDINAL OF UNSPECIFIED]".into()); v(format!("{z}.NEW[{t}[{}]{}]", self.as_int(&c.args[1], false, ANY).s, catch), PRIM, 0) }
                     }
                 }
                 SYS_FREE => {
@@ -1456,12 +1456,17 @@ impl<'c, 'a> Ren<'c, 'a> {
                     let a = self.args(t, a);
                     let tail = if a.is_empty() && catch.is_empty() { String::new() } else { close(a) };
                     let d = match &**d { E::KK(0x10000) => "UNWIND".to_string(), E::KK(0x20000) => "ABORTED".into(), _ => self.at(d, 0, PRIM) };
-                    v(format!("{word} {d}{tail}"), if tail.is_empty() { PRIM } else { OR }, ty)
+                    v(format!("{word} {d}{tail}"), OR, ty)
                 }
                 0o46 => v("ERROR", PRIM, 0),
                 0o52 => { let (d, a) = c.args.split_last().unwrap(); let t = self.cx.ty(d); fit(format!("FORK {}{}", self.at(d, 0, PRIM), close(self.args(t, a))), UNARY, 0) }
                 0o53 => { v(format!("JOIN {}", self.at(&c.args[0], 0, PRIM)), UNARY, 0) }
-                0o54 => v(format!("NEW {}{}", self.at(&c.args[0], 0, PRIM), if catch.is_empty() { String::new() } else { close(String::new()) }), UNARY, 0),
+                0o54 => v(format!("NEW {}{}", {
+                    // the module itself: its global frame
+                    let me = match &*c.args[0] { E::Lp(e) => (**e).clone(), e => e.clone() };
+                    let id = super::lift::bodies(s).first().map_or(0, |&b| s.st.bb_id(b));
+                    if matches!(me, E::GA { wd: 0, .. }) && id != 0 { s.id(id) } else { self.at(&c.args[0], 0, PRIM) }
+                }, if catch.is_empty() { String::new() } else { close(String::new()) }), UNARY, 0),
                 0o56 => { let (d, a) = c.args.split_last().unwrap(); let t = self.cx.ty(d); let a = self.args(t, a); v(format!("START {}{}", self.at(d, 0, PRIM), if a.is_empty() && catch.is_empty() { String::new() } else { close(a) }), UNARY, 0) }
                 0o57 => { let (d, _) = c.args.split_last().unwrap(); v(format!("RESTART {}", self.at(d, 0, PRIM)), UNARY, 0) }
                 k => { self.bad(format!("system call {k:o}B")); v("NULL", PRIM, 0) }
