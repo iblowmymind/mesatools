@@ -508,6 +508,77 @@ unique name in their BCD) are rebuilt byte for byte from the listing alone.
 All 4680 BCDs with modules, definitions included, also come back word for
 word from their full listing alone, in decimal and in octal.
 
+## decompile
+
+`decompile` turns a module's code back into Mesa source:
+
+```
+mesatools decompile Foo.bcd Foo.mesa
+mesatools decompile Foo.dis Foo.mesa
+mesatools decompile Config.bcd -m Foo -s Foo.symbols
+```
+
+- The input is a module BCD, a bound configuration that has its code, or a
+  listing written by `disassemble`. A full listing holds the whole BCD, so it
+  gives the same source as the BCD. A `--code-only` listing has only code.
+- Names, types, parameters, blocks and constants come from the symbols: the
+  module's own symbol segment, or one given with `-s` (a `.symbols` file or
+  a module BCD).
+- Without symbols, procedures and variables get made-up names (`Proc3`,
+  `arg0`, `g2`, `Module.item4`) and everything is UNSPECIFIED, so reaching
+  into memory shows as LOOPHOLEs. That source is for reading. It isn't meant
+  to compile.
+- Comments, the layout, the names of temporaries (`t1`) and of labels
+  (`L5`), OPENs, and calls of INLINE procedures are not in a BCD. Inline
+  procedures appear as the code they became.
+- `Bits2To7`, `Words3`, `LowHalf`, `BITAND` and the like are declared at the
+  top of the module where the source needs them: a field of a word, a few
+  words with no type, or an instruction.
+- A procedure that can't be written keeps its heading, with
+  `-- NOT DECOMPILED: Name: why` above it and `ERROR` for a body. The
+  same lines are listed at the top of the file. The usual reasons are
+  EXIT or LOOP of an outer loop, stack contents that differ between two ways
+  to the same place, and rare instructions.
+- The output uses `←`. For the original compiler, that is `_`.
+
+### Tested
+
+```
+./target/release/mesatools decompile --archive-test ../yokwe/mesa-archive/Source
+```
+
+decompiles every module BCD under the directory that is beside its source (or
+the BCDs listed in a `.txt` file), if the archive has all its interfaces. It compares the source with the archive's original source
+token by token, where that has the same procedure. Then it compiles the
+decompiled source with `compile` and compares the code with the original
+BCD's, procedure by procedure. `MESA_ARCHIVE` is where to look for the
+interfaces and sources, `DECOMP_KEEP=DIR` keeps what it writes.
+
+On the archive (December 2026), 1736 modules with 32913 procedures:
+
+| | |
+|---|---|
+| Procedures written | 30895 (94%) |
+| Modules with every procedure written | 951 (55%) |
+| Modules whose decompiled source compiles without errors | 1327 (76%) |
+| Tokens the same as in the original source | 74%, averaged over 30158 procedures |
+
+A module that compiles can still have procedures that weren't written.
+20469 procedures were compiled again and compared with the original code:
+
+| Compiled again | Procedures |
+|---|---|
+| to the same instructions | 5723 (28%) |
+| to the same instructions with other operands (frame offsets, links, constants' places) | 4830 (24%) |
+| to other instructions that decompile to the same statements | 5665 (28%) |
+| to something else | 4251 (21%) |
+
+The last group isn't checked further: some of it is equivalent code, and some
+of it is the decompiler's mistakes. So read a decompiled procedure as a close
+account of the code, not as proven to be the same. 83 modules compile back to
+the same code as a whole. Some large modules can't be compiled because their
+decompiled source is too big for the compiler's tree.
+
 ## tip and untip
 
 `tip` is a port of Tajo 15's TIPTableBuilder and GPMImpl, which is Strachey's
