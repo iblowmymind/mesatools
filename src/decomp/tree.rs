@@ -175,6 +175,8 @@ impl Ctx<'_> {
         for e in b.t.exprs() { self.catch(e, &mut v); }
         match &b.t {
             T::Jump(t) => v.extend(self.go(k, *t)),
+            // the part after THEN comes first in the code
+            T::If(c, a, d) if self.b[*d].pc < self.b[*a].pc && ![a, d].iter().any(|&&t| self.label[t] || self.header[t] && self.pos[t] <= self.pos[k]) => v.push(A::If(not(c), self.go(k, *d), self.go(k, *a))),
             T::If(c, a, d) => v.push(A::If(c.clone(), self.go(k, *a), self.go(k, *d))),
             T::Switch(e, ts, d) => {
                 let mut arms: Vec<(usize, Vec<X>)> = vec![];
@@ -245,6 +247,8 @@ fn tail(v: &mut Vec<A>, w: &A, to: &[A]) {
         Some(A::Block(_, a, b)) => { tail(a, w, to); tail(b, w, to); }
         Some(A::Select(_, arms, d)) => { for a in arms { tail(&mut a.1, w, to); } tail(d, w, to); }
         Some(A::Enable(_, b) | A::Scope(_, b)) => tail(b, w, to),
+        // the way out of a loop is EXIT
+        Some(A::Loop(id, _, b)) if to.is_empty() => { let ex = A::Exit(*id); swap(b, w, &ex, false); }
         _ => {}
     }
 }
@@ -340,9 +344,10 @@ fn tidy(v: Vec<A>, fresh: &mut usize) -> Vec<A> {
                 // a chain of tests for equality
                 if !b.is_empty() && matches!(&*c, E::Bin { op: Op::Ne, .. }) && tests(&not(&c)).is_some() && b.len() == 1 && !matches!(a[0], A::If(..) | A::Select(..)) && false { out.push(A::If(not(&c), b, a)); continue; }
                 if a == b && !c.acts() { out.extend(a); continue; }
-                if let Some(s) = select(&c, &a, &b) { out.push(s); continue; }
+                if let Some(s) = select(&c, &a, &b).or_else(|| select(&not(&c), &b, &a)) { out.push(s); continue; }
                 // `IF c THEN {...; EXIT}; rest`
                 let jump = |v: &[A]| v.iter().any(|a| matches!(a, A::Goto(_)));
+                if !b.is_empty() && matches!(a[..], [A::Goto(_)]) && falls(&b) { out.push(A::If(c, a, vec![])); out.extend(b); continue; }
                 if jump(&a) || jump(&b) { out.push(A::If(c, a, b)); continue; }
                 if !b.is_empty() && !falls(&a) && (short(&a) && !short(&b) || falls(&b) && size(&a) <= 4) { out.push(A::If(c, a, vec![])); out.extend(b); continue; }
                 if !b.is_empty() && !falls(&b) && (short(&b) || falls(&a) && size(&b) <= 4) { out.push(A::If(not(&c), b, vec![])); out.extend(a); continue; }
@@ -477,13 +482,13 @@ fn heading(id: usize, head: Head, mut body: Vec<A>, before: &mut [A]) -> (Head, 
         if let Some(A::If(c, a, b)) = body.first().cloned() {
             if is_exit(&a, id) && b.is_empty() { body.remove(0); return (until(c), body, None); }
             // IF c THEN {body} ELSE EXIT
-            if body.len() == 1 && is_exit(&b, id) { return (Head::While(c), a, None); }
-            if body.len() == 1 && is_exit(&a, id) { return (Head::Until(c), b, None); }
+            if body.len() == 1 && is_exit(&b, id) { return (until(not(&c)), a, None); }
+            if body.len() == 1 && is_exit(&a, id) { return (until(c), b, None); }
         }
     }
     (head, body, None)
 }
-fn until(c: X) -> Head { if matches!(&*c, E::Bin { op: Op::Ne, .. } | E::Not(_)) { Head::While(not(&c)) } else { Head::Until(c) } }
+fn until(c: X) -> Head { if matches!(&*c, E::Bin { op, .. } if *op != Op::Eq) || matches!(&*c, E::Not(_)) { Head::While(not(&c)) } else { Head::Until(c) } }
 
 fn uses(v: &[A], id: u32) -> u32 {
     let mut n = 0;
@@ -514,6 +519,15 @@ fn step(e: &X) -> Option<(X, bool)> {
 /// The FOR whose control value goes round on the stack.
 fn for_loop(id: usize, head: &Head, body: &[A], before: &[A]) -> Option<(Head, Vec<A>)> {
     let A::S(_, S::Set(t, init)) = before.last()? else { return None };
+    // `v ← 1; DO ...; IF v >= 9 THEN EXIT; v ← v + 1; ENDLOOP`
+    if let (E::Loc { lvl: 0, n: 1, v: 1.., .. }, E::K(lo), Head::Ever, [mid @ .., A::If(c, a, e), A::S(_, S::Set(t2, next))]) = (&**t, &**init, head, body) {
+        if let (E::Bin { op, a: v, b: hi, .. }, Some((s, down))) = (&**c, step(next)) { if let E::K(h) = &**hi {
+            let ends = match (op, down) { (Op::Ge | Op::Eq, false) => lo <= h, (Op::Le | Op::Eq, true) => lo >= h, _ => false };
+            if t == t2 && v == t && s == *t && ends && is_exit(a, id) && e.is_empty() && count(mid, &A::Next(id)) == 0 && !sets(mid, t) {
+                return Some((Head::For { v: t.clone(), a: init.clone(), b: hi.clone(), closed: true, down, cond: None }, mid.to_vec()));
+            }
+        } }
+    }
     let E::Tmp { id: tid, .. } = &**t else { return None };
     let mut body = body.to_vec();
     // the last statement steps the value
@@ -532,6 +546,8 @@ fn for_loop(id: usize, head: &Head, body: &[A], before: &[A]) -> Option<(Head, V
     let mut first: Option<X> = match head { Head::Until(c) => Some(c.clone()), Head::While(c) => Some(not(c)), _ => None };
     if first.is_none() { if let Some(A::If(c, a, b)) = body.first() { if is_exit(a, id) && b.is_empty() && c.uses_tmp(*tid) > 0 { first = Some(c.clone()); body.remove(0); } } }
     let var = match body.first() { Some(A::S(_, S::Set(v, s))) if s == t => { let v = v.clone(); body.remove(0); Some(v) } _ => None };
+    // the value on the stack is the variable's
+    if let Some(v) = &var { if !sets(&body, v) { let id = *tid; body = map(&body, &mut |e| map_tmp(e, id, v)); } }
     // a loop that only counts has no variable
     let vx = var.clone().unwrap_or_else(|| t.clone());
     let lone = var.is_none();
@@ -565,6 +581,43 @@ fn for_loop(id: usize, head: &Head, body: &[A], before: &[A]) -> Option<(Head, V
     if uses(&body, *tid) != 0 || next.uses_tmp(*tid) != 0 { return None; }
     let cond = until_first(&mut body, id);
     Some((Head::Seq { v: vx, a: init.clone(), b: next, cond }, body))
+}
+/// Statements with every expression mapped.
+fn map(v: &[A], f: &mut dyn FnMut(&X) -> X) -> Vec<A> {
+    v.iter().map(|a| match a {
+        A::S(pc, s) => A::S(*pc, s.map(f)),
+        A::If(c, a, b) => { let c = f(c); let a = map(a, f); A::If(c, a, map(b, f)) }
+        A::Block(l, a, b) => { let a = map(a, f); A::Block(*l, a, map(b, f)) }
+        A::Loop(id, h, b) => {
+            let h = match h {
+                Head::Ever => Head::Ever,
+                Head::While(c) => Head::While(f(c)),
+                Head::Until(c) => Head::Until(f(c)),
+                Head::For { v, a, b, closed, down, cond } => Head::For { v: v.clone(), a: f(a), b: f(b), closed: *closed, down: *down, cond: cond.as_ref().map(&mut *f) },
+                Head::Seq { v, a, b, cond } => Head::Seq { v: v.clone(), a: f(a), b: f(b), cond: cond.as_ref().map(&mut *f) },
+            };
+            A::Loop(*id, h, map(b, f))
+        }
+        A::Select(e, arms, d) => { let e = f(e); let arms = arms.iter().map(|(k, b)| (k.iter().map(&mut *f).collect(), map(b, f))).collect(); A::Select(e, arms, map(d, f)) }
+        A::Enable(k, b) => A::Enable(*k, map(b, f)),
+        A::Scope(k, b) => A::Scope(*k, map(b, f)),
+        A::Catch(k, b) => A::Catch(*k, map(b, f)),
+        A::Ret(pc, v) => A::Ret(*pc, v.iter().map(&mut *f).collect()),
+        A::Resume(v) => A::Resume(v.iter().map(&mut *f).collect()),
+        a => a.clone(),
+    }).collect()
+}
+/// Whether statements assign to a variable.
+fn sets(v: &[A], d: &X) -> bool {
+    v.iter().any(|a| match a {
+        A::S(_, S::Set(t, x)) => t == d || x.any(&mut |e| matches!(e, E::Set(t, _) if t == d)),
+        A::S(_, S::Extract(ds, _)) => ds.iter().any(|t| t.0.as_ref() == Some(d)),
+        A::If(_, a, b) | A::Block(_, a, b) => sets(a, d) || sets(b, d),
+        A::Loop(_, h, b) => matches!(h, Head::For { v, .. } | Head::Seq { v, .. } if v == d) || sets(b, d),
+        A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => sets(b, d),
+        A::Select(_, arms, o) => arms.iter().any(|a| sets(&a.1, d)) || sets(o, d),
+        _ => false,
+    })
 }
 fn until_first(body: &mut Vec<A>, id: usize) -> Option<X> {
     if let Some(A::If(c, a, b)) = body.first() { if is_exit(a, id) && b.is_empty() { let c = c.clone(); body.remove(0); return Some(c); } }

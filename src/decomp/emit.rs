@@ -15,7 +15,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 /// A module's text, and the procedures that could not be written.
-pub struct Output { pub text: String, pub failed: Vec<(String, String)>, pub procs: usize }
+pub struct Output { pub text: String, pub failed: Vec<(String, String)>, pub procs: usize,
+    /// The text of each procedure written, by entry index.
+    pub texts: BTreeMap<u32, String> }
 
 /// ENABLE: catch index, first pc, pc after, level.
 struct Enable { catch: u32, lo: usize, hi: usize, level: usize }
@@ -33,6 +35,7 @@ struct M<'c, 'a> {
     enables: Vec<Enable>,
     failed: Vec<(String, String)>,
     procs: usize,
+    texts: BTreeMap<u32, String>,
     descs: RefCell<HashMap<u32, Rc<HashMap<u32, X>>>>,
     /// LOCKS: the lock, and the parameter it is found with, and its type.
     locks: Option<(String, String, String)>,
@@ -45,7 +48,7 @@ pub fn module(u: &Unit) -> Output {
     let cx = Cx::new(u, Some(&s));
     let (catch_pcs, enables) = catch_table(u);
     let r = Ren::new(&cx, &s);
-    let mut m = M { gstrings: Default::default(), u, s: &s, cx: &cx, r, catch_pcs, enables, failed: vec![], procs: 0, descs: Default::default(), locks: None };
+    let mut m = M { gstrings: Default::default(), u, s: &s, cx: &cx, r, catch_pcs, enables, failed: vec![], procs: 0, texts: BTreeMap::new(), descs: Default::default(), locks: None };
     m.module()
 }
 
@@ -128,7 +131,7 @@ impl<'c, 'a> M<'c, 'a> {
                 let mut mine: BTreeSet<u32> = BTreeSet::new();
                 let one = Proc { b: vec![p.b[i].clone()], ..p.clone() };
                 find(&one, &mut mine);
-                let mut xs: BTreeSet<usize> = mine.iter().flat_map(|k| to[k].iter().copied()).collect();
+                let mut xs: BTreeSet<usize> = mine.iter().filter_map(|k| to.get(k)).flatten().copied().collect();
                 let pcs: Vec<usize> = std::iter::once(p.b[i].pc).chain(p.b[i].s.iter().map(|s| s.0)).collect();
                 for e in &en { if pcs.iter().any(|&pc| e.lo <= pc && pc < e.hi) { xs.extend(to[&e.catch].iter()); } }
                 p.b[i].x = xs.into_iter().collect();
@@ -137,6 +140,12 @@ impl<'c, 'a> M<'c, 'a> {
         super::opt::run(self.cx, &mut p)?;
         let extra = Extra { catches: phrases, enables: en.iter().map(|e| (e.catch, e.lo, e.hi)).collect(), spill: Default::default() };
         let mut t = tree::build(&p.b, &extra);
+        // a loop that turned out not to be a FOR has its value in the variable
+        for _ in 0..4 {
+            let left: Vec<u32> = super::opt::round(&p).into_iter().filter(|&id| { let mut y = false; tree::each(&t, &mut |e| y |= e.uses_tmp(id) > 0); y }).collect();
+            if left.is_empty() || !super::opt::settle(self.cx, &mut p, &left) { break; }
+            t = tree::build(&p.b, &extra);
+        }
         if extra.spill.get() { bail!("statements outside an ENABLE are mixed with those in it") }
         // blocks with declarations
         let mut sc = p.scope.blocks.clone();
@@ -306,23 +315,22 @@ impl<'c, 'a> M<'c, 'a> {
         let pad = "  ".repeat(ind);
         let mut out: Vec<String> = vec![];
         if b != lift::NO_BODY { out.extend(self.local_types(s.st.bb_local_ctx(b), &pad)); }
+        if let (Some(l), true) = (&p.entry_lock, self.locks.is_none()) {
+            let mut v = 0;
+            l.any(&mut |e| { if let E::Loc { lvl: 0, v: id, .. } = e { v = *id; } v != 0 });
+            let l = if let E::Lp(q) = &**l { q.clone() } else { l.clone() };
+            let x = self.r.expr(&mem(l, 0, 1), 0);
+            if v != 0 { self.locks = Some((x, s.id(v), s.type_text(s.st.id_type(v)))); } else if x != "LOCK" && !x.contains("LOOPHOLE") { self.locks = Some((x, String::new(), String::new())); }
+        }
         let (decls, rest) = self.r.with_inits(&locals, &t);
         out.extend(decls.into_iter().map(|d| format!("{pad}{d};")));
-        for (id, _) in tmps(&t) { if !self.r.loop_tmps.borrow().contains(&id) { out.push(format!("{pad}{}: {};", self.r.tmp(id), self.r.tmp_type(id))); } }
+        out.extend(s.group(tmps(&t).keys().filter(|id| !self.r.loop_tmps.borrow().contains(id)).map(|&id| (self.r.tmp(id), self.r.tmp_type(id))).collect()).into_iter().map(|d| format!("{pad}{d};")));
         out.extend(nested);
         let mut enable = None;
         let rest: Vec<A> = match &rest[..] { [A::Enable(k, b)] => { enable = Some(*k); b.to_vec() } [A::Enable(k, b), r @ A::Ret(..)] => { enable = Some(*k); let mut b = b.clone(); b.push(r.clone()); b } r => r.to_vec() };
         let body = self.r.block(&rest, ind, true);
         if let Some(k) = enable { let c = self.r.enable_text(k, ind); out.insert(0, format!("{pad}ENABLE {c};")); }
         out.extend(body);
-        if let (Some(l), true) = (&p.entry_lock, self.locks.is_none()) {
-            let mut v = 0;
-            l.any(&mut |e| { if let E::Loc { lvl: 0, v: id, .. } = e { v = *id; } v != 0 });
-            if v != 0 {
-                let l = if let E::Lp(q) = &**l { q.clone() } else { l.clone() };
-                self.locks = Some((self.r.expr(&mem(l, 0, 1), 0), s.id(v), s.type_text(s.st.id_type(v))));
-            }
-        }
         let bad = self.r.trouble.borrow().clone();
         if !bad.is_empty() { bail!("{}", bad.join("; ")) }
         Ok((out, p.entry_lock.is_some()))
@@ -342,7 +350,7 @@ impl<'c, 'a> M<'c, 'a> {
         let mut v = vec![];
         match r {
             Ok((body, _)) if body.is_empty() => v.push(format!("{head}}};")),
-            Ok((body, _)) => { v.push(head); v.extend(body); v.push(format!("{pad}  }};")); }
+            Ok((body, _)) => { self.texts.insert(e, body.join("\n")); v.push(head); v.extend(body); v.push(format!("{pad}  }};")); }
             Err(why) => {
                 self.failed.push((s.id(id), why.to_string()));
                 v.push(format!("{pad}-- NOT DECOMPILED: {}: {why}", s.id(id)));
@@ -381,7 +389,7 @@ impl<'c, 'a> M<'c, 'a> {
         let (mut main, mut inits) = (vec![], HashMap::new());
         self.procs += 1;
         match self.main_body(&vars) {
-            Ok((m, i)) => { main = m; inits = i; }
+            Ok((m, i)) => { self.texts.insert(0, m.join("\n")); main = m; inits = i; }
             Err(e) => { self.failed.push((self.u.name.clone(), e.to_string())); main.push(format!("  -- NOT DECOMPILED: the main body: {e}")); }
         }
         for &id in &ids {
@@ -404,7 +412,7 @@ impl<'c, 'a> M<'c, 'a> {
             items.push((id, lines));
         }
         // the heading, now that the names used are known
-        let kind = if ids.iter().any(|&i| s.id(i) == "LOCK" && s.under(st.id_type(i)) == s.under(T_LOCK)) { "MONITOR" } else if root != lift::NO_BODY && st.bb_monitored(root) { "MONITOR" } else { "PROGRAM" };
+        let kind = if ids.iter().any(|&i| s.id(i) == "LOCK" && s.under(st.id_type(i)) == s.under(T_LOCK)) { "MONITOR" } else if root != lift::NO_BODY && (st.bb_monitored(root) || lift::bodies(s).iter().any(|&b| st.bb_nesting(b) != crate::mesac::symtab::body::CATCH && (st.bb_entry(b) || st.bb_internal(b)))) { "MONITOR" } else { "PROGRAM" };
         out.push(format!("-- {}.mesa, decompiled from {} ({}) by mesatools", self.u.name, self.u.source, self.u.sym_source));
         if !self.u.source_file.is_empty() { out.push(format!("-- compiled from {}", self.u.source_file)); }
         for (n, w) in &self.failed { out.push(format!("-- NOT DECOMPILED: {n}: {w}")); }
@@ -438,8 +446,9 @@ impl<'c, 'a> M<'c, 'a> {
         exports.dedup();
         let shares: Vec<String> = s.shares.borrow().iter().cloned().collect();
         let args = { let t = if root != lift::NO_BODY { st.bb_io_type(root) } else { 0 }; if t != 0 { s.signature(t, 0) } else { String::new() } };
-        let locks = if kind == "PROGRAM" { self.locks.clone() } else { None };
-        match locks { Some((x, n, t)) => out.push(format!("{}: MONITOR{args} LOCKS {x} USING {n}: {t}", self.u.name)), None => out.push(format!("{}: {kind}{args}", self.u.name)) }
+        let own = ids.iter().any(|&i| s.id(i) == "LOCK" && s.under(st.id_type(i)) == s.under(T_LOCK));
+        let locks = if own { None } else { self.locks.clone() };
+        match locks { Some((x, n, _)) if n.is_empty() => out.push(format!("{}: MONITOR{args} LOCKS {x}", self.u.name)), Some((x, n, t)) => out.push(format!("{}: MONITOR{args} LOCKS {x} USING {n}: {t}", self.u.name)), None => out.push(format!("{}: {kind}{args}", self.u.name)) }
         for (w, l) in [("IMPORTS", &imports), ("EXPORTS", &exports), ("SHARES", &shares)] { if !l.is_empty() { out.push(format!("  {w} {}", l.join(", "))); } }
         out.push("  = BEGIN".into());
         out.push(String::new());
@@ -450,7 +459,7 @@ impl<'c, 'a> M<'c, 'a> {
         for (_, l) in items { let p = l.len() > 1; if p && !was_proc && !out.last().is_some_and(|l| l.is_empty()) { out.push(String::new()); } was_proc = p; out.extend(l); }
         if !main.is_empty() { if !out.last().is_some_and(|l| l.is_empty()) { out.push(String::new()); } out.extend(main); }
         out.push("  END.".into());
-        Output { text: out.join("\n") + "\n", failed: std::mem::take(&mut self.failed), procs: self.procs }
+        Output { text: out.join("\n") + "\n", failed: std::mem::take(&mut self.failed), procs: self.procs, texts: std::mem::take(&mut self.texts) }
     }
 
     fn main_body(&mut self, vars: &[Field]) -> Result<(Vec<String>, HashMap<SEIndex, String>)> {
@@ -471,7 +480,7 @@ impl<'c, 'a> M<'c, 'a> {
         let (inits, n) = self.r.first_values(&sorted, &t);
         let rest = &t[n..];
         let mut out = vec![];
-        for (id, _) in tmps(rest) { if !self.r.loop_tmps.borrow().contains(&id) { out.push(format!("  {}: {};", self.r.tmp(id), self.r.tmp_type(id))); } }
+        out.extend(s.group(tmps(rest).keys().filter(|id| !self.r.loop_tmps.borrow().contains(id)).map(|&id| (self.r.tmp(id), self.r.tmp_type(id))).collect()).into_iter().map(|d| format!("  {d};")));
         out.extend(self.r.block(rest, 1, true));
         let bad = self.r.trouble.borrow().clone();
         if !bad.is_empty() { bail!("{}", bad.join("; ")) }

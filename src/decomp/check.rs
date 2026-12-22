@@ -16,12 +16,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 #[derive(Default, Clone)]
-struct Tally { modules: usize, whole: usize, compiled: usize, same_module: usize, procs: usize, written: usize, same: usize, shape: usize }
+struct Tally { modules: usize, whole: usize, compiled: usize, same_module: usize, procs: usize, written: usize, same: usize, shape: usize, again: usize, tried: usize }
 
 /// What the test says of one module.
 struct Report { t: Tally, lines: Vec<String>, name: String }
 
-struct Side { code: Vec<u8>, procs: BTreeMap<String, (usize, usize)>, entries: BTreeMap<usize, String> }
+struct Side { code: Vec<u8>, procs: BTreeMap<String, (usize, usize)>, entries: BTreeMap<usize, String>, names: BTreeMap<String, u32> }
 
 fn side(bytes: &[u8]) -> Option<Side> {
     let b = Bcd::parse(&to_words(bytes)).ok()?;
@@ -29,7 +29,7 @@ fn side(bytes: &[u8]) -> Option<Side> {
     let u = u.ok()?;
     let st = u.syms.as_ref()?;
     let s = super::sym::Sym::new(st);
-    let (mut procs, mut entries) = (BTreeMap::new(), BTreeMap::new());
+    let (mut procs, mut entries, mut names) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
     for k in lift::bodies(&s) {
         if st.bb_kind(k) != body::CALLABLE || st.bb_inline(k) || st.bb_nesting(k) == body::CATCH { continue; }
         let e = st.bb_entry_index(k);
@@ -38,9 +38,10 @@ fn side(bytes: &[u8]) -> Option<Side> {
         if e == 0 { n = "(main body)".into(); }
         while procs.contains_key(&n) { n.push('\''); }
         entries.insert(start, n.clone());
+        names.insert(n.clone(), e);
         procs.insert(n, (start, start + st.bb_bytes(k) as usize));
     }
-    Some(Side { code: u.code, procs, entries })
+    Some(Side { code: u.code, procs, entries, names })
 }
 
 /// The instructions of a procedure, free of where the procedure is: its jumps
@@ -102,17 +103,25 @@ fn one(index: &Index, path: &Path, work: &Path, show: bool) -> Report {
     };
     r.t.compiled = 1;
     let Some(ours) = side(&obj) else { r.lines.push("our object is unreadable".into()); return r };
+    // what our object decompiles to: the same text means the same program
+    let twice = Bcd::parse(&to_words(&obj)).ok().and_then(|b| input::from_bcd(&b, "", &[], None).into_iter().next()).and_then(|u| u.1.ok())
+        .and_then(|u| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| emit::module(&u))).ok());
+    if let (Some(d), Some(t)) = (std::env::var_os("DECOMP_KEEP"), &twice) { let _ = std::fs::write(Path::new(&d).join(format!("{name}.again")), &t.text); }
     let failed: Vec<&String> = out.failed.iter().map(|f| &f.0).collect();
     for (p, &at) in &theirs.procs {
         if failed.iter().any(|f| *f == p) || p == "(main body)" && failed.iter().any(|f| f.eq_ignore_ascii_case(&u.name)) { continue; }
         let Some(&us) = ours.procs.get(p) else { r.lines.push(format!("MISSING {p}")); continue };
+        r.t.tried += 1;
         let (a, b) = (listing(&theirs, at), listing(&ours, us));
         if a == b { r.t.same += 1; r.t.shape += 1; continue; }
         let ops = |v: &[String]| v.iter().skip(1).map(|s| s.split(' ').next().unwrap().trim_end_matches(|c: char| c.is_ascii_digit()).to_string()).collect::<Vec<_>>();
-        if ops(&a) == ops(&b) { r.t.shape += 1; }
+        let shape = ops(&a) == ops(&b);
+        if shape { r.t.shape += 1; }
+        let again = matches!((theirs.names.get(p).and_then(|e| out.texts.get(e)), ours.names.get(p).and_then(|e| twice.as_ref()?.texts.get(e))), (Some(x), Some(y)) if x == y);
+        if again && !shape { r.t.again += 1; }
         let k = a.iter().zip(&b).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));
         let part = |v: &[String]| v[k.min(v.len())..(k + 6).min(v.len())].join("; ");
-        r.lines.push(format!("DIFFERS {p} at {k} of {}/{}: theirs {} / ours {}", a.len(), b.len(), part(&a), part(&b)));
+        r.lines.push(format!("DIFFERS{} {p} at {k} of {}/{}: theirs {} / ours {}", if again { " (same text)" } else { "" }, a.len(), b.len(), part(&a), part(&b)));
     }
     if r.t.same == r.t.procs && theirs.code == ours.code { r.t.same_module = 1; }
     r
@@ -156,12 +165,12 @@ pub fn run(target: &Path) -> Result<String> {
     let mut t = Tally::default();
     for (i, r) in &all {
         let a = &r.t;
-        t.modules += a.modules; t.whole += a.whole; t.compiled += a.compiled; t.same_module += a.same_module; t.procs += a.procs; t.written += a.written; t.same += a.same; t.shape += a.shape;
+        t.modules += a.modules; t.whole += a.whole; t.compiled += a.compiled; t.same_module += a.same_module; t.procs += a.procs; t.written += a.written; t.same += a.same; t.shape += a.shape; t.again += a.again; t.tried += a.tried;
         if a.modules == 0 { continue; }
         writeln!(o, "{} ({}): {}/{} procedures the same{}", r.name, files[*i].strip_prefix(&root).unwrap_or(&files[*i]).display(), a.same, a.procs, if a.same_module == 1 { ", code identical" } else if a.compiled == 0 { ", NOT COMPILED" } else { "" })?;
         for l in &r.lines { writeln!(o, "  {l}")?; }
     }
-    writeln!(o, "{} modules: {} written whole, {} compile, {} with identical code; {} procedures: {} written, {} compile to the same instructions, {} more to the same but for operands",
-        t.modules, t.whole, t.compiled, t.same_module, t.procs, t.written, t.same, t.shape - t.same)?;
+    writeln!(o, "{} modules: {} written whole, {} compile, {} with identical code; {} procedures: {} written, {} compiled again: {} to the same instructions, {} to the same but for operands, {} otherwise to code that decompiles to the same text",
+        t.modules, t.whole, t.compiled, t.same_module, t.procs, t.written, t.tried, t.same, t.shape - t.same, t.again)?;
     Ok(o)
 }

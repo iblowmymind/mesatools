@@ -5,6 +5,7 @@
 use super::ir::*;
 use super::lift::{Kind, Proc};
 use super::place::*;
+use super::sym::Ty;
 use anyhow::{bail, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -24,12 +25,14 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
         again |= thread(p);
         again |= shorts(p);
         again |= diamonds(p);
+        if !again { again = coalesce(p, &[]); }
         if !again { again = pull(p); }
         if !again { break; }
     }
     extracts(p);
     split(cx, p);
     while dead(p) | inline(p) {}
+    types(cx, p);
     Ok(())
 }
 
@@ -56,6 +59,51 @@ fn fills(p: &mut Proc) {
             }
             k += 1;
         }
+    }
+}
+
+/// Types for temporaries that several ways set: what is stored in them, or
+/// what is wanted where they are used.
+fn types(cx: &Cx, p: &Proc) {
+    let Some(s) = cx.sym else { return };
+    let mut from: BTreeMap<u32, Vec<Ty>> = BTreeMap::new();
+    let mut want: BTreeMap<u32, Vec<Ty>> = BTreeMap::new();
+    let id = |e: &X| if let E::Tmp { id, .. } = &**e { Some(*id) } else { None };
+    let results = if let Kind::Proc(e) = p.kind { cx.procs.get(&e).and_then(|&i| s.args(s.st.id_type(i), true)).unwrap_or_default() } else { vec![] };
+    fn calls(cx: &Cx, s: &super::sym::Sym, e: &E, f: &mut dyn FnMut(&X, Ty)) {
+        e.count(&mut |e| if let E::Call(c) = e {
+            let (t, a) = match &c.to { Callee::Sys(0o41 | 0o43 | 0o45 | 0o52 | 0o56) => (c.args.last().map_or(0, |d| cx.ty(d)), &c.args[..c.args.len().max(1) - 1]), Callee::Sys(_) => (0, &[][..]), to => (cx.callee_type(to), &c.args[..]) };
+            if let Some(fs) = s.args(t, false) { for (f1, a) in fs.iter().zip(a) { f(a, f1.ty); } }
+        });
+    }
+    for b in &p.b {
+        for (_, st) in &b.s {
+            match st {
+                S::Set(d, v) => {
+                    if let Some(i) = id(d) { if !matches!(&**v, E::K(_) | E::KK(_)) { from.entry(i).or_default().push(cx.ty(v)); } }
+                    else if let Some(i) = id(v) { want.entry(i).or_default().push(cx.ty(d)); }
+                }
+                S::Extract(_, _) => {}
+                _ => {}
+            }
+            for e in st.exprs() { calls(cx, s, e, &mut |a, t| if let Some(i) = id(a) { want.entry(i).or_default().push(t); }); }
+        }
+        for e in b.t.exprs() { calls(cx, s, e, &mut |a, t| if let Some(i) = id(a) { want.entry(i).or_default().push(t); }); }
+        if let T::Ret(v) = &b.t { if v.len() == results.len() { for (a, f) in v.iter().zip(&results) { if let Some(i) = id(a) { want.entry(i).or_default().push(f.ty); } } } }
+    }
+    let ids: BTreeSet<u32> = from.keys().chain(want.keys()).copied().collect();
+    let one = |v: Option<&Vec<Ty>>, known: bool| -> Ty {
+        let Some(v) = v else { return 0 };
+        let good = |t: Ty| t != 0 && !s.is_unspec(t);
+        if known && v.iter().any(|&t| !good(t)) { return 0; }
+        let Some(&t) = v.iter().find(|&&t| good(t)) else { return 0 };
+        if v.iter().all(|&q| !good(q) || s.same(q, t)) { t } else { 0 }
+    };
+    for i in ids {
+        let n = cx.tmps.borrow().get(&i).map_or(0, |t| t.n);
+        let (a, b) = (one(from.get(&i), true), one(want.get(&i), false));
+        let t = [a, b].into_iter().find(|&t| t != 0 && s.words(t) == n);
+        if let Some(t) = t { if let Some(q) = cx.tmps.borrow_mut().get_mut(&i) { q.ty = t; } }
     }
 }
 
@@ -130,6 +178,114 @@ fn copies(p: &mut Proc) -> bool {
         }
     }
     ch
+}
+
+/// A temporary copied to or from a variable (or another temporary), where
+/// the two never hold different values that are both wanted, is that variable.
+fn coalesce(p: &mut Proc, these: &[u32]) -> bool {
+    let mut tries: Vec<(u32, X)> = vec![];
+    for b in &p.b { for (_, s) in &b.s { if let S::Set(d, v) = s {
+        for (t, o) in [(v, d), (d, v)] {
+            if let E::Tmp { id, .. } = &**t { if t != o { match &**o {
+                E::Loc { lvl: 0, wd, n, v } if *v != 0 && !shared(*wd, *n) => tries.push((*id, o.clone())),
+                E::Tmp { .. } => tries.push((*id, o.clone())),
+                _ => {}
+            } } }
+        }
+    } } }
+    tries.sort_by_key(|t| matches!(&*t.1, E::Tmp { .. }));
+    // the control value of a FOR goes round on the stack, and tells it from a WHILE
+    let round: Vec<u32> = round(p).into_iter().filter(|i| !these.contains(i)).collect();
+    let mut seen: Vec<(u32, X)> = vec![];
+    for (id, v) in tries {
+        if round.contains(&id) || matches!(&*v, E::Tmp { id, .. } if round.contains(id)) { continue; }
+        if seen.iter().any(|s| s.0 == id && s.1 == v) { continue; }
+        if !apart(p, id, &v) {
+            for b in p.b.iter_mut() {
+                for (_, s) in b.s.iter_mut() { *s = rename(s, id, &v); }
+                b.s.retain(|(_, s)| !matches!(s, S::Set(d, x) if d == x));
+                b.t = b.t.map(&mut |e| map_tmp(e, id, &v));
+            }
+            return true;
+        }
+        seen.push((id, v));
+    }
+    false
+}
+/// Temporaries that a loop's variable is set from as each turn begins.
+pub fn round(p: &Proc) -> Vec<u32> {
+    (0..p.b.len()).filter_map(|j| match p.b[j].s.first() { Some((_, S::Set(d, v))) => match (&**d, &**v) { (E::Loc { .. } | E::Tmp { .. }, E::Tmp { id, .. }) if loops_back(&p.b, j) => Some(*id), _ => None }, _ => None }).collect()
+}
+/// Join these temporaries, of loops that are no FOR, to their variables.
+pub fn settle(cx: &Cx, p: &mut Proc, these: &[u32]) -> bool {
+    let mut ch = false;
+    while coalesce(p, these) { ch = true; }
+    if ch { while dead(p) | inline(p) {} types(cx, p); }
+    ch
+}
+/// A temporary replaced in a statement, also where it is set.
+fn rename(s: &S, id: u32, v: &X) -> S {
+    let dest = |d: &X| map_tmp(d, id, v);
+    match s {
+        S::Set(d, x) => S::Set(dest(d), map_tmp(x, id, v)),
+        S::Extract(ds, x) => S::Extract(ds.iter().map(|(d, o, n)| (d.as_ref().map(dest), *o, *n)).collect(), map_tmp(x, id, v)),
+        s => s.map(&mut |e| map_tmp(e, id, v)),
+    }
+}
+/// Whether temporary `id` and `v` may differ while both are wanted.
+fn apart(p: &Proc, id: u32, v: &X) -> bool {
+    let is_t = |e: &E| matches!(e, E::Tmp { id: i, .. } if *i == id);
+    let is_v = |e: &E| match (e, &**v) {
+        (E::Tmp { id: i, .. }, E::Tmp { id: j, .. }) => i == j,
+        (E::Loc { lvl: 0, wd, n, .. }, E::Loc { wd: w, n: m, .. }) => *wd < w + m && *w < wd + n,
+        _ => false,
+    };
+    let is_v = |e: &E| is_v(e) || matches!((e, &**v), (E::LA { lvl: 0, wd, .. }, E::Loc { wd: w, n: m, .. }) if w <= wd && *wd < w + m);
+    // an assignment inside an expression is more than this can follow
+    let inside = |e: &X| e.any(&mut |e| matches!(e, E::Set(d, _) if d.any(&mut |e| is_t(e) || is_v(e))));
+    for b in &p.b { if b.s.iter().any(|(_, s)| s.exprs().into_iter().any(inside)) || b.t.exprs().into_iter().any(inside) { return true; } }
+    // (t, v) live at the start of each block
+    let mut live = vec![(false, false); p.b.len()];
+    let uses = |es: Vec<&X>, l: &mut (bool, bool)| for e in es { l.0 |= e.any(&mut |e| is_t(e)); l.1 |= e.any(&mut |e| is_v(e)); };
+    // the effect of a statement on what is live, and whether the two part in it
+    let step = |s: &S, l: &mut (bool, bool)| -> bool {
+        let mut bad = false;
+        let ds: Vec<(&X, Option<&X>)> = match s { S::Set(d, x) => vec![(d, Some(x))], S::Extract(v, _) => v.iter().filter_map(|d| d.0.as_ref()).map(|d| (d, None)).collect(), _ => vec![] };
+        for (d, x) in &ds {
+            let base = |d: &X| match &**d { E::Sub { e, .. } | E::Bits { e, .. } => e.clone(), _ => (*d).clone() };
+            let b = base(d);
+            if is_t(&b) { bad |= l.1 && x.is_none_or(|x| x != v); }
+            if is_v(&b) { bad |= l.0 && !(**d == *v && x.is_some_and(|x| is_t(x))); }
+        }
+        for (d, _) in &ds { if is_t(d) { l.0 = false; } if *d == v { l.1 = false; } }
+        uses(s.exprs(), l);
+        // a part set leaves the rest
+        for (d, _) in &ds { if let E::Sub { e, .. } | E::Bits { e, .. } = &***d { if is_t(e) { l.0 = true; } } if is_v(d) && *d != v { l.1 = true; } }
+        bad
+    };
+    loop {
+        let mut ch = false;
+        for i in (0..p.b.len()).rev() {
+            let b = &p.b[i];
+            let mut l = (false, false);
+            for k in b.t.succs().iter().chain(&b.x) { l.0 |= live[*k].0; l.1 |= live[*k].1; }
+            uses(b.t.exprs(), &mut l);
+            for (_, s) in b.s.iter().rev() { step(s, &mut l); }
+            if !b.x.is_empty() { for k in &b.x { l.0 |= live[*k].0; l.1 |= live[*k].1; } }
+            if l != live[i] { live[i] = l; ch = true; }
+        }
+        if !ch { break; }
+    }
+    // a parameter has its value from the start
+    if live.first().is_some_and(|l| l.0) { return true; }
+    for b in &p.b {
+        let mut l = (false, false);
+        for k in b.t.succs().iter().chain(&b.x) { l.0 |= live[*k].0; l.1 |= live[*k].1; }
+        uses(b.t.exprs(), &mut l);
+        let thrown = b.x.iter().fold((false, false), |a, k| (a.0 | live[*k].0, a.1 | live[*k].1));
+        for (_, s) in b.s.iter().rev() { l.0 |= thrown.0; l.1 |= thrown.1; if step(s, &mut l) { return true; } }
+    }
+    false
 }
 
 pub fn preds(b: &[Block]) -> Vec<Vec<usize>> {
@@ -630,7 +786,8 @@ fn diamonds(p: &mut Proc) -> bool {
                 let (Some((t1, v1, j1)), Some((t2, v2, j2))) = (sets_tmp(&p.b[a]), sets_tmp(&p.b[b])) else { continue };
                 if t1 != t2 || j1 != j2 || !one(a) || !one(b) { continue; }
                 let pc = p.b[a].s[0].0;
-                p.b[i].s.push((pc, S::Set(t1, cond(&c, v1, v2))));
+                let v = if p.b[b].pc < p.b[a].pc { cond(&not(&c), v2, v1) } else { cond(&c, v1, v2) };
+                p.b[i].s.push((pc, S::Set(t1, v)));
                 p.b[i].t = T::Jump(j1);
                 return true;
             }
@@ -677,19 +834,27 @@ fn pull(p: &mut Proc) -> bool {
         // not into a loop: that is its FOR
         if loops_back(&p.b, j) { continue; }
         if p.b.iter().any(|b| b.x.contains(&j)) { continue; }
+        // other temporaries that every way in sets just before
+        let run = |q: usize| -> Vec<u32> { p.b[q].s.iter().rev().map_while(|(_, s)| if let S::Set(t, _) = s { if let E::Tmp { id, .. } = &**t { Some(*id) } else { None } } else { None }).collect() };
+        let mut all = run(pr[j][0]);
+        for &q in &pr[j][1..] { let r = run(q); all.retain(|i| r.contains(i)); }
+        all.retain(|&i| i != id);
+        let more = |uses: &dyn Fn(u32) -> u32| -> Option<Vec<u32>> { let mut v = vec![id]; for &i in &all { let n = uses(i); if n > 0 { if u.get(&i) != Some(&n) { return None; } v.push(i); } } Some(v) };
         if let Some((pc, s)) = p.b[j].s.first().cloned() {
             if s.uses(id) != total { continue; }
+            let Some(ids) = more(&|i| s.uses(i)) else { continue };
             for &q in &pr[j] { p.b[q].s.push((pc, s.clone())); }
             p.b[j].s.remove(0);
             // each way now has its own copy of the temporary
-            split_tmp(p, &pr[j], id);
+            for id in ids { split_tmp(p, &pr[j], id); }
             return true;
         }
         let n: u32 = p.b[j].t.exprs().iter().map(|e| e.uses_tmp(id)).sum();
         if n != total { continue; }
         let t = p.b[j].t.clone();
+        let Some(ids) = more(&|i| t.exprs().iter().map(|e| e.uses_tmp(i)).sum()) else { continue };
         for &q in &pr[j] { p.b[q].t = t.clone(); }
-        split_tmp(p, &pr[j], id);
+        for id in ids { split_tmp(p, &pr[j], id); }
         return true;
     }
     false
