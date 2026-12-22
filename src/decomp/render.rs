@@ -188,7 +188,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 if let Some(p) = self.cx.place(e, want) { if let Some(t) = self.place_text(&p) { return v(t, PRIM, p.ty); } }
                 let w = x.words();
                 if w == 2 && *n == 1 {
-                    let f = if *off == 0 { self.inline("LowHalf", "u: LONG UNSPECIFIED", "UNSPECIFIED", &[&[0o154]]) } else { self.inline("HighHalf", "u: LONG UNSPECIFIED", "UNSPECIFIED", &[&[0o156], &[0o154]]) };
+                    let f = if *off == 0 { self.inline("LowHalf", "u: LONG UNSPECIFIED", "UNSPECIFIED", &[&[0o244]]) } else { self.inline("HighHalf", "u: LONG UNSPECIFIED", "UNSPECIFIED", &[&[0o246], &[0o244]]) };
                     return v(format!("{f}[{}]", self.loose(x, 2)), PRIM, T_UNSPEC);
                 }
                 if *n == 1 { return v(format!("LOOPHOLE[{}, {}][{off}]", self.expr(x, 0), raw_type(w)), PRIM, T_UNSPEC); }
@@ -204,12 +204,13 @@ impl<'c, 'a> Ren<'c, 'a> {
             }
             E::Room(n) => { self.bad(format!("a string of {n} characters made in the middle")); v(format!("[{n}]"), PRIM, want) }
             E::CodeAddr(_) => { self.bad("the address of a constant"); v("NIL", PRIM, 0) }
-            E::LA { .. } | E::GA { .. } => self.address(e, want, false),
+            E::LA { .. } | E::GA { .. } => self.short_address(e, self.address(e, want, false)),
             E::Lp(p) if matches!(&**p, E::Cond { .. }) => { let E::Cond { c, a, b, .. } = &**p else { unreachable!() }; self.val(&E::Cond { c: c.clone(), a: x(E::Lp(a.clone())), b: x(E::Lp(b.clone())), n: 2 }, want) }
             E::Lp(p) => {
                 if let E::Str { .. } = &**p { if s.referent(want).is_some_and(|(r, _)| s.is_string_body(r)) { return self.val(p, want); } return if s.long_string != 0 { v(self.expr(p, 0), PRIM, s.long_string) } else { v(format!("LONG[{}]", self.expr(p, 0)), PRIM, 0) }; }
                 if matches!(&**p, E::LA { .. } | E::GA { .. }) || matches!(&**p, E::Bin { op: Op::Add, .. }) {
                     let x = self.address(p, want, false);
+                    if self.global(p) && (x.addr.is_some() || matches!(&**p, E::GA { .. })) { return x; }
                     if x.addr.is_some() { return if s.referent(want).is_some_and(|r| r.1) { x } else { V { s: format!("LONG[{}]", x.s), p: PRIM, ..x } }; }
                 }
                 // where a long pointer is wanted a short one will do
@@ -234,11 +235,11 @@ impl<'c, 'a> Ren<'c, 'a> {
             E::OrIf(a, b) => fit(format!("{} OR {}", self.at(a, T_BOOL, OR), self.at(b, T_BOOL, OR + 1)), OR, T_BOOL),
             E::Bin { op, num, w, a, b } => if op.is_rel() { self.relation(*op, *num, *w, a, b) } else { self.arith(e, *op, *num, *w, a, b, want) },
             E::MulL(a, b) => {
-                let f = self.inline("LongMult", "CARDINAL, CARDINAL", "LONG CARDINAL", &[&[0o171], &[0o153]]);
+                let f = self.inline("LongMult", "CARDINAL, CARDINAL", "LONG CARDINAL", &[&[0o274], &[0o242]]);
                 v(format!("{f}[{}, {}]", self.as_int(a, false, ANY).s, self.as_int(b, false, ANY).s), PRIM, self.long_card())
             }
             E::LDiv { rem, a, b } => {
-                let f = if *rem { self.op("LongMod", "LONG CARDINAL, CARDINAL", "CARDINAL", &[&[0o370, 0o37], &[0o153], &[0o156], &[0o154]]) } else { self.inline("LongDiv", "num: LONG CARDINAL, den: CARDINAL", "CARDINAL", &[&[0o370, 0o37]]) };
+                let f = if *rem { self.op("LongMod", "LONG CARDINAL, CARDINAL", "CARDINAL", &[&[0o370, 0o37], &[0o242], &[0o246], &[0o244]]) } else { self.inline("LongDiv", "num: LONG CARDINAL, den: CARDINAL", "CARDINAL", &[&[0o370, 0o37]]) };
                 v(format!("{f}[{}, {}]", self.loose(a, 2), self.as_int(b, false, ANY).s), PRIM, T_CARD)
             }
             E::Cat(parts) => self.cat(e, parts, want),
@@ -381,7 +382,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 // an address inside what a pointer points to
                 if op == Op::Add && (s.referent(want).is_some() || want == 0 && (s.referent(ta).is_some() || s.referent(tb).is_some() || matches!(&**a, E::MulL(..)))) {
                     let x = self.address(e, want, true);
-                    if x.addr.is_some() { return x; }
+                    if x.addr.is_some() { return self.short_address(e, x); }
                 }
                 let (pa, pb) = (s.referent(ta).is_some() || matches!(&**a, E::Lp(_)), s.referent(tb).is_some() || matches!(&**b, E::Lp(_)));
                 if pa && pb && op == Op::Sub { return v(format!("{} - {}", self.at(a, 0, ADD), self.at(b, if ta != 0 { ta } else { 0 }, ADD + 1)), ADD, if w == 1 { T_INT } else { 0 }); }
@@ -411,7 +412,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                     if s.is_num(ta) && k > 0 && k < 15 { return v(format!("{} * {}", self.at(a, 0, MUL), num_text(1 << k)), MUL, ta); }
                     if s.is_num(ta) && !s.is_signed(ta) && k < 0 && k > -15 { return v(format!("{} / {}", self.at(a, 0, MUL), num_text(1 << -k)), MUL, T_CARD); }
                 }
-                if w == 1 { let f = self.inline("BITSHIFT", "value: UNSPECIFIED, count: INTEGER", "UNSPECIFIED", &[&[0o265]]); return v(format!("{f}[{}, {}]", self.loose(a, 1), self.as_int(b, true, ANY).s), PRIM, T_UNSPEC); }
+                if w == 1 { let f = self.inline("BITSHIFT", "value: UNSPECIFIED, count: INTEGER", "UNSPECIFIED", &[&[0o173]]); return v(format!("{f}[{}, {}]", self.loose(a, 1), self.as_int(b, true, ANY).s), PRIM, T_UNSPEC); }
                 let f = self.inline("DBITSHIFT", "value: LONG UNSPECIFIED, count: INTEGER", "LONG UNSPECIFIED", &[&[0o370, 0o27]]);
                 return v(format!("{f}[{}, {}]", self.loose(a, 2), self.as_int(b, true, ANY).s), PRIM, 0);
             }
@@ -548,6 +549,20 @@ impl<'c, 'a> Ren<'c, 'a> {
 
     /// `@place`, for an address.
     fn address(&self, e: &E, want: Ty, sum: bool) -> V {
+        let mut x = self.address_of(e, want, sum);
+        if let (true, Some(a)) = (self.global(e), &mut x.addr) { a.1 = true; }
+        x
+    }
+    /// A short address of a global variable, where Mesa's `@` gives a long one.
+    fn global(&self, e: &E) -> bool {
+        self.cx.u.long_globals && match e { E::GA { long, .. } => !long, E::Bin { op: Op::Add, w: 1, a, b, .. } => self.global(a) || self.global(b), _ => false }
+    }
+    fn short_address(&self, e: &E, x: V) -> V {
+        if !self.global(e) { return x; }
+        let f = self.inline("LowHalf", "u: LONG UNSPECIFIED", "UNSPECIFIED", &[&[0o244]]);
+        v(format!("{f}[{}]", x.s), PRIM, T_UNSPEC)
+    }
+    fn address_of(&self, e: &E, want: Ty, sum: bool) -> V {
         let s = self.s;
         let p = Rc::new(e.clone());
         let long = matches!(e, E::GA { long: true, .. }) || e.words() == 2;
@@ -631,7 +646,8 @@ impl<'c, 'a> Ren<'c, 'a> {
             }
             E::Loc { .. } | E::Glo { .. } => {
                 let a = match inner { E::Loc { lvl, wd, v, .. } => self.address(&E::LA { lvl: *lvl, wd: *wd, v: *v }, 0, false), E::Glo { wd, .. } => self.address(&E::GA { wd: *wd, long: false }, 0, false), _ => unreachable!() };
-                v(format!("LOOPHOLE[{}, POINTER TO {target}]{tail}", a.s), PRIM, tty)
+                let l = self.cx.u.long_globals && matches!(inner, E::Glo { .. });
+                v(format!("LOOPHOLE[{}, {}POINTER TO {target}]{tail}", a.s, if l { "LONG " } else { "" }), PRIM, tty)
             }
             E::Byte { p, i, off } => {
                 let t = self.type_op("Bytes", "PACKED ARRAY CARDINAL OF [0..377B]".into());
@@ -783,6 +799,11 @@ impl<'c, 'a> Ren<'c, 'a> {
         }
         // side by side on the stack is what a record is
         let n = e.words();
+        if n > 2 && parts.iter().all(|p| matches!(&**p, E::K(_) | E::KK(_))) {
+            let t = self.type_op(&format!("Words{n}"), format!("ARRAY [0..{n}) OF UNSPECIFIED"));
+            let ks: Vec<String> = parts.iter().flat_map(|p| match &**p { E::K(k) => vec![*k], E::KK(k) => vec![*k as u16, (*k >> 16) as u16], _ => vec![] }).map(num_text).collect();
+            return v(format!("{t}[{}]", ks.join(", ")), PRIM, 0);
+        }
         let names: Vec<String> = parts.iter().map(|p| raw_type(p.words())).collect();
         let f = self.op(&format!("Pack{}", parts.iter().map(|p| p.words().to_string()).collect::<Vec<_>>().join("")), &names.join(", "), &raw_type(n), &[]);
         let args: Vec<String> = parts.iter().map(|p| { let x = self.val(p, 0); if p.words() == 1 && (x.ty == 0 || s.assignable(T_UNSPEC, x.ty)) { x.s } else { format!("LOOPHOLE[{}, {}]", x.s, raw_type(p.words())) } }).collect();
@@ -1102,6 +1123,70 @@ impl<'c, 'a> Ren<'c, 'a> {
         v(format!("{f}[{}]", a.join(", ")), PRIM, if n == 1 { T_UNSPEC } else { 0 })
     }
 
+    // ------------------------------------------------------ comparing
+
+    /// The blocks of a procedure in the order its jumps reach them, with
+    /// names for what they use: the same for two compilations of one program.
+    pub fn flat(&self, p: &super::lift::Proc) -> String {
+        let name = |n: &mut u32, e: &X| e.count(&mut |e| if let E::Tmp { id, .. } = e { if let Some(t) = self.cx.tmps.borrow_mut().get_mut(id) { if t.name.is_empty() { *n += 1; t.name = format!("%{n}"); } } });
+        for t in self.cx.tmps.borrow_mut().values_mut() { t.name.clear(); }
+        let pr = super::opt::preds(&p.b);
+        let follow = |mut k: usize| { for _ in 0..p.b.len() { match p.b[k].t { T::Jump(t) if p.b[k].s.is_empty() => k = t, _ => break } } k };
+        let mut order = vec![follow(0)];
+        let mut out = String::new();
+        let mut n = 0;
+        let mut i = 0;
+        while i < order.len() {
+            let mut k = order[i];
+            out += &format!("{i}:\n");
+            i += 1;
+            let mut at = |t: usize| { let t = follow(t); match order.iter().position(|&q| q == t) { Some(p) => p, None => { order.push(t); order.len() - 1 } } };
+            loop {
+                let b = &p.b[k];
+                for (_, s) in &b.s {
+                    for e in s.exprs() { name(&mut n, e); }
+                    match s { S::Set(d, _) => name(&mut n, d), S::Extract(v, _) => for d in v.iter().filter_map(|d| d.0.as_ref()) { name(&mut n, d); }, _ => {} }
+                    for l in self.simple(s) { out += &l; out.push('\n'); }
+                }
+                for e in b.t.exprs() { name(&mut n, e); }
+                match &b.t {
+                    T::Jump(t) if pr[follow(*t)].len() == 1 && follow(*t) == *t => { k = *t; continue; }
+                    T::Jump(t) => out += &format!("go {}\n", at(*t)),
+                    T::If(c, a, b) => {
+                        let mut l = c;
+                        while let E::AndIf(p, _) | E::OrIf(p, _) = &**l { l = p; }
+                        let swap = matches!(&**l, E::Not(_) | E::Bin { op: Op::Ne | Op::Ge | Op::Gt, .. });
+                        let (c, a, b) = if swap { (not(c), b, a) } else { (c.clone(), a, b) };
+                        let (a, b) = (at(*a), at(*b));
+                        out += &format!("if {} go {a} else {b}\n", self.expr(&c, T_BOOL));
+                    }
+                    T::Switch(e, v, d) => { let v: Vec<usize> = v.iter().map(|t| at(*t)).collect(); out += &format!("select {} {v:?} {}\n", self.expr(e, 0), at(*d)); }
+                    T::Ret(v) => out += &format!("return {}\n", self.expr(&cat_e(v.clone()), 0)),
+                    T::Resume(v) => out += &format!("resume {}\n", self.expr(&cat_e(v.clone()), 0)),
+                    T::Never => {}
+                    T::Reject => out += "reject\n",
+                    T::Leave { lvl, .. } => out += &format!("leave {lvl}\n"),
+                }
+                break;
+            }
+        }
+        // temporaries, also those of an earlier decompilation, in order
+        let mut seen: Vec<&str> = vec![];
+        let mut t = String::new();
+        let mut rest = &out[..];
+        let word = |c: char| c.is_ascii_alphanumeric();
+        while let Some(c) = rest.chars().next() {
+            let n = if word(c) { rest.find(|c| !word(c)).unwrap_or(rest.len()) } else { c.len_utf8() + if c == '%' { rest[1..].bytes().take_while(u8::is_ascii_digit).count() } else { 0 } };
+            let (w, more) = rest.split_at(n);
+            rest = more;
+            if n > 1 && w.starts_with(['%', 't']) && w[1..].bytes().all(|c| c.is_ascii_digit()) {
+                let k = seen.iter().position(|s| *s == w).unwrap_or_else(|| { seen.push(w); seen.len() - 1 });
+                t += &format!("t{}", k + 1);
+            } else { t += w; }
+        }
+        t
+    }
+
     // ------------------------------------------------------ statements
 
     /// A test of a SELECT whose value has type `t`.
@@ -1164,11 +1249,12 @@ impl<'c, 'a> Ren<'c, 'a> {
                     Head::While(c) => format!("WHILE {} DO", self.expr(c, T_BOOL)),
                     Head::Until(c) => format!("UNTIL {} DO", self.expr(c, T_BOOL)),
                     Head::For { v: x, a, b, closed, down, cond } => {
-                        let (t, ty) = self.control(x, &mut fresh);
+                        let through = matches!(&**x, E::K(_));
+                        let (t, ty) = if through { (String::new(), T_CARD) } else { self.control(x, &mut fresh) };
                         let c = match cond { Some(c) => format!(" UNTIL {}", self.expr(c, T_BOOL)), None => String::new() };
                         let (lo, hi) = if *down { (b, a) } else { (a, b) };
                         let (l, r) = (self.expr(lo, ty), self.expr(hi, ty));
-                        format!("FOR {t} {}IN [{l}..{r}{}{c} DO", if *down { "DECREASING " } else { "" }, if *closed { "]" } else { ")" })
+                        format!("{}{}[{l}..{r}{}{c} DO", if through { "THROUGH ".to_string() } else { format!("FOR {t} ") }, match (*down, through) { (true, false) => "DECREASING IN ", (false, false) => "IN ", (true, true) => "DECREASING ", _ => "" }, if *closed { "]" } else { ")" })
                     }
                     Head::Seq { v: x, a, b, cond } => {
                         let (t, ty) = self.control(x, &mut fresh);

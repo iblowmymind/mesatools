@@ -44,6 +44,8 @@ pub struct Unit {
     pub source: String,
     pub sym_source: String,
     pub source_file: String,
+    /// `@` of a global variable is a LONG POINTER (compiled without /o).
+    pub long_globals: bool,
 }
 
 impl Unit {
@@ -155,6 +157,7 @@ fn module_unit(b: &Bcd, m: &Module, file: &str, syms: &[SymSource]) -> Result<Un
         imports: b.imports().iter().map(|i| b.name(i.name)).collect(),
         source: base_name(file),
         source_file,
+        long_globals: m.flags & 0x0008 != 0,
     })
 }
 
@@ -200,6 +203,7 @@ pub fn from_listing(text: &str, file: &str, syms: &[SymSource], want: Option<&st
             exports: Vec::new(),
             source: base_name(file),
             source_file: String::new(),
+            long_globals: false,
         })));
     }
     Ok(v)

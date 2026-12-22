@@ -16,7 +16,7 @@ use std::rc::Rc;
 
 /// A module's text, and the procedures that could not be written.
 pub struct Output { pub text: String, pub failed: Vec<(String, String)>, pub procs: usize,
-    /// The text of each procedure written, by entry index.
+    /// The statements and jumps of each procedure written, by entry index.
     pub texts: BTreeMap<u32, String> }
 
 /// ENABLE: catch index, first pc, pc after, level.
@@ -36,6 +36,8 @@ struct M<'c, 'a> {
     failed: Vec<(String, String)>,
     procs: usize,
     texts: BTreeMap<u32, String>,
+    /// The catch phrases of the procedure at hand.
+    caught: RefCell<BTreeMap<u32, Proc>>,
     descs: RefCell<HashMap<u32, Rc<HashMap<u32, X>>>>,
     /// LOCKS: the lock, and the parameter it is found with, and its type.
     locks: Option<(String, String, String)>,
@@ -48,7 +50,7 @@ pub fn module(u: &Unit) -> Output {
     let cx = Cx::new(u, Some(&s));
     let (catch_pcs, enables) = catch_table(u);
     let r = Ren::new(&cx, &s);
-    let mut m = M { gstrings: Default::default(), u, s: &s, cx: &cx, r, catch_pcs, enables, failed: vec![], procs: 0, texts: BTreeMap::new(), descs: Default::default(), locks: None };
+    let mut m = M { gstrings: Default::default(), u, s: &s, cx: &cx, r, catch_pcs, enables, failed: vec![], procs: 0, texts: BTreeMap::new(), caught: Default::default(), descs: Default::default(), locks: None };
     m.module()
 }
 
@@ -139,6 +141,7 @@ impl<'c, 'a> M<'c, 'a> {
         }
         super::opt::run(self.cx, &mut p)?;
         super::opt::reduce(&mut p);
+        if let Kind::Catch(k) = kind { self.caught.borrow_mut().insert(k, p.clone()); }
         let extra = Extra { catches: phrases, enables: en.iter().map(|e| (e.catch, e.lo, e.hi)).collect(), spill: Default::default() };
         let mut t = tree::build(&p.b, &extra);
         // a loop that turned out not to be a FOR has its value in the variable
@@ -250,6 +253,15 @@ impl<'c, 'a> M<'c, 'a> {
         levels
     }
 
+    /// Keep what a procedure does, for comparing it with another compilation.
+    fn flat(&mut self, e: u32, p: &Proc) {
+        self.r.catches.replace(HashMap::new());
+        let ops = self.cx.ops.borrow().clone();
+        let mut t = self.r.flat(p);
+        for c in self.caught.borrow().values() { t += "catch\n"; t += &self.r.flat(c); }
+        self.cx.ops.replace(ops);
+        self.texts.insert(e, t);
+    }
     /// Variables of blocks that have procedures inside them.
     fn hoisted(&self, b: u32) -> Vec<Field> {
         if b == lift::NO_BODY { return vec![]; }
@@ -298,8 +310,10 @@ impl<'c, 'a> M<'c, 'a> {
     fn proc_text(&mut self, e: u32, ind: usize, nested: Vec<String>) -> Result<(Vec<String>, bool)> {
         let start = *self.u.entries.get(e as usize).ok_or_else(|| anyhow::anyhow!("no entry point"))?;
         let b = lift::body_of(self.s, Kind::Proc(e));
+        self.caught.borrow_mut().clear();
         let (t, p) = self.body(Kind::Proc(e), start, b, 0, &[])?;
         self.cx.variants.borrow_mut().clear();
+        self.flat(e, &p);
         self.r.trouble.borrow_mut().clear();
         let s = self.s;
         let ty = self.cx.procs.get(&e).map_or(0, |&i| s.st.id_type(i));
@@ -362,7 +376,7 @@ impl<'c, 'a> M<'c, 'a> {
         let mut v = vec![];
         match r {
             Ok((body, _)) if body.is_empty() => v.push(format!("{head}}};")),
-            Ok((body, _)) => { self.texts.insert(e, body.join("\n")); v.push(head); v.extend(body); v.push(format!("{pad}  }};")); }
+            Ok((body, _)) => { v.push(head); v.extend(body); v.push(format!("{pad}  }};")); }
             Err(why) => {
                 self.failed.push((s.id(id), why.to_string()));
                 v.push(format!("{pad}-- NOT DECOMPILED: {}: {why}", s.id(id)));
@@ -404,7 +418,7 @@ impl<'c, 'a> M<'c, 'a> {
         let (mut main, mut inits) = (vec![], HashMap::new());
         self.procs += 1;
         match self.main_body(&vars) {
-            Ok((m, i)) => { self.texts.insert(0, m.join("\n")); main = m; inits = i; }
+            Ok((m, i)) => { main = m; inits = i; }
             Err(e) => { self.failed.push((self.u.name.clone(), e.to_string())); main.push(format!("  -- NOT DECOMPILED: the main body: {e}")); }
         }
         for &id in &ids {
@@ -427,7 +441,7 @@ impl<'c, 'a> M<'c, 'a> {
             items.push((id, lines));
         }
         // the heading, now that the names used are known
-        let kind = if ids.iter().any(|&i| s.id(i) == "LOCK" && s.under(st.id_type(i)) == s.under(T_LOCK)) { "MONITOR" } else if root != lift::NO_BODY && (st.bb_monitored(root) || lift::bodies(s).iter().any(|&b| st.bb_nesting(b) != crate::mesac::symtab::body::CATCH && (st.bb_entry(b) || st.bb_internal(b)))) { "MONITOR" } else { "PROGRAM" };
+        let kind = if ids.iter().any(|&i| s.id(i) == "LOCK" && s.under(st.id_type(i)) == s.under(T_LOCK)) { "MONITOR" } else if root != lift::NO_BODY && (st.bb_monitored(root) || lift::bodies(s).iter().any(|&b| st.bb_nesting(b) != crate::mesac::symtab::body::CATCH && (st.bb_entry(b)))) { "MONITOR" } else { "PROGRAM" };
         out.push(format!("-- {}.mesa, decompiled from {} ({}) by mesatools", self.u.name, self.u.source, self.u.sym_source));
         if !self.u.source_file.is_empty() { out.push(format!("-- compiled from {}", self.u.source_file)); }
         for (n, w) in &self.failed { out.push(format!("-- NOT DECOMPILED: {n}: {w}")); }
@@ -480,8 +494,10 @@ impl<'c, 'a> M<'c, 'a> {
     fn main_body(&mut self, vars: &[Field]) -> Result<(Vec<String>, HashMap<SEIndex, String>)> {
         let Some(&start) = self.u.entries.first() else { return Ok((vec![], HashMap::new())) };
         let b = lift::body_of(self.s, Kind::Proc(0));
+        self.caught.borrow_mut().clear();
         let (mut t, p) = self.body(Kind::Proc(0), start, b, 0, &[])?;
         self.cx.variants.borrow_mut().clear();
+        self.flat(0, &p);
         self.r.trouble.borrow_mut().clear();
         self.r.results.replace(vec![]);
         names(self, &t, &p, 0);

@@ -103,10 +103,10 @@ fn one(index: &Index, path: &Path, work: &Path, show: bool) -> Report {
     };
     r.t.compiled = 1;
     let Some(ours) = side(&obj) else { r.lines.push("our object is unreadable".into()); return r };
-    // what our object decompiles to: the same text means the same program
+    // what our object decompiles to: the same statements and jumps, or not
     let twice = Bcd::parse(&to_words(&obj)).ok().and_then(|b| input::from_bcd(&b, "", &[], None).into_iter().next()).and_then(|u| u.1.ok())
         .and_then(|u| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| emit::module(&u))).ok());
-    if let (Some(d), Some(t)) = (std::env::var_os("DECOMP_KEEP"), &twice) { let _ = std::fs::write(Path::new(&d).join(format!("{name}.again")), &t.text); }
+    if let (Some(d), Some(t)) = (std::env::var_os("DECOMP_KEEP"), &twice) { let _ = std::fs::write(Path::new(&d).join(format!("{name}.again")), &t.text); let _ = std::fs::write(Path::new(&d).join(format!("{name}.bcd")), &obj); }
     let failed: Vec<&String> = out.failed.iter().map(|f| &f.0).collect();
     for (p, &at) in &theirs.procs {
         if failed.iter().any(|f| *f == p) || p == "(main body)" && failed.iter().any(|f| f.eq_ignore_ascii_case(&u.name)) { continue; }
@@ -119,9 +119,14 @@ fn one(index: &Index, path: &Path, work: &Path, show: bool) -> Report {
         if shape { r.t.shape += 1; }
         let again = matches!((theirs.names.get(p).and_then(|e| out.texts.get(e)), ours.names.get(p).and_then(|e| twice.as_ref()?.texts.get(e))), (Some(x), Some(y)) if x == y);
         if again && !shape { r.t.again += 1; }
+        if let (false, false, Some(d)) = (again, shape, std::env::var_os("DECOMP_KEEP")) {
+            let t = |t: Option<&String>| t.cloned().unwrap_or_default();
+            let _ = std::fs::write(Path::new(&d).join(format!("{name}.{p}.1")), t(theirs.names.get(p).and_then(|e| out.texts.get(e))));
+            let _ = std::fs::write(Path::new(&d).join(format!("{name}.{p}.2")), t(ours.names.get(p).and_then(|e| twice.as_ref()?.texts.get(e))));
+        }
         let k = a.iter().zip(&b).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));
         let part = |v: &[String]| v[k.min(v.len())..(k + 6).min(v.len())].join("; ");
-        r.lines.push(format!("DIFFERS{} {p} at {k} of {}/{}: theirs {} / ours {}", if again { " (same text)" } else { "" }, a.len(), b.len(), part(&a), part(&b)));
+        r.lines.push(format!("DIFFERS{} {p} at {k} of {}/{}: theirs {} / ours {}", if again { " (same statements)" } else { "" }, a.len(), b.len(), part(&a), part(&b)));
     }
     if r.t.same == r.t.procs && theirs.code == ours.code { r.t.same_module = 1; }
     r
@@ -170,7 +175,7 @@ pub fn run(target: &Path) -> Result<String> {
         writeln!(o, "{} ({}): {}/{} procedures the same{}", r.name, files[*i].strip_prefix(&root).unwrap_or(&files[*i]).display(), a.same, a.procs, if a.same_module == 1 { ", code identical" } else if a.compiled == 0 { ", NOT COMPILED" } else { "" })?;
         for l in &r.lines { writeln!(o, "  {l}")?; }
     }
-    writeln!(o, "{} modules: {} written whole, {} compile, {} with identical code; {} procedures: {} written, {} compiled again: {} to the same instructions, {} to the same but for operands, {} otherwise to code that decompiles to the same text",
+    writeln!(o, "{} modules: {} written whole, {} compile, {} with identical code; {} procedures: {} written, {} compiled again: {} to the same instructions, {} to the same but for operands, {} otherwise to code with the same statements and jumps",
         t.modules, t.whole, t.compiled, t.same_module, t.procs, t.written, t.tried, t.same, t.shape - t.same, t.again)?;
     Ok(o)
 }

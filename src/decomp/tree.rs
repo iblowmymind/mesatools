@@ -147,7 +147,34 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
         v = tidy(v, &mut fresh);
         if v == was { break; }
     }
+    let mut n = BTreeMap::new();
+    each(&v, &mut |e| tmps_in(e, &mut n));
+    for b in extra.catches.values() { each(b, &mut |e| tmps_in(e, &mut n)); }
+    limits(&mut v, &n);
     v
+}
+fn tmps_in(e: &X, n: &mut BTreeMap<u32, u32>) { e.count(&mut |e| if let E::Tmp { id, .. } = e { *n.entry(*id).or_default() += 1; }); }
+
+/// `t ← n; FOR i IN [0..t)`: the limit goes in its place, and a control
+/// variable that nothing looks at goes away.  `n` has the uses of each temporary.
+fn limits(v: &mut Vec<A>, n: &BTreeMap<u32, u32>) {
+    let mut i = 0;
+    while i < v.len() {
+        if let [.., A::S(_, S::Set(t, e)), A::Loop(_, Head::For { a, b, .. }, _)] = &mut v[..=i] {
+            if let E::Tmp { id, .. } = &**t { if b == t && n.get(id) == Some(&2) && !a.acts() { *b = e.clone(); v.remove(i - 1); i -= 1; } }
+        }
+        match &mut v[i] {
+            A::If(_, a, b) | A::Block(_, a, b) => { limits(a, n); limits(b, n); }
+            A::Loop(_, h, b) => {
+                if let Head::For { v, .. } = h { if matches!(&**v, E::Tmp { id, .. } if n.get(id) == Some(&1)) { *v = x(E::K(0)); } }
+                limits(b, n);
+            }
+            A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => limits(b, n),
+            A::Select(_, arms, d) => { for a in arms { limits(&mut a.1, n); } limits(d, n); }
+            _ => {}
+        }
+        i += 1;
+    }
 }
 
 /// A catch phrase that goes on with the next turn of a loop around it.
@@ -242,7 +269,8 @@ pub fn falls(v: &[A]) -> bool {
         Some(A::Select(_, arms, d)) => arms.iter().any(|a| falls(&a.1)) || falls(d),
         Some(A::Block(l, b, h)) => falls(b) || falls(h) && count(b, &A::Goto(*l)) > 0,
         Some(A::Loop(id, h, b)) => !matches!(h, Head::Ever) || count(b, &A::Exit(*id)) > 0,
-        Some(A::Enable(_, b) | A::Scope(_, b)) => falls(b),
+        Some(A::Enable(_, b)) => falls(b) || matches!(b.first(), Some(A::Catch(_, c)) if count(c, &A::Continue) > 0),
+        Some(A::Scope(_, b)) => falls(b),
         Some(A::S(_, S::Do(e))) => !matches!(&**e, E::Call(c) if matches!(c.to, Callee::Sys(0o42..=0o47))),
         Some(A::S(..) | A::Catch(..)) => true,
     }
@@ -287,12 +315,35 @@ fn tail(v: &mut Vec<A>, w: &A, to: &[A]) {
 fn conts(v: &mut Vec<A>, w: &A) {
     if v.last() == Some(w) && v.len() > 1 { let g = v.pop().unwrap(); conts(v, w); v.push(g); return; }
     match v.last_mut() {
-        Some(A::S(..)) => { let n = v.len(); let k = v[..n - 1].iter().rev().take_while(|a| matches!(a, A::Catch(..))).count(); swap(&mut v[n - 1 - k..n - 1], w, &A::Continue, true); }
+        Some(A::S(..)) => { let n = v.len(); let k = v[..n - 1].iter().rev().take_while(|a| matches!(a, A::Catch(..))).count(); for a in &mut v[n - 1 - k..n - 1] { if let A::Catch(_, b) = a { goes_on(b, w); } } }
         Some(A::If(_, a, b) | A::Block(_, a, b)) => { conts(a, w); conts(b, w); }
         Some(A::Select(_, arms, d)) => { for a in arms { conts(&mut a.1, w); } conts(d, w); }
-        Some(A::Enable(_, b) | A::Scope(_, b)) => conts(b, w),
+        Some(A::Enable(_, b)) => { conts(b, w); if let Some(A::Catch(_, c)) = b.first_mut() { goes_on(c, w); } }
+        Some(A::Scope(_, b)) => conts(b, w),
         _ => {}
     }
+}
+/// The GO TOs in a catch phrase, but not in others inside it, as CONTINUEs.
+fn goes_on(v: &mut [A], w: &A) {
+    for a in v {
+        if a == w { *a = A::Continue; continue; }
+        match a {
+            A::If(_, a, b) | A::Block(_, a, b) => { goes_on(a, w); goes_on(b, w); }
+            A::Loop(_, _, b) | A::Scope(_, b) => goes_on(b, w),
+            A::Select(_, arms, d) => { for a in arms { goes_on(&mut a.1, w); } goes_on(d, w); }
+            _ => {}
+        }
+    }
+}
+/// Whether a catch phrase in these goes to `w`.
+fn thrown(v: &[A], w: &A) -> bool {
+    v.iter().any(|a| match a {
+        A::Catch(_, b) => count(b, w) > 0,
+        A::If(_, a, b) | A::Block(_, a, b) => thrown(a, w) || thrown(b, w),
+        A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) => thrown(b, w),
+        A::Select(_, arms, d) => arms.iter().any(|a| thrown(&a.1, w)) || thrown(d, w),
+        _ => false,
+    })
 }
 /// How often each label outside is gone to (not from inner loops).
 fn gotos(v: &[A], m: &mut BTreeMap<usize, usize>, top: bool) {
@@ -340,9 +391,20 @@ fn tidy(v: Vec<A>, fresh: &mut usize) -> Vec<A> {
                 let mut body = tidy(body, fresh);
                 let h = tidy(h, fresh);
                 let w = A::Goto(l);
+                // what comes first needs no label
+                let k = body.iter().take_while(|a| matches!(a, A::S(..))).count();
+                out.extend(body.drain(..k));
                 let total = count(&body, &w);
                 if total == 0 { out.extend(body); continue; }
-                if h.len() == 1 && short(&h) && (total == 1 || !matches!(h[0], A::Ret(..) | A::Never)) || total == 1 && false {
+                // what comes out of the end of the body goes past the exit
+                let through = falls(&body) && !h.is_empty();
+                // a catch phrase that goes on after its statement
+                if !through { conts(&mut body, &w); }
+                let total = count(&body, &w);
+                if total == 0 { let on = falls(&body); out.extend(body); if on { out.extend(h); } continue; }
+                // there is no RETURN in a catch phrase
+                let caught = matches!(h[..], [A::Ret(..)]) && thrown(&body, &w);
+                if h.len() == 1 && short(&h) && !caught && !falls(&body) && (total == 1 || !matches!(h[0], A::Ret(..) | A::Never)) || total == 1 && false {
                     swap(&mut body, &w, &h[0], true);
                     out.extend(body);
                     continue;
@@ -354,14 +416,13 @@ fn tidy(v: Vec<A>, fresh: &mut usize) -> Vec<A> {
                         swap(lb, &w, &ex, false);
                     }
                 }
-                // a catch phrase that goes on after its statement
-                conts(&mut body, &w);
+                if through { out.push(A::Block(l, body, h)); continue; }
                 let mut b2 = body.clone();
                 tail(&mut b2, &w, &[]);
                 let left = count(&b2, &w);
                 if left == 0 { out.extend(b2); out.extend(h); continue; }
                 if left == total && !falls(&body) { out.push(A::Block(l, body, h)); continue; }
-                if h.len() == 1 && matches!(&h[0], A::Ret(_, v) if v.is_empty()) { swap(&mut body, &w, &h[0], true); out.extend(body); if falls(&out) { out.extend(h); } continue; }
+                if h.len() == 1 && !caught && matches!(&h[0], A::Ret(_, v) if v.is_empty()) { swap(&mut body, &w, &h[0], true); out.extend(body); if falls(&out) { out.extend(h); } continue; }
                 // part of the ways fall into it: `EXITS L => NULL`, then the code
                 if h.is_empty() { out.push(A::Block(l, b2, vec![])); continue; }
                 out.push(A::Block(l, b2, vec![]));
@@ -703,12 +764,13 @@ pub type Labels = HashMap<usize, String>;
 fn show(v: &[A], n: usize) {
     let p = "  ".repeat(n);
     for a in v { match a {
-        A::If(_, a, b) => { eprintln!("{p}If"); show(a, n + 1); eprintln!("{p}Else"); show(b, n + 1); }
+        A::If(c, a, b) => { eprintln!("{p}If {}", short_text(c)); show(a, n + 1); eprintln!("{p}Else"); show(b, n + 1); }
         A::Block(l, a, b) => { eprintln!("{p}Block {l}"); show(a, n + 1); eprintln!("{p}Exits {l}"); show(b, n + 1); }
-        A::Loop(l, _, b) => { eprintln!("{p}Loop {l}"); show(b, n + 1); }
+        A::Loop(l, h, b) => { eprintln!("{p}Loop {l} {}", short_text(h)); show(b, n + 1); }
         A::Enable(l, b) => { eprintln!("{p}Enable {l}"); show(b, n + 1); }
         A::Catch(l, b) => { eprintln!("{p}Catch {l}"); show(b, n + 1); }
-        A::S(pc, _) => eprintln!("{p}S {pc:x}"),
+        A::S(pc, s) => eprintln!("{p}S {pc:x} {}", short_text(s)),
         a => eprintln!("{p}{}", format!("{a:?}").chars().take(60).collect::<String>()),
     } }
 }
+fn short_text(d: &dyn std::fmt::Debug) -> String { format!("{d:?}").chars().take(230).collect() }

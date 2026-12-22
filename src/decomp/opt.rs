@@ -151,7 +151,8 @@ fn copies(p: &mut Proc) -> bool {
             // t ← v; ...; a ← t, and t is not wanted elsewhere
             if let S::Set(a, t) = &b.s[k].1 {
                 if let (E::Tmp { id, .. }, E::Loc { lvl: 0, wd, n, v }) = (&**t, &**a) {
-                    if *v != 0 && d.get(id) == Some(&1) && !shared(*wd, *n) && u.get(id).copied().unwrap_or(0) > 1 && k > 0 {
+                    if *v != 0 && d.get(id) == Some(&1) && u.get(id).copied().unwrap_or(0) > 1 && k > 0 {
+                        let out = shared(*wd, *n);
                         let (id, a) = (*id, a.clone());
                         if let Some(i) = (0..k).rev().find(|&i| matches!(&b.s[i].1, S::Set(q, _) if matches!(&**q, E::Tmp { id: q, .. } if *q == id))) {
                             let S::Set(_, v) = &b.s[i].1 else { unreachable!() };
@@ -160,9 +161,12 @@ fn copies(p: &mut Proc) -> bool {
                             let v = v.clone();
                             let mut left = u[&id];
                             let mut j = i + 1;
-                            while j < b.s.len() && left > 0 { left -= b.s[j].1.uses(id).min(left); if left > 0 && j > k && clash(&b.s[j].1, &a) { break; } j += 1; }
-                            if j == b.s.len() { left -= b.t.exprs().iter().map(|e| e.uses_tmp(id)).sum::<u32>().min(left); }
-                            if quiet && left == 0 {
+                            // a variable that others can reach may change in a call
+                            let calls = |e: &X| e.any(&mut |e| matches!(e, E::Call(_)));
+                            let mut called = false;
+                            while j < b.s.len() && left > 0 { called |= j > k && b.s[j].1.exprs().into_iter().any(calls); left -= b.s[j].1.uses(id).min(left); if left > 0 && j > k && clash(&b.s[j].1, &a) { break; } j += 1; }
+                            if j == b.s.len() && left > 0 { called |= b.t.exprs().into_iter().any(calls); left -= b.t.exprs().iter().map(|e| e.uses_tmp(id)).sum::<u32>().min(left); }
+                            if quiet && left == 0 && !(out && called) {
                                 b.s[i].1 = S::Set(a.clone(), v);
                                 b.s.remove(k);
                                 for (_, s) in b.s[i + 1..].iter_mut() { if s.uses(id) > 0 { *s = s.map(&mut |e| map_tmp(e, id, &a)); } }
