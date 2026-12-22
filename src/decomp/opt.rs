@@ -7,7 +7,7 @@ use super::lift::{Kind, Proc};
 use super::place::*;
 use super::sym::Ty;
 use anyhow::{bail, Result};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
     super::big::run(cx, p)?;
@@ -575,6 +575,17 @@ fn params(cx: &Cx, p: &mut Proc) {
         fn go(e: &X, id: u32, h: &[(u32, u32, X)]) -> X {
             let (off, n) = match &**e { E::Sub { e, off, n } if matches!(&**e, E::Tmp { id: i, .. } if *i == id) => (*off, *n), E::Tmp { id: i, n } if *i == id => (0, *n), _ => (0, 0) };
             if n > 0 { if let Some(q) = h.iter().find(|q| q.0 <= off && off + n <= q.0 + q.1) { return x(sub_e(q.2.clone(), off - q.0, n)); } return e.clone(); }
+            if e.uses_tmp(id) == 0 { return e.clone(); }
+            x(e.map(&mut |k| go(k, id, h)))
+        }
+        for b in p.b.iter_mut() { for (_, s) in b.s.iter_mut() { *s = s.map(&mut |e| go(e, id, &homes)); } b.t = b.t.map(&mut |e| go(e, id, &homes)); }
+    }
+    if cx.sym.is_none() {
+        let set: HashSet<u32> = counts(p).1.into_keys().collect();
+        let homes: Vec<(u32, u32, u32)> = names.iter().filter(|n| !set.contains(&n.2)).copied().collect();
+        fn go(e: &X, id: u32, h: &[(u32, u32, u32)]) -> X {
+            let (off, n) = match &**e { E::Sub { e, off, n } if matches!(&**e, E::Tmp { id: i, .. } if *i == id) => (*off, *n), E::Tmp { id: i, n } if *i == id => (0, *n), _ => (0, 0) };
+            if n > 0 { if let Some(q) = h.iter().find(|q| q.0 <= off && off + n <= q.0 + q.1) { return x(sub_e(x(E::Tmp { id: q.2, n: q.1 }), off - q.0, n)); } return e.clone(); }
             if e.uses_tmp(id) == 0 { return e.clone(); }
             x(e.map(&mut |k| go(k, id, h)))
         }

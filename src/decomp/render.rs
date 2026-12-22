@@ -54,6 +54,11 @@ pub struct Ren<'c, 'a> {
     pub scopes: RefCell<Vec<Vec<Field>>>,
     pub results: RefCell<Vec<Field>>,
     pub consts: RefCell<BTreeMap<u32, (SEIndex, Ty, u32)>>,
+    /// Without symbols: the words of the frame and of the global frame in use.
+    pub frame: RefCell<Vec<(u32, u32, bool)>>,
+    pub globs: RefCell<Vec<(u32, u32, bool)>>,
+    /// How many catch phrases the text is in.
+    pub depth: Cell<u32>,
     /// Constants of procedures, which are declared with the module when used.
     pub inner_consts: RefCell<HashMap<SEIndex, Vec<u16>>>,
 }
@@ -62,7 +67,7 @@ fn paren(v: &V, p: u8) -> String { if v.p < p { format!("({})", v.s) } else { v.
 
 impl<'c, 'a> Ren<'c, 'a> {
     pub fn new(cx: &'c Cx<'a>, s: &'a Sym<'a>) -> Self {
-        Ren { cx, s, catches: Default::default(), msg: Default::default(), trouble: Default::default(), names: Default::default(), declared: Default::default(), loop_vars: Default::default(), loop_tmps: Default::default(), inner: Cell::new(usize::MAX), ind: Cell::new(0), scopes: Default::default(), results: Default::default(), consts: Default::default(), inner_consts: Default::default() }
+        Ren { cx, s, catches: Default::default(), msg: Default::default(), trouble: Default::default(), names: Default::default(), declared: Default::default(), loop_vars: Default::default(), loop_tmps: Default::default(), inner: Cell::new(usize::MAX), ind: Cell::new(0), scopes: Default::default(), results: Default::default(), consts: Default::default(), inner_consts: Default::default(), frame: Default::default(), globs: Default::default(), depth: Cell::new(0) }
     }
     fn bad(&self, s: impl Into<String>) { let s = s.into(); let mut t = self.trouble.borrow_mut(); if !t.contains(&s) { t.push(s); } }
 
@@ -172,7 +177,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 let t = self.type_op(&format!("Words{n}"), format!("ARRAY [0..{n}) OF UNSPECIFIED"));
                 let y = self.expr(a, T_UNSPEC);
                 let t = if matches!(&**a, E::K(_)) { self.all(&t, &format!("ALL[{y}]")) } else { if a.acts() || *n > 40 { self.bad("a value repeated"); } format!("{t}[{}]", vec![y; *n as usize].join(", ")) };
-                if want != 0 && s.words(want) == *n { fit(format!("LOOPHOLE[{t}, {}]", s.type_text(want)), PRIM, want) } else { v(t, PRIM, 0) }
+                if want != 0 && s.words(want) == *n { fit(format!("LOOPHOLE[{t}, {}]", s.type_text(want)), PRIM, want) } else if *n == 2 { v(format!("LOOPHOLE[{t}, LONG UNSPECIFIED]"), PRIM, 0) } else { v(t, PRIM, 0) }
             }
             E::Sem(a) => { let y = self.val(a, 0); V { ty: self.cx.ty(e), ..y } }
             E::K(k) => {
@@ -197,6 +202,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 }
                 if *n == 1 { return v(format!("LOOPHOLE[{}, {}][{off}]", self.expr(x, 0), raw_type(w)), PRIM, T_UNSPEC); }
                 if matches!(&**x, E::Tmp { .. }) { return v(self.part_of(x, *off, &format!("{}]^", raw_type(*n))), PRIM, 0); }
+                if self.cx.sym.is_none() { return v(format!("{}[{off}..{})", self.expr(x, 0), off + n), PRIM, 0); }
                 self.bad(format!("{n} words at {off} of a value of {w}"));
                 v(format!("LOOPHOLE[{}]", self.expr(x, 0)), PRIM, 0)
             }
@@ -207,6 +213,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 let ok = s.referent(want).is_some_and(|(r, _)| s.is_string_body(r));
                 if ok { fit(t, PRIM, want) } else { v(t, PRIM, T_STRING) }
             }
+            E::Room(n) if self.cx.sym.is_none() => v(format!("[{n}]"), PRIM, want),
             E::Room(n) => { self.bad(format!("a string of {n} characters made in the middle")); v(format!("[{n}]"), PRIM, want) }
             E::CodeAddr(_) => { self.bad("the address of a constant"); v("NIL", PRIM, 0) }
             E::LA { .. } | E::GA { .. } => self.short_address(e, self.address(e, want, false)),
@@ -226,6 +233,10 @@ impl<'c, 'a> Ren<'c, 'a> {
                 x
             }
             E::Lint(a) => { if s.is_num(want) && s.words(want) == 2 { let mut x = self.as_int(a, true, ANY); x.fits = true; return x; } fit(format!("LONG[{}]", self.as_int(a, true, ANY).s), PRIM, 0) }
+            E::Link(n) if self.cx.sym.is_none() => { let t = self.cx.u.link_text(*n as usize); if self.cx.u.links.get(*n as usize).is_some_and(|l| l.kind == "var") { v(format!("@{t}"), UNARY, 0) } else { v(t, PRIM, 0) } }
+            E::PDesc(k) if self.cx.sym.is_none() => v(self.cx.u.proc_name(*k), PRIM, 0),
+            E::SDesc(k) if self.cx.sym.is_none() => v(format!("Signal{k}"), PRIM, 0),
+            E::MsgPtr if self.cx.sym.is_none() => v("@message", UNARY, 0),
             E::Link(n) => match s.link_id(*n as usize) {
                 Some(id) if s.tag(s.st.id_type(id)) == tc::TRANSFER => v(self.id(id), PRIM, s.st.id_type(id)),
                 Some(id) => V { s: format!("@{}", self.id(id)), p: UNARY, ty: 0, addr: Some((var_type(s, id), true)), fits: false },
@@ -358,6 +369,16 @@ impl<'c, 'a> Ren<'c, 'a> {
                 let t = self.type_op(&format!("Words{n}"), format!("ARRAY [0..{n}) OF UNSPECIFIED"));
                 let t = format!("{t}[{}]", w.iter().map(|w| w.to_string()).collect::<Vec<_>>().join(", "));
                 return v(if want != 0 && self.s.words(want) == n { format!("LOOPHOLE[{t}, {}]", self.s.type_text(want)) } else { t }, PRIM, want);
+            }
+        }
+        // a table that nothing names: as far as the next procedure, at most
+        if let (Some(i), 1) = (i, n) {
+            let end = self.cx.u.entries.iter().map(|&e| e as u32 / 2).filter(|&e| e > wd).min().unwrap_or(u32::MAX).min(wd + 64);
+            let w: Vec<u16> = (wd..end).map_while(|k| word(u, k as usize)).collect();
+            if !w.is_empty() {
+                let t = format!("table{wd}");
+                self.cx.ops.borrow_mut().insert(t.clone(), format!("ARRAY [0..{}) OF UNSPECIFIED = [{}]", w.len(), w.iter().map(|&w| num(w)).collect::<Vec<_>>().join(", ")));
+                return v(format!("{t}[{}]", self.as_int(i, false, ANY).s), PRIM, T_UNSPEC);
             }
         }
         self.bad(format!("the constant at word {wd:#x} of the code"));
@@ -579,7 +600,28 @@ impl<'c, 'a> Ren<'c, 'a> {
         let f = self.inline("LowHalf", "u: LONG UNSPECIFIED", "UNSPECIFIED", &[&[0o244]]);
         v(format!("{f}[{}]", x.s), PRIM, T_UNSPEC)
     }
+    /// Words of a frame in a module without symbols, as a variable or a part of one.
+    fn word(&self, lvl: Option<u32>, wd: u32) -> (String, u32, u32, bool) {
+        let (pre, set) = match lvl {
+            None => ("g".to_string(), self.globs.borrow()),
+            Some(l) if l == self.depth.get() => ("v".into(), self.frame.borrow()),
+            Some(l) => { let p = if l < self.depth.get() { "caught" } else { "outer" }; return (format!("{p}{wd}"), 0, 0, true) }
+        };
+        match set.iter().find(|w| w.0 <= wd && wd < w.0 + w.1) { Some(&(a, k, one)) => (format!("{pre}{a}"), wd - a, k, one), None => (format!("{pre}{wd}"), 0, 1, true) }
+    }
+    fn word_value(&self, lvl: Option<u32>, wd: u32, n: u32) -> V {
+        let (name, at, k, one) = self.word(lvl, wd);
+        if at == 0 && (k == n || k == 0) && (one || n > 2) { return v(name, PRIM, 0); }
+        if n == 1 { return v(format!("{name}[{at}]"), PRIM, 0); }
+        v(format!("LOOPHOLE[@{name}[{at}], POINTER TO {}]^", raw_type(n)), PRIM, 0)
+    }
+    fn word_address(&self, lvl: Option<u32>, wd: u32) -> V {
+        let (name, at, k, one) = self.word(lvl, wd);
+        if at == 0 && (one || k == 0) || at == 0 && k > 1 { v(format!("@{name}"), UNARY, 0) } else { v(format!("@{name}[{at}]"), UNARY, 0) }
+    }
+
     fn address_of(&self, e: &E, want: Ty, sum: bool) -> V {
+        if self.cx.sym.is_none() { match e { E::LA { lvl, wd, .. } => return self.word_address(Some(*lvl), *wd), E::GA { wd, .. } => return self.word_address(None, *wd), _ => {} } }
         let s = self.s;
         let p = Rc::new(e.clone());
         let long = matches!(e, E::GA { long: true, .. }) || e.words() == 2;
@@ -613,6 +655,14 @@ impl<'c, 'a> Ren<'c, 'a> {
     fn storage(&self, e: &E, want: Ty) -> V {
         let s = self.s;
         let (inner, bits) = match e { E::Bits { e, pos, size } => (&**e, Some((*pos, *size))), e => (e, None) };
+        if self.cx.sym.is_none() {
+            match e {
+                E::Loc { lvl, wd, n, .. } => return self.word_value(Some(*lvl), *wd, *n),
+                E::Glo { wd, n } => return self.word_value(None, *wd, *n),
+                E::Mem { p, off, n } if matches!(&**p, E::MsgPtr) => return v(if *n == 1 { format!("message[{off}]") } else { format!("LOOPHOLE[@message[{off}], POINTER TO {}]^", raw_type(*n)) }, PRIM, 0),
+                _ => {}
+            }
+        }
         if let E::Mem { p, off, n } = inner {
             if matches!(&**p, E::MsgPtr) {
                 let at = off * 16 + bits.map_or(0, |b| b.0);
@@ -1051,6 +1101,10 @@ impl<'c, 'a> Ren<'c, 'a> {
                             return v(format!("{z}.NEW[{}{init}{}]", s.type_text(r), catch), PRIM, want);
                         }
                     }
+                    if self.cx.sym.is_none() && !sets.is_empty() {
+                        let t: Option<Vec<String>> = sets.iter().map(|x| match &**x { E::Set(d, y) => match &**d { E::Mem { off, .. } => Some(format!("{off}: {}", self.expr(y, 0))), _ => None }, _ => None }).collect();
+                        if let Some(t) = t { return v(format!("{z}.NEW[{} ← [{}]{}]", words.map_or_else(|| format!("ARRAY [0..{}) OF UNSPECIFIED", self.expr(&c.args[1], 0)), raw_type), t.join(", "), catch), PRIM, 0); }
+                    }
                     if !sets.is_empty() { self.bad(format!("a new object of unknown type {} {words:?} {}", s.type_text(want), s.words(r))); }
                     match words {
                         Some(n) => v(format!("{z}.NEW[{}{}]", raw_type(n), catch), PRIM, 0),
@@ -1326,7 +1380,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                     rs.iter().all(|f| { let w = self.s.words(f.ty); let k = at; at += w; at <= n && matches!(sub_e(all.clone(), k, w), E::Loc { v, n: m, .. } if v == f.sei && m == w) }) && at == n
                 };
                 if r.is_empty() && rs.is_empty() || same { return if last { vec![] } else { one("RETURN".into()) }; }
-                let t: Vec<String> = if rs.len() == r.len() { r.iter().zip(rs.iter()).map(|(x, f)| self.given(x, f.ty)).collect() } else {
+                let t: Vec<String> = if self.cx.sym.is_none() { r.iter().map(|x| self.expr(x, 0)).collect() } else if rs.len() == r.len() { r.iter().zip(rs.iter()).map(|(x, f)| self.given(x, f.ty)).collect() } else {
                     let all = Rc::new(cat_e(r.clone()));
                     let mut at = 0;
                     if rs.iter().map(|f| self.s.words(f.ty)).sum::<u32>() != all.words() { self.bad("a RETURN's values"); }
@@ -1525,7 +1579,12 @@ impl<'c, 'a> Ren<'c, 'a> {
                     let d = ds.iter().find(|d| d.1 * 16 == f.bit && d.2 * 16 == f.bits);
                     out.push(match d { Some((Some(d), ..)) => { used += 1; self.dest(d).0 } Some((None, ..)) => { used += 1; String::new() } None => String::new() });
                 }
-                if used != ds.len() { self.bad(format!("the results of a call: {:?} of {:?}", ds.iter().map(|d| (d.1, d.2)).collect::<Vec<_>>(), fs.iter().map(|f| (f.bit / 16, f.bits)).collect::<Vec<_>>())); }
+                if self.cx.sym.is_none() {
+                    // by the words the results take
+                    out.clear();
+                    let mut at = 0;
+                    for (d, o, n) in ds { while at < *o { out.push(String::new()); at += 1; } out.push(d.as_ref().map_or(String::new(), |d| self.dest(d).0)); at += n; }
+                } else if used != ds.len() { self.bad(format!("the results of a call: {:?} of {:?}", ds.iter().map(|d| (d.1, d.2)).collect::<Vec<_>>(), fs.iter().map(|f| (f.bit / 16, f.bits)).collect::<Vec<_>>())); }
                 while out.last().is_some_and(|s| s.is_empty()) { out.pop(); }
                 vec![format!("[{}] ← {}", out.join(", "), self.val(x, 0).s)]
             }

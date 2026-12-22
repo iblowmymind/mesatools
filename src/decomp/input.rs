@@ -23,6 +23,17 @@ pub struct LinkRef {
     pub kind: String,
 }
 
+impl Unit {
+    /// A procedure's name from a listing, or one made from its entry number.
+    pub fn proc_name(&self, e: u32) -> String {
+        match self.names.get(&(e as usize)) { Some(n) if !n.is_empty() && !n.starts_with('(') => n.clone(), _ => format!("Proc{e}") }
+    }
+    /// The item a control link goes to, by its number in the interface.
+    pub fn link_text(&self, n: usize) -> String {
+        match self.links.get(n) { Some(LinkRef { module, item: Some(i), .. }) => format!("{module}.item{i}"), Some(l) if !l.module.is_empty() => l.module.clone(), _ => format!("link{n}") }
+    }
+}
+
 /// An interface the module exports: its name, and for each item the entry
 /// of this module that implements it.
 #[derive(Clone, Debug, Default)]

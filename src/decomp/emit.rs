@@ -47,11 +47,39 @@ pub fn module(u: &Unit) -> Output {
     let own;
     let st = match &u.syms { Some(s) => s, None => { own = super::nosym::table(u); &own } };
     let s = Sym::new(st);
-    let cx = Cx::new(u, Some(&s));
+    let cx = Cx::new(u, u.syms.as_ref().map(|_| &s));
     let (catch_pcs, enables) = catch_table(u);
     let r = Ren::new(&cx, &s);
     let mut m = M { gstrings: Default::default(), u, s: &s, cx: &cx, r, catch_pcs, enables, failed: vec![], procs: 0, texts: BTreeMap::new(), caught: Default::default(), descs: Default::default(), locks: None };
-    m.module()
+    if u.syms.is_none() { m.bare() } else { m.module() }
+}
+
+/// The words of a frame that code without symbols uses by address or in
+/// pieces: first word, count, and whether every use is of the whole.
+fn words_used(ps: &[&Proc], frame: bool) -> Vec<(u32, u32, bool)> {
+    let mut v: BTreeSet<(u32, u32)> = BTreeSet::new();
+    for p in ps {
+        let deep = if let Kind::Catch(_) = p.kind { 1 } else { 0 };
+        let mut f = |e: &E| match e {
+            E::Loc { lvl, wd, n, .. } if frame && *lvl == deep => { v.insert((*wd, *n)); }
+            E::LA { lvl, wd, .. } if frame && *lvl == deep => { v.insert((*wd, 1)); }
+            E::Glo { wd, n } if !frame => { v.insert((*wd, *n)); }
+            E::GA { wd, .. } if !frame => { v.insert((*wd, 1)); }
+            _ => {}
+        };
+        for b in &p.b {
+            for (_, s) in &b.s { for e in s.exprs() { e.count(&mut f); } if let S::Set(d, _) = s { d.count(&mut f); } if let S::Extract(ds, _) = s { for (d, _, _) in ds { if let Some(d) = d { d.count(&mut f); } } } }
+            for e in b.t.exprs() { e.count(&mut f); }
+        }
+    }
+    let mut r: Vec<(u32, u32, bool)> = vec![];
+    for (wd, n) in v {
+        match r.last_mut() {
+            Some(l) if wd < l.0 + l.1 => { if (wd, n) != (l.0, l.1) { *l = (l.0, (wd + n).max(l.0 + l.1) - l.0, l.0 == wd && l.1 == 1 && l.2); } }
+            _ => r.push((wd, n, true)),
+        }
+    }
+    r
 }
 
 fn catch_table(u: &Unit) -> (Vec<usize>, Vec<Enable>) {
@@ -531,6 +559,100 @@ impl<'c, 'a> M<'c, 'a> {
         Output { text: out.join("\n") + "\n", failed: std::mem::take(&mut self.failed), procs: self.procs, texts: std::mem::take(&mut self.texts) }
     }
 
+    /// A module without symbols: its procedures as statements, with names made
+    /// up for the variables, and without types.
+    fn bare(&mut self) -> Output {
+        let u = self.u;
+        let n = u.entries.len() as u32;
+        let start = |e: u32| u.entries.get(e as usize).copied().filter(|&pc| pc != 0 || e == 0);
+        // how many words each procedure takes and returns shows in the others' calls
+        let mut whole: Vec<Proc> = vec![];
+        for _ in 0..3 {
+            let was = self.cx.shapes.borrow().clone();
+            whole.clear();
+            for e in 0..n { if let Some(pc) = start(e) { self.caught.borrow_mut().clear(); if let Ok((_, p)) = self.body(Kind::Proc(e), pc, lift::NO_BODY, 0, &[]) { whole.push(p); whole.extend(self.caught.borrow().values().cloned()); } } }
+            if *self.cx.shapes.borrow() == was { break; }
+        }
+        self.r.globs.replace(words_used(&whole.iter().collect::<Vec<_>>(), false));
+        let mut procs: Vec<Vec<String>> = vec![];
+        for e in 1..n {
+            let Some(pc) = start(e) else { continue };
+            self.procs += 1;
+            let name = u.proc_name(e);
+            let (args, body) = match self.bare_body(e, pc) { Ok(x) => x, Err(why) => { self.failed.push((name.clone(), why.to_string())); (String::new(), vec![format!("    -- NOT DECOMPILED: {why}"), "    ERROR;".into()]) } };
+            let mut v = vec![format!("  {name}: PROCEDURE{args} = {{")];
+            v.extend(body);
+            v.push("    };".into());
+            v.push(String::new());
+            procs.push(v);
+        }
+        self.procs += 1;
+        let main = match start(0).map(|pc| self.bare_body(0, pc)) { Some(Ok((_, b))) => b, Some(Err(why)) => { self.failed.push((u.name.clone(), why.to_string())); vec![format!("  -- NOT DECOMPILED: the main body: {why}")] } None => vec![] };
+        let mut out = vec![
+            format!("-- {}.mesa, decompiled from {} ({}) by mesatools", u.name, u.source, u.sym_source),
+            "-- Without symbols the names of variables and items are made up, and types are not known;".to_string(),
+            "-- arithmetic and comparisons are unsigned unless a LOOPHOLE to INTEGER says otherwise.".to_string(),
+        ];
+        for (n, w) in &self.failed { out.push(format!("-- NOT DECOMPILED: {n}: {w}")); }
+        out.push(String::new());
+        if !u.imports.is_empty() { out.push("DIRECTORY".into()); out.push(format!("  {};", u.imports.join(",\n  "))); out.push(String::new()); }
+        out.push(format!("{}: PROGRAM", u.name));
+        if !u.imports.is_empty() { out.push(format!("  IMPORTS {}", u.imports.join(", "))); }
+        let exports: Vec<String> = u.exports.iter().map(|e| e.name.clone()).collect();
+        if !exports.is_empty() { out.push(format!("  EXPORTS {}", exports.join(", "))); }
+        out.push("  = BEGIN".into());
+        out.push(String::new());
+        for (n, d) in self.cx.ops.borrow().iter() { out.push(format!("  {n}: {d};")); }
+        let g = self.r.globs.borrow().clone();
+        out.extend(words_decl("g", &g).into_iter().map(|d| format!("  {d};")));
+        if !out.last().unwrap().is_empty() { out.push(String::new()); }
+        out.extend(procs.into_iter().flatten());
+        out.extend(main);
+        out.push("  END.".into());
+        Output { text: out.join("\n") + "\n", failed: std::mem::take(&mut self.failed), procs: self.procs, texts: std::mem::take(&mut self.texts) }
+    }
+    /// The parameters and results, and the statements.
+    fn bare_body(&mut self, e: u32, pc: usize) -> Result<(String, Vec<String>)> {
+        self.caught.borrow_mut().clear();
+        let (t, p) = self.body(Kind::Proc(e), pc, lift::NO_BODY, 0, &[])?;
+        let mut ps: Vec<Proc> = self.caught.borrow().values().cloned().collect();
+        ps.push(p.clone());
+        let frame = words_used(&ps.iter().collect::<Vec<_>>(), true);
+        self.r.frame.replace(frame.clone());
+        let args: Vec<(u32, String)> = self.cx.tmps.borrow().iter().filter(|(_, t)| t.name.starts_with("arg")).map(|(id, t)| (*id, t.name.clone())).collect();
+        self.flat(e, &p);
+        for (id, n) in args { if let Some(t) = self.cx.tmps.borrow_mut().get_mut(&id) { t.name = n; } }
+        self.r.trouble.borrow_mut().clear();
+        self.r.results.replace(vec![]);
+        if let Some(q) = self.cx.tmps.borrow_mut().get_mut(&p.param_tmp) { q.name = if p.params <= 1 { "arg0" } else { "args" }.into(); }
+        names(self, &t, &p, e);
+        self.r.catches.replace(collect(&t));
+        let ind = if e == 0 { 1 } else { 2 };
+        let pad = "  ".repeat(ind);
+        let mut out: Vec<String> = words_decl("v", &frame).into_iter().map(|d| format!("{pad}{d};")).collect();
+        let used = tmps(&outside(&t));
+        let mine = |id: &u32| *id == p.param_tmp || self.cx.tmps.borrow().get(id).is_some_and(|t| t.name.starts_with("arg"));
+        out.extend(self.s.group(used.keys().filter(|id| !self.r.loop_tmps.borrow().contains(id) && !mine(id)).map(|&id| (self.r.tmp(id), self.r.tmp_type(id))).collect()).into_iter().map(|d| format!("{pad}{d};")));
+        out.extend(self.r.block(&t, ind, true).iter().map(|l| uncast(l)));
+        let bad = self.r.trouble.borrow().clone();
+        if !bad.is_empty() { bail!("{}", bad.join("; ")) }
+        let (n, r) = self.cx.shapes.borrow().get(&e).copied().unwrap_or((p.params, 0));
+        // the parameters as the code takes them from the stack
+        let mut args: Vec<(u32, u32)> = self.cx.tmps.borrow().iter().filter(|(id, _)| used.contains_key(id)).filter_map(|(_, t)| Some((t.name.strip_prefix("arg")?.parse().ok()?, t.n))).collect();
+        args.sort();
+        args.dedup();
+        let raw = |n: u32| match n { 1 => "UNSPECIFIED".to_string(), 2 => "LONG UNSPECIFIED".into(), n => format!("ARRAY [0..{n}) OF UNSPECIFIED") };
+        let mut head = String::new();
+        if used.contains_key(&p.param_tmp) { head = format!(" [{}: {}]", self.r.tmp(p.param_tmp), raw(n)); } else if n > 0 {
+            let (mut v, mut at) = (vec![], 0);
+            for (o, k) in args { while at < o { v.push(format!("arg{at}: UNSPECIFIED")); at += 1; } if o == at { v.push(format!("arg{o}: {}", raw(k))); at += k; } }
+            while at < n { v.push(format!("arg{at}: UNSPECIFIED")); at += 1; }
+            head = format!(" [{}]", v.join(", "));
+        }
+        if r > 0 { head += &format!(" RETURNS [{}]", raw(r)); }
+        Ok((head, out))
+    }
+
     fn main_body(&mut self, vars: &[Field]) -> Result<(Vec<String>, HashMap<SEIndex, String>)> {
         let Some(&start) = self.u.entries.first() else { return Ok((vec![], HashMap::new())) };
         let b = lift::body_of(self.s, Kind::Proc(0));
@@ -578,6 +700,49 @@ impl<'c, 'a> M<'c, 'a> {
         } else if s.words(t) == 1 { Some(self.r.const_words(t, &[st.id_value(id) as u16]).unwrap_or_else(|| s.const_text(t, st.id_value(id) as u16))) } else { None };
         match val { Some(v) => vec![format!("  {name}: {public}{tt} = {v};")], None => vec![format!("  -- {name}: {tt} (its value is not in the symbols)")] }
     }
+}
+
+/// A line without the LOOPHOLEs to numbers, words and procedures, which say
+/// nothing where no type is known.
+fn uncast(l: &str) -> String {
+    const NAME: &str = "LOOPHOLE[";
+    let mut l = l.to_string();
+    let mut from = 0;
+    while let Some(k) = l[from..].find(NAME) {
+        let a = from + k;
+        let i = a + NAME.len();
+        from = i;
+        // to the bracket that closes it, and its last comma
+        let (mut d, mut comma, mut end, mut open) = (0, None, None, false);
+        let b = l.as_bytes();
+        let mut j = i;
+        while j < b.len() {
+            match b[j] {
+                b'"' => { j += 1; while j < b.len() && b[j] != b'"' { j += 1; } }
+                b'\'' => j += 1,
+                b'[' | b'(' | b'{' => d += 1,
+                b']' if d == 0 => { end = Some(j); break; }
+                b']' | b')' | b'}' => d -= 1,
+                b',' if d == 0 => comma = Some(j),
+                b' ' if d == 0 && comma.is_none() => open = true,
+                _ => {}
+            }
+            j += 1;
+        }
+        let (Some(c), Some(e)) = (comma, end) else { continue };
+        let t = l[c + 1..e].trim();
+        if !matches!(t, "CARDINAL" | "UNSPECIFIED" | "LONG CARDINAL" | "LONG UNSPECIFIED") && !t.starts_with("PROCEDURE") { continue; }
+        let alone = matches!(b.get(e + 1), None | Some(b']' | b',' | b';' | b')')) && (a == 0 || matches!(b[a - 1], b'[' | b'(') || l[..a].ends_with(", ") || l[..a].ends_with("← "));
+        let x = &l[i..c];
+        let x = if open && !alone { format!("({x})") } else { x.to_string() };
+        l.replace_range(a..=e, &x);
+        from = a;
+    }
+    l
+}
+
+fn words_decl(pre: &str, v: &[(u32, u32, bool)]) -> Vec<String> {
+    v.iter().map(|&(wd, n, one)| format!("{pre}{wd}: {}", match n { 1 => "UNSPECIFIED".to_string(), 2 if one => "LONG UNSPECIFIED".into(), n => format!("ARRAY [0..{n}) OF UNSPECIFIED") })).collect()
 }
 
 /// Every Leave in statements.
@@ -669,6 +834,7 @@ fn names(m: &M, t: &[A], p: &Proc, e: u32) {
     let mut set = m.cx.tmps.borrow_mut();
     for (id, _) in tmps(t) {
         let Some(x) = set.get_mut(&id) else { continue };
+        if m.cx.sym.is_none() && x.name.starts_with("arg") { continue; }
         while taken.contains(&format!("t{k}")) { k += 1; }
         x.name = format!("t{k}");
         k += 1;

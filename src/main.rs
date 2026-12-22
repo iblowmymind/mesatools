@@ -613,7 +613,14 @@ fn run(cmd: Cmd) -> Result<()> {
             let units = match bcd::Bcd::parse(&words::to_words(&bytes)) {
                 Ok(b) => decomp::input::from_bcd(&b, &name, &syms, module.as_deref()),
                 Err(e) if input.extension().is_some_and(|x| x.eq_ignore_ascii_case("bcd")) => return Err(e),
-                Err(_) => decomp::input::from_listing(&String::from_utf8_lossy(&bytes), &name, &syms, module.as_deref(), false)?,
+                Err(_) => {
+                    let text = String::from_utf8_lossy(&bytes);
+                    match asm::embedded_bcd(&text, &name, false)? {
+                        // a full listing has the whole BCD, symbols too
+                        Some(e) => decomp::input::from_bcd(&e.bcd, &name, &syms, module.as_deref()),
+                        None => decomp::input::from_listing(&text, &name, &syms, module.as_deref(), false)?,
+                    }
+                }
             };
             let mut text = String::new();
             for (_, u) in units { let u = u?;
