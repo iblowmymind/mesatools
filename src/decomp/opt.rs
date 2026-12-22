@@ -21,7 +21,7 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
         again |= inline(p);
         again |= copies(p);
         again |= pairs(cx, p);
-        again |= zones(p);
+        again |= zones(cx, p);
         again |= thread(p);
         again |= shorts(p);
         again |= diamonds(p);
@@ -235,6 +235,8 @@ pub fn reduce(p: &mut Proc) {
         };
         let pr = preds(&p.b);
         let bad = order.iter().find(|&&k| matches!(p.b[k].t, T::Jump(t) if pos[t] <= pos[k] && around(t, k)) && p.b[k].s.len() <= 4 && pr[k].len() > 1 && k != 0).copied();
+        // or the block gone back to, when that is the small one
+        let bad = bad.or_else(|| order.iter().flat_map(|&k| succ[k].iter().map(move |&t| (k, t))).find(|&(k, t)| t != 0 && pos[t] <= pos[k] && around(t, k) && matches!(p.b[t].t, T::Jump(_)) && p.b[t].s.len() <= 4 && pr[t].len() > 1).map(|e| e.1));
         let Some(k) = bad else { return };
         for &q in &pr[k][1..] {
             if p.b[q].x.contains(&k) { return; }
@@ -674,7 +676,14 @@ fn pairs(cx: &Cx, p: &mut Proc) -> bool {
 }
 
 /// NEW with a constructor, FREE with its store of NIL.
-fn zones(p: &mut Proc) -> bool {
+fn zones(cx: &Cx, p: &mut Proc) -> bool {
+    // whether word `off` of what `t` points to is the length of a sequence
+    let length = |t: &X, off: u32| -> bool {
+        let Some(s) = cx.sym else { return false };
+        let Some((r, _)) = s.referent(cx.ty(t)) else { return false };
+        if s.is_unspec(r) || s.is_string_body(r) { return false; }
+        s.fields(r).last().is_some_and(|f| s.tag(f.ty) == crate::mesac::symtab::tc::SEQUENCE && { let q = s.under(f.ty); s.st.seq_controlled(q) && crate::mesac::symops::BitAddress::from_unspec(s.st.id_value(s.st.seq_tag_sei(q))).wd == off })
+    };
     let (u, d) = counts(p);
     let mut ch = false;
     for b in p.b.iter_mut() {
@@ -699,6 +708,18 @@ fn zones(p: &mut Proc) -> bool {
                     } }
                 }
             } } }
+            // v ← NEW[..n..]; v.length ← n
+            if let (S::Set(t, c), Some((_, S::Set(q, n)))) = (&b.s[k].1, b.s.get(k + 1)) {
+                if let (E::Loc { .. } | E::Glo { .. }, E::Call(c), E::Mem { p, off, n: 1 }) = (&**t, &**c, &**q) {
+                    if c.to == Callee::Sys(SYS_NEW) && c.args.len() == 2 && p == t && !n.acts() && length(t, *off as u32) && n.words() == 1 && !matches!(&**n, E::K(_)) && c.args[1].any(&mut |e| *e == **n) {
+                        let mut c = (**c).clone();
+                        c.args.push(x(E::Set(x(E::Mem { p: x(E::MsgPtr), off: *off, n: 1 }), n.clone())));
+                        b.s[k].1 = S::Set(t.clone(), x(E::Call(c.into())));
+                        b.s.remove(k + 1);
+                        ch = true;
+                    }
+                }
+            }
             // t ← NEW; t^... ← v; ...
             if let S::Set(t, c) = &b.s[k].1 {
                 if let (E::Tmp { id, .. }, E::Call(c)) = (&**t, &**c) {

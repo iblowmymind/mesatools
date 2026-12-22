@@ -443,7 +443,7 @@ impl<'c, 'a> Ren<'c, 'a> {
         // x + -1 is x - 1
         if let (Op::Add, E::K(k)) = (op, &**b) { if (*k as i16) < 0 && (*k as i16) > -1024 { return v(format!("{} - {}", side(a, ADD).s, -(*k as i16)), ADD, self.cx.ty(e)); } }
         let t = self.cx.ty(e);
-        v(format!("{} {sign} {}", side(a, prec).s, side(b, prec + 1).s), prec, if t != 0 { t } else if signed { T_INT } else { T_CARD })
+        v(format!("{} {sign} {}", side(a, prec).s, side(b, prec + 1).s), prec, if t != 0 && s.is_num(t) { t } else if signed { T_INT } else { T_CARD })
     }
 
     fn real(&self, op: Op, a: &X, b: &X) -> V {
@@ -1088,17 +1088,11 @@ impl<'c, 'a> Ren<'c, 'a> {
         }
         let ew = eb / 16;
         if let E::K(n) = &**e { let r = (*n as u32).checked_sub(fixed)?; return (r % ew == 0).then(|| num((r / ew) as u16)); }
-        let mut x0 = e.clone();
-        let mut k = 0i32;
-        while let E::Bin { op: Op::Add, a, b, w: 1, .. } = &*x0.clone() { if let E::K(q) = &**b { k += *q as i16 as i32; x0 = a.clone(); } else if let E::K(q) = &**a { k += *q as i16 as i32; x0 = b.clone(); } else { break; } }
+        // a * n + k
+        let (n, f, k) = linear(e)?;
         let d = k - fixed as i32;
-        if d % ew as i32 != 0 { return None; }
-        let d = d / ew as i32;
-        let n = if ew == 1 { x0 } else { match &*x0 {
-            E::Bin { op: Op::Mul, a, b, .. } if matches!(&**b, E::K(q) if *q as u32 == ew) => a.clone(),
-            E::Bin { op: Op::Shift, a, b, .. } if matches!(&**b, E::K(q) if *q < 16 && 1u32 << *q == ew) => a.clone(),
-            _ => return None,
-        } };
+        if f != ew as i32 || d % f != 0 { return None; }
+        let d = d / f;
         let _ = s;
         Some(match d { 0 => self.as_int(&n, false, ANY).s, d if d > 0 => format!("{} + {d}", self.as_int(&n, false, ADD).s), d => format!("{} - {}", self.as_int(&n, false, ADD).s, -d) })
     }
@@ -1599,6 +1593,20 @@ fn by_signal(t: &[A]) -> Option<(Arms, Vec<A>)> {
     Some((arms, other))
 }
 
+/// `e` as factor * x + constant.
+fn linear(e: &X) -> Option<(X, i32, i32)> {
+    Some(match &**e {
+        E::Bin { op: Op::Add, w: 1, a, b, .. } => match (&**a, &**b) {
+            (_, E::K(k)) => { let (x, f, c) = linear(a)?; (x, f, c + *k as i16 as i32) }
+            (E::K(k), _) => { let (x, f, c) = linear(b)?; (x, f, c + *k as i16 as i32) }
+            _ => { let ((x, f, c), (y, g, d)) = (linear(a)?, linear(b)?); if x != y || x.acts() { return Some((e.clone(), 1, 0)); } (x, f + g, c + d) }
+        },
+        E::Bin { op: Op::Mul, w: 1, a, b, .. } if matches!(&**b, E::K(k) if *k < 1024) => { let E::K(k) = &**b else { return None }; let (x, f, c) = linear(a)?; (x, f * *k as i32, c * *k as i32) }
+        E::Bin { op: Op::Shift, w: 1, a, b, .. } if matches!(&**b, E::K(k) if *k < 12) => { let E::K(k) = &**b else { return None }; let (x, f, c) = linear(a)?; (x, f << k, c << k) }
+        E::K(_) => return None,
+        _ => (e.clone(), 1, 0),
+    })
+}
 fn room(e: &X) -> Option<u32> { match &**e { E::Room(n) => Some(*n), E::Lp(p) => room(p), _ => None } }
 
 pub const T_LOCK: Ty = 59;
