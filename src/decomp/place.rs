@@ -455,7 +455,7 @@ impl<'a> Cx<'a> {
                         }
                         if !f.name.is_empty() { path.push(Sel::Field(f.name.clone())); }
                         // a field that fills up its word
-                        if dyn_ok(d) && at == lo && bits == f.bits && bits < 16 && s.bits(f.ty) < bits { out.push((path.clone(), f.ty)); }
+                        if dyn_ok(d) && at == lo && bits == f.bits && bits < 16 && (s.bits(f.ty) < bits || s.is_rel(f.ty) && s.bits(f.ty) != bits) { out.push((path.clone(), f.ty)); }
                         self.find(f.ty, at - lo, bits, d, path, out, depth + 1);
                         if !f.name.is_empty() { path.pop(); }
                     }
