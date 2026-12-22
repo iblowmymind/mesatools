@@ -1204,6 +1204,14 @@ impl<'c, 'a> Lifter<'c, 'a> {
                         return Ok(());
                     }
                 }
+                // an instruction with a value below it on the stack: the value goes through
+                if a == 0o20 && self.sp == 1 && self.st[0].n == 1 {
+                    let v = self.pop(1)?;
+                    let t = self.cx.new_tmp(1, 0);
+                    self.emit(S::Set(t.clone(), x(E::Inst { code: vec![0o370, a], args: vec![v], n: 1 })));
+                    self.push(t);
+                    return Ok(());
+                }
                 let e = x(E::Inst { code: vec![0o370, a], args, n });
                 if n == 0 { self.flush_live(); self.emit(S::Do(e)); }
                 else if e.acts() { self.flush_live(); let t = self.cx.new_tmp(n, 0); self.emit(S::Set(t.clone(), e)); self.push(t); }
