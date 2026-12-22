@@ -151,7 +151,6 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
         if wide { extra.spill.set(true); }
     }
     turns(&mut v, &mut vec![], &c.header);
-    if std::env::var_os("DBG").is_some() { eprintln!("{v:#?}"); }
     let mut fresh = Seen { label: n, spans: loops.iter().map(|(&h, set)| (h, (set.iter().map(|&k| b[k].pc).min().unwrap(), set.iter().map(|&k| b[k].pc).max().unwrap()))).collect() };
     for _ in 0..40 {
         let was = v.clone();
@@ -706,7 +705,6 @@ fn tidy(v: Vec<A>, fresh: &mut Seen) -> Vec<A> {
                 // the way out of a FOR may be a RETURN
                 let mut ends = vec![];
                 let mut around = None;
-                if std::env::var_os("DBG").is_some() { eprintln!("LOOP {head:?} {:?} {body:#?}", out.last()); }
                 if let (Head::Ever, Some(A::S(_, S::Set(t, _)))) = (&head, out.last()) {
                     let lone = |v: &[A]| v.len() == 1 && short(v) && !matches!(v[0], A::Next(_));
                     let steps = |v: &[A]| matches!(v.last(), Some(A::S(_, S::Set(q, _))) if q == t);
