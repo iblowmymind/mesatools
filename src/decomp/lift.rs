@@ -58,6 +58,8 @@ pub struct Lifter<'c, 'a> {
     again: Option<usize>,
     /// Whether this instruction, and the one before it, stored a value.
     stored: (bool, bool),
+    /// The last store's variable, and where on the stack its value was.
+    last: Option<(X, usize)>,
     /// The slots of a value recovered just after it was stored.
     kept: Option<(usize, usize)>,
     /// Where the block starts.
@@ -301,7 +303,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
         for n in tries {
             let mark = cx.next_tmp.get();
             let param = cx.new_tmp(n.max(1), 0);
-            let mut l = Lifter { cx, kind, scope: sc.clone(), has_link: matches!(kind, Kind::Catch(_)), st: vec![], sp: 0, again: None, stored: (false, false), kept: None, start, out: vec![], pc: start, taken: BTreeSet::new(), param, nparams: n, entry: start, results: nr };
+            let mut l = Lifter { cx, kind, scope: sc.clone(), has_link: matches!(kind, Kind::Catch(_)), st: vec![], sp: 0, again: None, stored: (false, false), last: None, kept: None, start, out: vec![], pc: start, taken: BTreeSet::new(), param, nparams: n, entry: start, results: nr };
             match l.run(start, body, extra) {
                 Ok(p) => return Ok(p),
                 Err(e) => { cx.next_tmp.set(mark); err = e; if !err.to_string().contains("underflow") { break; } }
@@ -492,7 +494,15 @@ impl<'c, 'a> Lifter<'c, 'a> {
     fn recover(&mut self, n: usize) -> Result<()> {
         if self.sp + n > self.st.len() { bail!("nothing to recover at {:#x}", self.pc) }
         self.again = (n == 1 && self.pc == self.start).then_some(self.sp);
-        if self.stored.0 || self.stored.1 { self.kept = Some((self.sp, self.sp + n)); }
+        if self.stored.0 || self.stored.1 {
+            self.kept = Some((self.sp, self.sp + n));
+            // the variable it was stored in, if that is all there is to say
+            if let Some((d, at)) = self.last.clone() {
+                let v = &self.st[self.sp].e;
+                let bare = matches!(&**v, E::K(_) | E::KK(_) | E::Tmp { .. }) || matches!(&**v, E::Sub { e, .. } if *e == self.param);
+                if at == self.sp && d.words() as usize == n && bare && matches!(&*d, E::Loc { v: 1.., .. } | E::Glo { .. }) { for k in 0..n { self.st[self.sp + k] = Slot { e: d.clone(), k: k as u32, n: n as u32 }; } }
+            }
+        }
         self.sp += n;
         Ok(())
     }
@@ -559,6 +569,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
         self.flush(&*hit);
         if self.kept == Some((self.sp, self.sp + v.words() as usize)) { self.cx.chained.borrow_mut().insert(self.pc); }
         self.stored.0 = true;
+        self.last = Some((dx.clone(), self.sp));
         self.emit(S::Set(dx, v));
     }
 
