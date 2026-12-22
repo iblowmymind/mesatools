@@ -590,6 +590,21 @@ impl<'c, 'a> Ren<'c, 'a> {
         let mut parts: Vec<V> = vec![];
         let mut i = 0;
         while i < l.len() {
+            // some of them test one value on the stack
+            if !and {
+                let mut j = i;
+                let mut on: Option<(X, Vec<X>)> = None;
+                while let Some((v, ks)) = l.get(j).and_then(|c| super::tree::tests(c)) {
+                    match &mut on { None => on = Some((v, ks)), Some((w, all)) if *w == v && super::tree::kept(l[j]) => all.extend(ks), _ => break }
+                    j += 1;
+                }
+                if let (Some((on, ks)), true) = (on, j > i + 1) {
+                    let k = self.val(&E::Case { on: Some(on), arms: vec![(ks, x(E::K(1)))], other: x(E::K(0)), n: 1 }, T_BOOL);
+                    parts.push(fit(format!("({})", k.s), PRIM, T_BOOL));
+                    i = j;
+                    continue;
+                }
+            }
             let r = l.get(i + 1).and_then(|b| if and { self.range(l[i], b) } else {
                 let x = self.range(&not(l[i]), &not(b))?;
                 Some(fit(x.s.replacen(" IN [", " NOT IN [", 1), REL, T_BOOL))
@@ -918,7 +933,7 @@ impl<'c, 'a> Ren<'c, 'a> {
         let is_ptr = matches!(p.root, Root::Ptr(_));
         if !is_ptr { fresh = false; }
         if is_ptr && p.sel.is_empty() { return Some(format!("{t}^")); }
-        for sel in &p.sel {
+        for (nth, sel) in p.sel.iter().enumerate() {
             match sel {
                 Sel::Field(n) => {
                     let f = s.fields(ty).into_iter().find(|f| f.name == *n);
@@ -959,7 +974,16 @@ impl<'c, 'a> Ren<'c, 'a> {
                         let ct = s.type_text(*c);
                         // a variant of a record that has no name
                         let ct = match ct.find(" RECORD [") { Some(_) => { let (n, r) = ct.split_once(' ').unwrap_or(("", &ct)); format!("{n} {}", self.type_op(&format!("Overlay{c}"), r.to_string())) } None => ct };
-if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None; }
+                        // a relative pointer to the variant
+                        if let (0, Root::Rel(b, r)) = (nth, &p.root) {
+                            let rt = s.range_root(self.cx.ty(r));
+                            if r.words() == 1 {
+                                t = format!("{}[LOOPHOLE[{}, {} RELATIVE POINTER TO {ct}]]", paren(&self.base(b, r), PRIM), self.expr(r, 0), s.type_text(s.st.rel_base_type(rt)));
+                                ty = *c;
+                                continue;
+                            }
+                        }
+                        if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None; }
                         let global = |id: SEIndex| self.cx.u.long_globals && s.st.ctx_level(s.st.id_ctx(id)) == 1;
                         let long = ptr_long == Some(true) || match p.root { Root::Rel(..) | Root::Desc(_) => true, Root::Var(id) => global(id), _ => false };
                         t = format!("LOOPHOLE[{}{t}, {}POINTER TO {ct}]", if fresh { "" } else { "@" }, if long { "LONG " } else { "" });

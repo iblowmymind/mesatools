@@ -633,6 +633,22 @@ fn tidy(v: Vec<A>, fresh: &mut Seen) -> Vec<A> {
                     continue;
                 }
                 if let Some((v, ks)) = picks(&not(&c)) { out.push(A::Select(v, vec![(ks, b)], a)); continue; }
+                // `c OR x = 1 OR x = 2` whose last tests are a SELECT's
+                if b.is_empty() && a.len() == 1 && (plain(&a[0]) || matches!(a[0], A::Exit(_) | A::Goto(_) | A::Next(_))) {
+                    fn list(c: &X, l: &mut Vec<X>) { if let E::OrIf(p, q) = &**c { list(p, l); list(q, l); } else { l.push(c.clone()); } }
+                    let mut l = vec![];
+                    list(&c, &mut l);
+                    let n = l.iter().rev().take_while(|c| kept(c)).count();
+                    if n > 0 && l.len() > n + 1 {
+                        let or = |l: &[X]| l.iter().cloned().reduce(|p, q| x(E::OrIf(p, q))).unwrap();
+                        let (p, q) = l.split_at(l.len() - n - 1);
+                        if let Some((v, ks)) = tests(&or(q)) {
+                            out.push(A::If(or(p), a.clone(), vec![]));
+                            out.push(A::Select(v, vec![(ks, a)], vec![]));
+                            continue;
+                        }
+                    }
+                }
                 // `IF c THEN {...; EXIT}; rest`
                 let jump = |v: &[A]| v.iter().any(|a| matches!(a, A::Goto(_)));
                 if !b.is_empty() && matches!(a[..], [A::Goto(_)]) && falls(&b) { out.push(A::If(c, a, vec![])); out.extend(b); continue; }
@@ -652,8 +668,16 @@ fn tidy(v: Vec<A>, fresh: &mut Seen) -> Vec<A> {
                 out.push(A::If(c, a, b));
             }
             A::Select(e, arms, d) => {
-                let arms = arms.into_iter().map(|(k, b)| (k, tidy(b, fresh))).collect();
-                out.push(A::Select(e, arms, tidy(d, fresh)));
+                let mut arms: Vec<_> = arms.into_iter().map(|(k, b)| (k, tidy(b, fresh))).collect();
+                let mut d = tidy(d, fresh);
+                // `ENDCASE => {IF x = 3 AND c THEN RETURN[a]; RETURN[b]}`
+                if let [A::If(c, a, b), last] = &d[..] {
+                    if let (E::AndIf(p, q), true) = (&**c, b.is_empty() && plain(last)) { if let (true, Some((v, ks))) = (kept(p), tests(p)) { if v == e {
+                        arms.push((ks, vec![A::If(q.clone(), a.clone(), vec![]), last.clone()]));
+                        d = vec![last.clone()];
+                    } } }
+                }
+                out.push(A::Select(e, arms, d));
             }
             A::Loop(id, head, body) => {
                 let mut body = tidy(body, fresh);
@@ -772,7 +796,7 @@ pub fn picks(c: &X) -> Option<(X, Vec<X>)> {
     fn again(c: &X) -> bool { if let E::OrIf(p, q) = &**c { again(p) || again(q) || kept(q) } else { false } }
     if again(c) { tests(c) } else { None }
 }
-fn kept(c: &X) -> bool { match &**c { E::Bin { num: Num::Again, .. } => true, E::AndIf(p, _) | E::OrIf(p, _) => kept(p), _ => false } }
+pub fn kept(c: &X) -> bool { match &**c { E::Bin { num: Num::Again, .. } => true, E::AndIf(p, _) | E::OrIf(p, _) => kept(p), _ => false } }
 
 /// `IF x = 1 THEN a ELSE IF x = 2 THEN b ELSE c` that tests one value on the
 /// stack, as a SELECT.
@@ -893,7 +917,7 @@ fn direct(v: &mut Vec<A>, n: &BTreeMap<u32, u32>) {
 }
 
 /// The tested value and the constants of `x = 1 OR x = 2`, `x IN [1..3]`.
-fn tests(c: &X) -> Option<(X, Vec<X>)> {
+pub fn tests(c: &X) -> Option<(X, Vec<X>)> {
     match &**c {
         E::Bin { op: Op::Eq, a, b, w, .. } if *w == 1 && matches!(&**b, E::K(_)) || *w == 2 && matches!(&**b, E::KK(_) | E::SDesc(_) | E::Link(_)) => if a.acts() { None } else { Some((a.clone(), vec![b.clone()])) },
         E::OrIf(p, q) => { let (a, mut ks) = tests(p)?; let (b, k2) = tests(q)?; if a != b { return None; } ks.extend(k2); Some((a, ks)) }
