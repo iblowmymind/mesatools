@@ -99,7 +99,13 @@ fn one(index: &Index, path: &Path, work: &Path, show: bool) -> Report {
         object_name: n.object_name.clone(), source_version: n.source.1, object_version: n.object, compiler: n.compiler, ..Default::default()
     };
     let text = source_bytes(&out.text);
-    let c = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::mesac::compile(&text, &opts)));
+    // (a table too long for its jumps keeps the compiler going forever)
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
+        let c = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::mesac::compile(&text, &opts)));
+        let _ = tx.send(c);
+    });
+    let Ok(c) = rx.recv_timeout(std::time::Duration::from_secs(120)) else { r.lines.push("PANIC compiling: no end after two minutes".into()); let _ = std::fs::remove_dir_all(work); return r };
     let _ = std::fs::remove_dir_all(work);
     let obj = match c {
         Ok(Ok(o)) => match o.object { Some(b) => b, None => {

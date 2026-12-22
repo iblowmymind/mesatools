@@ -130,7 +130,7 @@ impl<'c, 'a> Ren<'c, 'a> {
         if x.fits && x.ty == T_BOOL && !s.is_bool(want) && s.words(want) == 1 && !s.is_unspec(want) { return self.loophole(V { fits: false, ..x }, want); }
         if x.fits { return x; }
         if let Some((t, long)) = x.addr {
-            if let Some((r, wl)) = s.referent(want) {
+            if let Some((r, wl)) = s.referent(want).filter(|_| !s.is_base(want)) {
                 if (wl || !long) && (s.is_unspec(r) || s.same(r, t) || s.variant_of(t, r)) { return x; }
             }
             if long == false && s.words(want) == 1 && s.is_unspec(want) { return x; }
@@ -476,9 +476,12 @@ impl<'c, 'a> Ren<'c, 'a> {
             self.as_int(e, signed, p)
         };
         // x + -1 is x - 1
-        if let (Op::Add, E::K(k)) = (op, &**b) { if (*k as i16) < 0 && (*k as i16) > -1024 { return v(format!("{} - {}", side(a, ADD).s, -(*k as i16)), ADD, self.cx.ty(e)); } }
+        if let (Op::Add, E::K(k)) = (op, &**b) { if (*k as i16) < 0 && (*k as i16) > -1024 { return v(format!("{} - {}", side(a, ADD).s, -(*k as i16)), ADD, { let t = self.cx.ty(e); if s.is_unspec(t) { T_CARD } else { t } }); } }
         let t = self.cx.ty(e);
-        v(format!("{} {sign} {}", side(a, prec).s, side(b, prec + 1).s), prec, if t != 0 && s.is_num(t) { t } else if signed { T_INT } else { T_CARD })
+        let (l, r) = (side(a, prec), side(b, prec + 1));
+        // (seen as a CARDINAL, it no longer goes anywhere)
+        let t = if t != 0 && s.is_unspec(t) && [&l, &r].iter().any(|x| x.s.starts_with("LOOPHOLE[")) { 0 } else { t };
+        v(format!("{} {sign} {}", l.s, r.s), prec, if t != 0 && s.is_num(t) { t } else if signed { T_INT } else { T_CARD })
     }
 
     fn real(&self, op: Op, a: &X, b: &X) -> V {
@@ -488,11 +491,15 @@ impl<'c, 'a> Ren<'c, 'a> {
 
     /// `IF a < b THEN a ELSE b` is MIN[a, b].
     fn least(&self, c: &X, p: &X, q: &X, want: Ty) -> Option<V> {
+        let s = self.s;
         let E::Bin { op, num, w, a, b } = &**c else { return None };
         let less = match op { Op::Lt | Op::Le => true, Op::Gt | Op::Ge => false, _ => return None };
         let same = if p == a && q == b { true } else if p == b && q == a { false } else { return None };
         if a.acts() || b.acts() || *num == Num::Any { return None; }
-        let one = |e: &X| if *num == Num::Real { self.at(e, T_REAL, 1) } else if *w == 1 { self.as_int(e, *num == Num::Signed, 1).s } else { self.long(e, 1) };
+        let one = |e: &X| if *num == Num::Real { self.at(e, T_REAL, 1) } else if s.is_unspec(self.cx.ty(e)) {
+            // (UNSPECIFIEDs have no order)
+            format!("LOOPHOLE[{}, {}]", self.expr(e, 0), s.type_text(if *num == Num::Signed { T_INT } else { T_CARD }))
+        } else if *w == 2 && matches!(&**e, E::Tmp { .. }) && self.cx.ty(e) == 0 { format!("LOOPHOLE[{}, LONG CARDINAL]", self.expr(e, 0)) } else if *w == 1 { self.as_int(e, *num == Num::Signed, 1).s } else { self.long(e, 1) };
         let ty = if *num == Num::Real { T_REAL } else if *w == 1 { if *num == Num::Signed { T_INT } else { T_CARD } } else { 0 };
         let _ = want;
         Some(v(format!("{}[{}, {}]", if less == same { "MIN" } else { "MAX" }, one(p), one(q)), PRIM, ty))
@@ -760,8 +767,9 @@ impl<'c, 'a> Ren<'c, 'a> {
                     let f = s.fields(ty).into_iter().find(|f| f.name == *n);
                     if let Some(f) = &f { s.share(f.sei); }
                     let nt = match f { Some(f) => f.ty, None => self.special(ty, n).unwrap_or(0) };
-                    if !n.is_empty() { t = format!("{t}.{n}"); }
                     ty = nt;
+                    if n.is_empty() { continue; }
+                    t = format!("{t}.{n}");
                 }
                 Sel::Index(e, k) => {
                     let u = s.under(ty);
@@ -792,7 +800,14 @@ impl<'c, 'a> Ren<'c, 'a> {
                     else {
                         // seen as the variant through a pointer
                         let ct = s.type_text(*c);
-                        t = if fresh { format!("LOOPHOLE[{t}, {}POINTER TO {ct}]", if ptr_long == Some(true) { "LONG " } else { "" }) } else { format!("LOOPHOLE[@{t}, {}POINTER TO {ct}]", if ptr_long == Some(true) || matches!(p.root, Root::Rel(..) | Root::Desc(_)) { "LONG " } else { "" }) };
+if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None; }
+                        let global = |id: SEIndex| self.cx.u.long_globals && s.st.ctx_level(s.st.id_ctx(id)) == 1;
+                        let long = ptr_long == Some(true) || match p.root { Root::Rel(..) | Root::Desc(_) => true, Root::Var(id) => global(id), _ => false };
+                        t = format!("LOOPHOLE[{}{t}, {}POINTER TO {ct}]", if fresh { "" } else { "@" }, if long { "LONG " } else { "" });
+                        ptr_long = Some(long);
+                        fresh = true;
+                        ty = *c;
+                        continue;
                     }
                     ty = *c;
                 }
@@ -801,7 +816,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             }
             fresh = false;
         }
-        Some(t)
+        Some(if fresh && !p.sel.is_empty() { format!("{t}^") } else { t })
     }
     /// The tag of a variant part or a sequence, by name.
     fn special(&self, t: Ty, n: &str) -> Option<Ty> {
@@ -811,7 +826,11 @@ impl<'c, 'a> Ren<'c, 'a> {
         None
     }
     fn as_num(&self, e: &E, p: u8) -> String { let x = self.val(e, 0); if x.ty != 0 && (self.s.is_num(x.ty) || self.s.is_unspec(x.ty)) { paren(&x, p) } else { self.as_int(e, false, p).s } }
-    fn index(&self, e: &E, it: Ty) -> String { if self.s.is_num(it) { self.as_num(e, ANY) } else { self.expr(e, it) } }
+    fn index(&self, e: &E, it: Ty) -> String {
+        // (a word lengthened to be added to a long pointer)
+        if let E::Cat(v) = e { if let [a, z] = &v[..] { if a.words() == 1 && matches!(**z, E::K(0)) { return self.index(a, it); } } }
+        if self.s.is_num(it) { self.as_num(e, ANY) } else { self.expr(e, it) }
+    }
 
     /// The destination of an assignment: text and type.
     /// A word seen as a record with a field `f` at some of its bits.
@@ -882,7 +901,10 @@ impl<'c, 'a> Ren<'c, 'a> {
         let s = self.s;
         if let Some(a) = parts.first().filter(|_| is_uint(e).is_some()) {
             if s.is_num(want) && s.words(want) == 2 { let mut x = self.as_int(a, false, ANY); x.fits = true; return x; }
-            if want == 0 || !matches!(s.tag(want), tc::RECORD | tc::ARRAY) { return fit(format!("LONG[{}]", self.as_int(a, false, ANY).s), PRIM, 0); }
+            if want == 0 || !matches!(s.tag(want), tc::RECORD | tc::ARRAY) {
+                let x = fit(format!("LONG[{}]", self.as_int(a, false, ANY).s), PRIM, 0);
+                return if want != 0 && s.under(want) != 0 && s.words(want) == 2 { self.loophole(x, want) } else { x };
+            }
         }
         if let Some((at, long)) = s.descriptor(want) {
             let k = if long { 2 } else { 1 };
@@ -1136,7 +1158,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                     let a = self.args(t, a);
                     let tail = if a.is_empty() && catch.is_empty() { String::new() } else { close(a) };
                     let d = match &**d { E::KK(0x10000) => "UNWIND".to_string(), E::KK(0x20000) => "ABORTED".into(), _ => self.at(d, 0, PRIM) };
-                    v(format!("{word} {d}{tail}"), if tail.is_empty() { PRIM } else { UNARY }, ty)
+                    v(format!("{word} {d}{tail}"), if tail.is_empty() { PRIM } else { OR }, ty)
                 }
                 0o46 => v("ERROR", PRIM, 0),
                 0o52 => { let (d, a) = c.args.split_last().unwrap(); let t = self.cx.ty(d); fit(format!("FORK {}{}", self.at(d, 0, PRIM), close(self.args(t, a))), UNARY, 0) }

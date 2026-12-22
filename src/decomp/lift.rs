@@ -894,8 +894,9 @@ impl<'c, 'a> Lifter<'c, 'a> {
             "LK" => self.has_link = true,
             "DESC" => {
                 // a signal's descriptor has its number, a procedure's its pc
+                // (the main body, at 8 or so, is nobody's procedure)
                 let e = self.cx.u.entries.iter().position(|&p| p == w16 as usize && p != 0);
-                self.push(x(match e { Some(e) if w16 >= 8 => E::PDesc(e as u32), _ => E::SDesc(w16) }));
+                self.push(x(match e { Some(e) if w16 >= 8 && e > 0 => E::PDesc(e as u32), _ => E::SDesc(w16) }));
             }
             "R" | "RL" => { let p = self.pop(if fam == "R" { 1 } else { 2 })?; let e = self.deref(p, n, 1); self.push(x(e)); }
             "RD" | "RDL" => { let p = self.pop(if fam == "RD" { 1 } else { 2 })?; let e = self.deref(p, n, 2); self.push(x(e)); }

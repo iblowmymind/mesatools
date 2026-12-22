@@ -174,6 +174,12 @@ impl<'a> Sym<'a> {
 
     // -------------------------------------------------- classification
 
+    /// A BASE POINTER.
+    pub fn is_base(&self, t: Ty) -> bool {
+        let u = self.under(t);
+        if u == 0 { return false; }
+        match self.st.cons_tag(u) { tc::REF => self.st.ref_basing(u), tc::LONG => self.is_base(self.st.long_range_type(u)), _ => false }
+    }
     /// What a pointer type points to, and whether it is long.
     pub fn referent(&self, t: Ty) -> Option<(Ty, bool)> {
         let u = self.under(t);
@@ -506,6 +512,9 @@ impl<'a> Sym<'a> {
     }
     fn record_text(&self, t: Ty, d: u32) -> String {
         let st = self.st;
+        // the frame of a program
+        let c = st.rec_field_ctx(t);
+        if self.ctx_ok(c) && st.ctx_level(c) == 1 { if let Some(m) = self.frame_module(c) { return format!("FRAME [{m}]"); } }
         let md = st.rec_machine_dep(t);
         let ind = "  ".repeat(d as usize + 2);
         // a variant part without a tag shows no positions: none were given

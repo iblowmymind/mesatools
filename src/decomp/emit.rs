@@ -237,7 +237,7 @@ impl<'c, 'a> M<'c, 'a> {
             b.s.retain(|(_, s)| match s {
                 S::Set(d, v) => match (&**d, &**v) {
                     (E::Loc { lvl: 0, wd, n, v: 0 }, E::Code { wd: c, i: None, n: m }) if n == m && holds(*c, *n) => { own.push((*wd, *c, *n)); false }
-                    (E::Glo { wd, n }, E::Code { wd: c, i: None, n: m }) if n == m && holds(*c, *n) => { glob.push((*wd, *c, *n)); false }
+                    (E::Glo { wd, n }, E::Code { wd: c, i: None, n: m }) if n == m && holds(*c, *n) && !self.cx.globals.iter().any(|g| g.bit < (wd + n) * 16 && wd * 16 < g.bit + g.bits.max(1)) => { glob.push((*wd, *c, *n)); false }
                     _ => true,
                 },
                 _ => true,
