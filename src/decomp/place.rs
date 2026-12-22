@@ -366,9 +366,11 @@ impl<'a> Cx<'a> {
     }
     fn inside_ptr(&self, r: Ty, at: i64, bits: u32, d: &[(X, u32)], want: Ty) -> Option<(Vec<Sel>, Ty)> {
         let s = self.s()?;
-        if d.is_empty() && at == 0 && bits == 16 && s.bits(r) <= 16 && s.words(r) == 1 && !(want != 0 && s.tag(r) == tc::RECORD && s.assignable(want, self.only_field(r))) { return Some((vec![], r)); }
+        if d.is_empty() && at == 0 && bits == 16 && !self.ends_open(r) && s.bits(r) <= 16 && s.words(r) == 1 && !(want != 0 && s.tag(r) == tc::RECORD && s.assignable(want, self.only_field(r))) { return Some((vec![], r)); }
         self.inside(r, at, bits, d, want)
     }
+    /// A record that ends in a sequence: it is never moved as a whole.
+    fn ends_open(&self, r: Ty) -> bool { self.s().is_some_and(|s| s.tag(r) == tc::RECORD && !s.is_string_body(r) && s.fields(r).last().is_some_and(|f| s.tag(f.ty) == tc::SEQUENCE)) }
     fn only_field(&self, r: Ty) -> Ty { let f = self.s().map(|s| s.fields(r)).unwrap_or_default(); if f.len() == 1 { f[0].ty } else { 0 } }
     /// The array a descriptor place describes.
     fn desc_of(&self, p: &Place) -> Option<Ty> { let s = self.s()?; s.descriptor(p.ty).map(|(a, _)| a).or_else(|| { let r = s.referent(p.ty)?; Some(r.0) }) }
@@ -401,7 +403,7 @@ impl<'a> Cx<'a> {
         if u == 0 || depth > 12 || out.len() > 24 { return; }
         let size = s.bits(t);
         if dyn_ok(d) {
-            if at == 0 && (bits == size || bits % 16 == 0 && size % 16 != 0 && bits == s.words(t) * 16) { out.push((path.clone(), t)); }
+            if at == 0 && !self.ends_open(t) && (bits == size || bits % 16 == 0 && size % 16 != 0 && bits == s.words(t) * 16) { out.push((path.clone(), t)); }
             // a small record in a whole word is at the word's right
         }
         match s.st.cons_tag(u) {

@@ -738,7 +738,7 @@ fn zones(cx: &Cx, p: &mut Proc) -> bool {
             // t ← NEW; t^... ← v; ...
             if let S::Set(t, c) = &b.s[k].1 {
                 if let (E::Tmp { id, .. }, E::Call(c)) = (&**t, &**c) {
-                    if c.to == Callee::Sys(SYS_NEW) && c.args.len() == 2 && d.get(id) == Some(&1) {
+                    if c.to == Callee::Sys(SYS_NEW) && d.get(id) == Some(&1) {
                         let id = *id;
                         let mut sets = vec![];
                         let mut j = k + 1;

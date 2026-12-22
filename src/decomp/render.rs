@@ -629,11 +629,7 @@ impl<'c, 'a> Ren<'c, 'a> {
         let n = inner.words();
         let (target, tty) = match bits {
             Some((pos, size)) => {
-                let mut f = vec![];
-                if pos > 0 { f.push(format!("a(0:0..{}): {}", pos - 1, nbits(pos))); }
-                f.push(format!("f(0:{pos}..{}): {}", pos + size - 1, nbits(size)));
-                if pos + size < 16 { f.push(format!("z(0:{}..15): {}", pos + size, nbits(16 - pos - size))); }
-                (self.type_op(&format!("Bits{pos}To{}", pos + size - 1), format!("MACHINE DEPENDENT RECORD [{}]", f.join(", "))), T_CARD)
+                (self.bits_type(pos, size), T_CARD)
             }
             None if want != 0 && s.words(want) == n && !self.transient(want) => (s.type_text(want), want),
             None => (raw_type(n), if n == 1 { T_UNSPEC } else { 0 }),
@@ -751,20 +747,42 @@ impl<'c, 'a> Ren<'c, 'a> {
     fn index(&self, e: &E, it: Ty) -> String { if self.s.is_num(it) { self.as_num(e, ANY) } else { self.expr(e, it) } }
 
     /// The destination of an assignment: text and type.
+    /// A word seen as a record with a field `f` at some of its bits.
+    fn bits_type(&self, pos: u32, size: u32) -> String {
+        let mut f = vec![];
+        if pos > 0 { f.push(format!("a(0:0..{}): {}", pos - 1, nbits(pos))); }
+        f.push(format!("f(0:{pos}..{}): {}", pos + size - 1, nbits(size)));
+        if pos + size < 16 { f.push(format!("z(0:{}..15): {}", pos + size, nbits(16 - pos - size))); }
+        self.type_op(&format!("Bits{pos}To{}", pos + size - 1), format!("MACHINE DEPENDENT RECORD [{}]", f.join(", ")))
+    }
+    /// The name of the length of the sequence a record ends in.
+    fn seq_tag(&self, t: Ty) -> Option<String> {
+        let s = self.s;
+        let q = s.fields(t).last().filter(|f| s.tag(f.ty) == tc::SEQUENCE).map(|f| s.under(f.ty))?;
+        s.st.seq_controlled(q).then(|| s.id(s.st.seq_tag_sei(q)))
+    }
+    fn part_of(&self, t: &X, off: u32, target: &str) -> String {
+        let E::Tmp { id, .. } = &**t else { unreachable!() };
+        let a = format!("@{}", self.tmp(*id));
+        let a = if off == 0 { a } else { format!("LOOPHOLE[{a}, CARDINAL] + {off}") };
+        format!("LOOPHOLE[{a}, POINTER TO {target}")
+    }
     pub fn dest(&self, d: &E) -> (String, Ty) {
         match d {
             E::Tmp { id, .. } => { let x = self.val(d, 0); (self.tmp(*id), x.ty) }
+            // a part of a temporary, by its address
             E::Sub { e, off, n } if matches!(&**e, E::Tmp { .. }) => {
                 if let Some(p) = self.cx.place(d, 0) { if let Some(t) = self.place_text(&p) { return (t, p.ty); } }
-                let E::Tmp { id, n: w } = &**e else { unreachable!() };
-                if *n == 1 { return (format!("LOOPHOLE[{}, {}][{off}]", self.tmp(*id), raw_type(*w)), T_UNSPEC); }
-                self.bad("a part of a temporary");
-                (self.tmp(*id), 0)
+                (self.part_of(e, *off, &format!("{}]^", raw_type(*n))), if *n == 1 { T_UNSPEC } else { 0 })
+            }
+            E::Bits { e, pos, size } if tmp_part(e).is_some() && self.cx.place(d, 0).is_none() => {
+                let (t, off) = tmp_part(e).unwrap();
+                (self.part_of(&t, off, &format!("{}].f", self.bits_type(*pos, *size))), T_CARD)
             }
             _ => {
                 let x = self.storage(d, 0);
                 // nor can the tag of a variant record
-                if let Some(mut p) = self.cx.place(d, 0) { if let Some(Sel::Field(n)) = p.sel.pop() { if self.step_type(&p).and_then(|t| self.s.union_of(t)).is_some_and(|u| self.s.id(self.s.st.union_tag_sei(u)) == n) {
+                if let Some(mut p) = self.cx.place(d, 0) { if let Some(Sel::Field(n)) = p.sel.pop() { if self.step_type(&p).is_some_and(|t| self.s.union_of(t).is_some_and(|u| self.s.id(self.s.st.union_tag_sei(u)) == n) || self.seq_tag(t).is_some_and(|g| g == n)) {
                     let (inner, bits) = match d { E::Bits { e, pos, size } => (&**e, Some((*pos, *size))), e => (e, None) };
                     let y = self.raw(inner, bits, 0);
                     return (y.s, y.ty);
@@ -1656,6 +1674,7 @@ fn linear(e: &X) -> Option<(X, i32, i32)> {
         _ => (e.clone(), 1, 0),
     })
 }
+fn tmp_part(e: &X) -> Option<(X, u32)> { match &**e { E::Tmp { .. } => Some((e.clone(), 0)), E::Sub { e, off, n: 1 } if matches!(&**e, E::Tmp { .. }) => Some((e.clone(), *off)), _ => None } }
 fn room(e: &X) -> Option<u32> { match &**e { E::Room(n) => Some(*n), E::Lp(p) => room(p), _ => None } }
 
 pub const T_LOCK: Ty = 59;
