@@ -405,7 +405,7 @@ impl<'c, 'a> M<'c, 'a> {
             let mut v = 0;
             l.any(&mut |e| { if let E::Loc { lvl: 0, v: id, .. } = e { v = *id; } v != 0 });
             let l = if let E::Lp(q) = &**l { q.clone() } else { l.clone() };
-            let x = self.r.expr(&mem(l, 0, 1), 0);
+            let x = self.r.expr(&mem(l, 0, 1), super::render::T_LOCK);
             if v != 0 { self.locks = Some((x, s.id(v), s.type_text(s.st.id_type(v)))); } else if x != "LOCK" && !x.contains("LOOPHOLE") { self.locks = Some((x, String::new(), String::new())); }
         }
         let (decls, rest) = self.r.with_inits(&locals, &t);
@@ -414,23 +414,25 @@ impl<'c, 'a> M<'c, 'a> {
         out.extend(nested);
         let mut enable = None;
         let rest: Vec<A> = match &rest[..] { [A::Enable(k, b)] => { enable = Some(*k); b.to_vec() } [A::Enable(k, b), r @ A::Ret(..)] => { enable = Some(*k); let mut b = b.clone(); b.push(r.clone()); b } r => r.to_vec() };
-        // an ENABLE of the whole procedure is outside its declarations
-        if let Some(k) = enable {
-            let c = self.r.enable_text(k, ind);
-            let mut word = String::new();
-            let mut words: HashSet<String> = HashSet::new();
-            for ch in c.chars().chain(" ".chars()) { if ch.is_alphanumeric() { word.push(ch); } else if !word.is_empty() { words.insert(std::mem::take(&mut word)); } }
-            if out.iter().any(|l| l.strip_prefix(&pad).filter(|l| !l.starts_with(' ')).and_then(|l| l.split_once(':')).is_some_and(|(n, _)| n.split(", ").any(|n| words.contains(n)))) {
-                out.push(format!("{pad}BEGIN ENABLE {c};"));
-                out.extend(self.r.block(&rest, ind, true));
-                out.push(format!("{pad}END;"));
-                let bad = self.r.trouble.borrow().clone();
-                if !bad.is_empty() { bail!("{}", bad.join("; ")) }
-                return Ok((out, p.entry_lock.is_some()));
-            }
-        }
+        // whether any of the variables declared so far are in `text`
+        let uses = |out: &[String], text: &str| {
+            let words: HashSet<&str> = text.split(|c: char| !c.is_alphanumeric()).collect();
+            out.iter().any(|l| l.strip_prefix(&pad).filter(|l| !l.starts_with(' ')).and_then(|l| l.split_once(':')).is_some_and(|(n, _)| n.split(", ").any(|n| words.contains(n))))
+        };
         let body = if enable.is_none() { self.r.body(&rest, ind) } else { self.r.block(&rest, ind, true) };
-        if let Some(k) = enable { let c = self.r.enable_text(k, ind); out.insert(0, format!("{pad}ENABLE {c};")); }
+        // an ENABLE of the whole procedure is outside its declarations, and
+        // so are its EXITS
+        let exits = body.iter().position(|l| l.strip_prefix(&pad).is_some_and(|l| l.starts_with("EXITS"))).map_or(String::new(), |k| body[k..].join("\n"));
+        let c = enable.map(|k| self.r.enable_text(k, ind));
+        if uses(&out, c.as_deref().unwrap_or("")) || uses(&out, &exits) {
+            out.push(match c { Some(c) => format!("{pad}BEGIN ENABLE {c};"), None => format!("{pad}BEGIN") });
+            out.extend(body);
+            out.push(format!("{pad}END;"));
+            let bad = self.r.trouble.borrow().clone();
+            if !bad.is_empty() { bail!("{}", bad.join("; ")) }
+            return Ok((out, p.entry_lock.is_some()));
+        }
+        if let Some(c) = c { out.insert(0, format!("{pad}ENABLE {c};")); }
         out.extend(body);
         let bad = self.r.trouble.borrow().clone();
         if !bad.is_empty() { bail!("{}", bad.join("; ")) }
@@ -457,8 +459,14 @@ impl<'c, 'a> M<'c, 'a> {
                 v.push(format!("{pad}-- NOT DECOMPILED: {}: {why}", s.id(id)));
                 v.push(head);
                 // what the procedures inside it use
-                if b != lift::NO_BODY { v.extend(self.local_types(s.st.bb_local_ctx(b), &format!("{pad}  "))); }
-                if b != lift::NO_BODY { for d in self.r.with_inits(&s.vars(s.st.bb_local_ctx(b)).into_iter().filter(|f| !f.name.is_empty()).collect::<Vec<_>>(), &[]).0 { v.push(format!("{pad}  {d};")); } }
+                if b != lift::NO_BODY {
+                    let mut vars: Vec<Field> = s.vars(s.st.bb_local_ctx(b)).into_iter().filter(|f| !f.name.is_empty()).collect();
+                    let mut ctxs = vec![s.st.bb_local_ctx(b)];
+                    if !nested.is_empty() { ctxs.extend(lift::blocks_of(s, b).into_iter().map(|c| s.st.bb_local_ctx(c))); }
+                    for &c in &ctxs[1..] { for f in s.vars(c) { if !f.name.is_empty() && !vars.iter().any(|v| v.name == f.name) { vars.push(f); } } }
+                    for c in ctxs { for l in self.local_types(c, &format!("{pad}  ")) { if !v.contains(&l) { v.push(l); } } }
+                    for d in self.r.with_inits(&vars, &[]).0 { v.push(format!("{pad}  {d};")); }
+                }
                 v.extend(nested);
                 v.push(format!("{pad}  ERROR;"));
                 v.push(format!("{pad}  }};"));
