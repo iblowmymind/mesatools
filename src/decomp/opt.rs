@@ -17,8 +17,12 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
     reachable(cx, p);
     webs(cx, p)?;
     params(cx, p);
+    let mut first = true;
     for _ in 0..200 {
         let mut again = dead(p);
+        // `v ← 1; IF v` rather than `v ← 1; IF 1`
+        if first { again |= copies(p); }
+        first = false;
         again |= inline(p);
         again |= copies(p);
         again |= pairs(cx, p);
@@ -29,6 +33,13 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
         if !again { again = coalesce(p, &[]); }
         if !again { again = pull(p); }
         if !again { break; }
+    }
+    // `v ← TRUE; IF v`, where the code tests the value it has just stored
+    for b in p.b.iter_mut() {
+        let T::If(c, ..) = &mut b.t else { continue };
+        let E::Bin { op, num, w: 1, a, b: z } = &**c else { continue };
+        let Some((_, S::Set(d, v))) = b.s.last() else { continue };
+        if let (E::K(_), E::K(_), E::Loc { v: 1.., .. }) = (&**a, &**z, &**d) { if a == v { *c = x(E::Bin { op: *op, num: *num, w: 1, a: d.clone(), b: z.clone() }); } }
     }
     extracts(p);
     split(cx, p);

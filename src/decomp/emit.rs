@@ -175,6 +175,26 @@ impl<'c, 'a> M<'c, 'a> {
     /// literals where their addresses are.
     fn literals(&self, p: &mut Proc, outer: &[Strings]) -> Vec<Strings> {
         let u = self.u;
+        // `@x + 8`, past the end of x: the frame's word there
+        {
+            let sc = &p.scope;
+            let fold = |e: &X, pc: usize| -> X {
+                fn go(e: &X, sc: &lift::Scope, pc: usize) -> X {
+                    if let E::Bin { op: Op::Add, w: 1, a, b, .. } = &**e { if let (E::LA { lvl, wd, v }, E::K(k)) = (&**a, &**b) {
+                        let to = wd + *k as u32;
+                        let end = sc.levels.get(*lvl as usize).and_then(|l| l.iter().find(|f| f.2.sei == *v)).map_or(0, |f| (f.2.bit + f.2.bits).div_ceil(16));
+                        if *k < 0x8000 && to >= end { return x(E::LA { lvl: *lvl, wd: to, v: sc.var(*lvl, to, pc).map_or(0, |f| f.sei) }); }
+                    } }
+                    x(e.map(&mut |k| go(k, sc, pc)))
+                }
+                go(e, sc, pc)
+            };
+            for b in p.b.iter_mut() {
+                for (pc, s) in b.s.iter_mut() { let pc = *pc; *s = s.map(&mut |e| fold(e, pc)); }
+                let pc = b.pc;
+                b.t = b.t.map(&mut |e| fold(e, pc));
+            }
+        }
         let holds = |c: u32, n: u32| { let (mut k, end) = (c, c + n); while k < end { match u.string(k as usize) { Some(s) => k += 2 + (s.len() as u32).div_ceil(2), None => return false } } k == end };
         let (mut own, mut glob): (Strings, Strings) = (vec![], vec![]);
         for b in p.b.iter_mut() {
@@ -214,7 +234,7 @@ impl<'c, 'a> M<'c, 'a> {
         if !descs.is_empty() || away {
             type Far = [Rc<HashMap<u32, X>>];
             fn go(e: &X, m: &HashMap<u32, Option<X>>, far: &Far) -> X {
-                let of = |q: &X| if let E::LA { lvl, wd, v: 0 } = &**q { if *lvl == 0 { m.get(wd).cloned().flatten() } else { far.get(*lvl as usize - 1).and_then(|m| m.get(wd)).cloned() } } else { None };
+                let of = |q: &X| if let E::LA { lvl, wd, v: 0 } = &**q { if *lvl == 0 { m.get(wd).cloned().flatten() } else { far.get(*lvl as usize - 1).and_then(|m| m.get(wd)).map(|d| if let E::Loc { wd, n, v, .. } = &**d { x(E::Loc { lvl: *lvl, wd: *wd, n: *n, v: *v }) } else { d.clone() }) } } else { None };
                 match &**e {
                     E::Cat(v) if v.len() == 2 && matches!(&*v[1], E::K(0)) => if let Some(d) = of(&v[0]) { return d; },
                     E::Cat(v) => {
@@ -223,8 +243,8 @@ impl<'c, 'a> M<'c, 'a> {
                         while k < v.len() { if let (Some(d), Some(E::K(0))) = (of(&v[k]), v.get(k + 1).map(|x| &**x)) { out.push(d); k += 2; } else { out.push(go(&v[k], m, far)); k += 1; } }
                         return x(E::Cat(out));
                     }
-                    E::Lp(q) => if let Some(d) = of(q) { return d; },
-                    _ => if let Some(d) = of(e) { return d; },
+                    E::Lp(q) => if let Some(d) = of(q) { return if d.words() == 1 { x(E::Lp(d)) } else { d }; },
+                    _ => if let Some(d) = of(e) { if !matches!(&*d, E::Loc { n: 2, .. }) { return d; } },
                 }
                 x(e.map(&mut |k| go(k, m, far)))
             }
@@ -299,7 +319,11 @@ impl<'c, 'a> M<'c, 'a> {
         let (kind, start) = if catch { let c = s.st.bb_catch_index(b); (Kind::Catch(c), self.catch_pcs.get(c as usize).copied()) } else { let e = s.st.bb_entry_index(b); (Kind::Proc(e), self.u.entries.get(e as usize).copied()) };
         let mut m = HashMap::new();
         if let Some(Ok(p)) = start.map(|start| Lifter::lift(self.cx, kind, start, b, &[])) {
-            for b in &p.b { for (_, s) in &b.s { if let S::Set(d, v) = s { if let (E::Loc { lvl: 0, wd, n: 2, v: 0 }, E::PDesc(_)) = (&**d, &**v) { m.insert(*wd, v.clone()); } } } }
+            for b in &p.b { for (_, s) in &b.s { if let S::Set(d, v) = s { if let (E::Loc { lvl: 0, wd, n: 2, v: 0 }, E::PDesc(_)) = (&**d, &**v) { m.insert(*wd, v.clone()); }
+                // a string's own storage, for the string
+                let v = if let E::Lp(q) = &**v { q } else { v };
+                if let (E::Loc { v: 1.., .. }, E::LA { lvl: 0, wd, v: 0 }) = (&**d, &**v) { m.insert(*wd, d.clone()); }
+            } } }
         }
         let m = Rc::new(m);
         self.descs.borrow_mut().insert(b, m.clone());

@@ -486,6 +486,11 @@ impl<'c, 'a> Ren<'c, 'a> {
         let mut x = self.val(a, 0);
         if s.tag(x.ty) == tc::RECORD { x = self.as_int(a, false, ANY); }
         let t = x.ty;
+        if t == 0 || s.is_unspec(t) || s.is_num(t) {
+            let signed = *num == Num::Signed;
+            let one = |e: &X| self.as_int(e, signed, ANY).s;
+            return Some(fit(format!("{} IN [{}..{}{}", self.as_int(a, signed, REL + 1).s, one(lo), one(hi), if *o2 == Op::Le { "]" } else { ")" }), REL, T_BOOL));
+        }
         Some(fit(format!("{} IN [{}..{}{}", paren(&x, REL + 1), self.expr(lo, t), self.expr(hi, t), if *o2 == Op::Le { "]" } else { ")" }), REL, T_BOOL))
     }
 
@@ -587,7 +592,7 @@ impl<'c, 'a> Ren<'c, 'a> {
         }
         match e {
             E::LA { v: 0, wd, lvl } => { self.bad(format!("the address of frame word {wd}")); v(format!("@w{lvl}{wd}"), UNARY, 0) }
-            E::LA { v: id, wd, .. } => { let a = crate::mesac::symops::BitAddress::from_unspec(s.st.id_value(*id)); v(format!("@{} + {}", self.id(*id), wd - a.wd), ADD, 0) }
+            E::LA { v: id, wd, .. } => { let a = crate::mesac::symops::BitAddress::from_unspec(s.st.id_value(*id)); if wd - a.wd > s.st.id_info(*id).div_ceil(16) { self.bad(format!("the address of frame word {wd}")); } v(format!("@{} + {}", self.id(*id), wd - a.wd), ADD, 0) }
             E::GA { wd, .. } => { match self.cx.globals.iter().rev().find(|g| g.bit <= wd * 16) { Some(g) => v(format!("@{} + {}", self.id(g.sei), wd - g.bit / 16), ADD, 0), None => { self.bad(format!("the address of global word {wd}")); v("NIL", PRIM, 0) } } }
             _ => v("", PRIM, 0),
         }
@@ -787,6 +792,8 @@ impl<'c, 'a> Ren<'c, 'a> {
                     let y = self.raw(inner, bits, 0);
                     return (y.s, y.ty);
                 } } }
+                // nor a condition variable or a lock
+                if x.ty != 0 && [T_CONDITION, T_LOCK].iter().any(|&t| self.s.under(t) == self.s.under(x.ty)) { let y = self.raw(d, None, 0); return (y.s, y.ty); }
                 // a string's maximum can't be assigned to
                 if let (true, E::Mem { p, off, n: 1 }) = (x.s.ends_with(".maxlength"), d) {
                     let q = self.val(p, 0);
