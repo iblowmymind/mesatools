@@ -847,6 +847,9 @@ fn map_ptr(s: &X, id: u32) -> X {
 fn thread(p: &mut Proc) -> bool {
     let mut ch = false;
     let n = p.b.len();
+    // a block that takes over from an empty one is where that was
+    let (pr, live) = (preds(&p.b), reach(&p.b));
+    for i in 1..n { if let (T::Jump(j), true, true) = (&p.b[i].t, live[i], p.b[i].s.is_empty()) { let j = *j; if j != 0 && j != i && pr[j].iter().all(|&q| q == i || !live[q]) { p.b[j].pc = p.b[i].pc; } } }
     let to: Vec<usize> = (0..n).map(|i| { let mut t = i; for _ in 0..n { match &p.b[t] { Block { s, t: T::Jump(q), x, .. } if s.is_empty() && *q != t && x.is_empty() => t = *q, _ => break } } t }).collect();
     let keep: BTreeSet<usize> = p.b.iter().flat_map(|b| b.x.iter().copied()).collect();
     for b in p.b.iter_mut() {
