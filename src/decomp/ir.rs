@@ -372,6 +372,16 @@ impl S {
     pub fn uses(&self, id: u32) -> u32 { self.exprs().iter().map(|e| e.uses_tmp(id)).sum() }
 }
 
+/// `x - 2` with the keys 0, 1.. is x with the keys 2, 3..
+pub fn from_low(e: &X) -> (X, u16) {
+    match &**e {
+        E::Bin { op: Op::Sub, w: 1, a, b, .. } => if let E::K(k) = **b { return (a.clone(), k); },
+        E::Bin { op: Op::Add, w: 1, a, b, .. } => if let E::K(k) = **b { if k as i16 <= 0 { return (a.clone(), k.wrapping_neg()); } },
+        _ => {}
+    }
+    (e.clone(), 0)
+}
+
 impl T {
     pub fn exprs(&self) -> Vec<&X> { match self { T::If(c, ..) | T::Switch(c, ..) => vec![c], T::Ret(v) | T::Resume(v) => v.iter().collect(), _ => vec![] } }
     pub fn map(&self, f: &mut dyn FnMut(&X) -> X) -> T {

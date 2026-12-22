@@ -148,7 +148,7 @@ impl<'c, 'a> Ren<'c, 'a> {
     fn loophole(&self, x: V, want: Ty) -> V {
         if x.s.starts_with("LOOPHOLE[") && x.s.ends_with(']') && x.p == PRIM && x.ty == 0 { return x; }
         // a short address, or a small number, lengthened first
-        let short = matches!(x.addr, Some((_, false))) && !x.s.starts_with("LONG[") || x.ty == 0 && !x.s.is_empty() && x.s.bytes().all(|c| c.is_ascii_digit() || b" +*".contains(&c));
+        let short = matches!(x.addr, Some((_, false))) && !x.s.starts_with("LONG[") || x.ty == 0 && !x.s.is_empty() && x.s.bytes().all(|c| c.is_ascii_digit() || b" +*".contains(&c)) && !x.s.contains("65536");
         let x = if short && self.s.words(want) == 2 { V { s: format!("LONG[{}]", x.s), p: PRIM, ..x } } else { x };
         if self.transient(want) { return fit(format!("LOOPHOLE[{}]", x.s), PRIM, want); }
         fit(format!("LOOPHOLE[{}, {}]", x.s, self.s.type_text(want)), PRIM, want)
@@ -245,7 +245,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             E::PDesc(k) => match self.cx.procs.get(k) { Some(&id) => v(self.id(id), PRIM, s.st.id_type(id)), None => { self.bad(format!("procedure {k} has no name")); v(format!("Proc{k}"), PRIM, 0) } },
             E::SDesc(k) => match self.signal(*k) { Some(id) => v(self.id(id), PRIM, s.st.id_type(id)), None => { self.bad(format!("signal {k} has no name")); v(format!("Signal{k}"), PRIM, 0) } },
             E::MsgPtr => { self.bad("the message pointer"); v("message", PRIM, 0) }
-            E::Neg(a) => { let x = if e.words() == 1 { self.as_int(a, true, UNARY) } else { let x = self.val(a, self.long_int(want)); V { s: paren(&x, UNARY), ..x } }; let ty = if x.ty != 0 { x.ty } else { want }; V { s: format!("-{}", x.s), p: UNARY, ty, addr: None, fits: x.fits } }
+            E::Neg(a) => { let x = if e.words() == 1 { self.as_int(a, true, UNARY) } else { let x = self.val(a, self.long_int(want)); V { s: paren(&x, UNARY), ..x } }; let ty = if x.ty != 0 { x.ty } else { want }; V { s: format!("-{}", x.s), p: UNARY, ty, addr: None, fits: x.fits && s.is_num(want) } }
             E::Not(a) => fit(format!("NOT {}", self.at(a, T_BOOL, NOT)), NOT, T_BOOL),
             E::AndIf(a, b) => { if let Some(t) = self.range(a, b) { return t; } fit(format!("{} AND {}", self.at(a, T_BOOL, AND), self.at(b, T_BOOL, AND + 1)), AND, T_BOOL) }
             E::OrIf(a, b) => fit(format!("{} OR {}", self.at(a, T_BOOL, OR), self.at(b, T_BOOL, OR + 1)), OR, T_BOOL),
@@ -496,10 +496,14 @@ impl<'c, 'a> Ren<'c, 'a> {
         let less = match op { Op::Lt | Op::Le => true, Op::Gt | Op::Ge => false, _ => return None };
         let same = if p == a && q == b { true } else if p == b && q == a { false } else { return None };
         if a.acts() || b.acts() || *num == Num::Any { return None; }
-        let one = |e: &X| if *num == Num::Real { self.at(e, T_REAL, 1) } else if s.is_unspec(self.cx.ty(e)) {
+        let one = |e: &X| if *num == Num::Real { self.at(e, T_REAL, 1) } else if *w == 1 && !matches!(**e, E::K(_)) && s.is_unspec(self.val(e, 0).ty) {
             // (UNSPECIFIEDs have no order)
             format!("LOOPHOLE[{}, {}]", self.expr(e, 0), s.type_text(if *num == Num::Signed { T_INT } else { T_CARD }))
-        } else if *w == 2 && matches!(&**e, E::Tmp { .. }) && self.cx.ty(e) == 0 { format!("LOOPHOLE[{}, LONG CARDINAL]", self.expr(e, 0)) } else if *w == 1 { self.as_int(e, *num == Num::Signed, 1).s } else { self.long(e, 1) };
+        } else if *w == 2 && matches!(&**e, E::Tmp { .. }) && self.val(e, 0).ty == 0 { format!("LOOPHOLE[{}, LONG CARDINAL]", self.expr(e, 0)) } else if *w == 1 { self.as_int(e, *num == Num::Signed, 1).s } else {
+            // (the first operand says how long they are)
+            let y = self.long(e, 1);
+            if (matches!(&**e, E::Lint(_)) || is_uint(e).is_some() || matches!(&**e, E::KK(k) if *k < 0x10000)) && !y.starts_with("LONG[") { format!("LONG[{y}]") } else { y }
+        };
         let ty = if *num == Num::Real { T_REAL } else if *w == 1 { if *num == Num::Signed { T_INT } else { T_CARD } } else { 0 };
         let _ = want;
         Some(v(format!("{}[{}, {}]", if less == same { "MIN" } else { "MAX" }, one(p), one(q)), PRIM, ty))
@@ -1314,7 +1318,7 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
 
     /// A test of a SELECT whose value has type `t`.
     fn test(&self, k: &X, t: Ty) -> String {
-        match &**k { E::Cat(v) if v.len() == 2 => format!("IN [{}..{}]", self.expr(&v[0], t), self.expr(&v[1], t)), E::KK(z) if self.s.words(t) == 1 => format!("IN [{}..{}]", self.konst(t, *z as u16), self.konst(t, (*z >> 16) as u16)), _ => self.at(k, t, REL + 1) }
+        match &**k { E::Cat(v) if v.len() == 2 => format!("IN [{}..{}]", self.expr(&v[0], t), self.expr(&v[1], t)), E::KK(z) if self.s.words(t) == 1 => format!("IN [{}..{}]", self.konst(t, *z as u16), self.konst(t, (*z >> 16) as u16)), _ => self.typed(k, t, REL + 1) }
     }
 
     fn exits(&self, l: usize, h: &[A], ind: usize, last: bool) -> Vec<String> { self.hang(format!("EXITS L{l} =>"), h, ind, last, ";") }
@@ -1433,7 +1437,7 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
             }
             A::Never => vec![],
             A::Reject => if last { vec![] } else { one("REJECT".into()) },
-            A::Resume(v) => { let t: Vec<String> = v.iter().enumerate().map(|(i, x)| { let w = self.results.borrow().get(i).map_or(0, |f| f.ty); self.at(x, w, 1) }).collect(); one(if t.is_empty() { "RESUME".into() } else { format!("RESUME[{}]", t.join(", ")) }) }
+            A::Resume(v) => { let t: Vec<String> = v.iter().enumerate().map(|(i, x)| { let w = self.results.borrow().get(i).map_or(0, |f| f.ty); let t = self.at(x, w, 1); if w == 0 && t.starts_with("LONG[") { format!("LOOPHOLE[{t}]") } else { t } }).collect(); one(if t.is_empty() { "RESUME".into() } else { format!("RESUME[{}]", t.join(", ")) }) }
             A::Continue => one("CONTINUE".into()),
             A::Retry => one("RETRY".into()),
             A::Leave(pc, l) => { self.bad(format!("a jump to {pc:#x} {l} levels out")); one("ERROR".into()) }
@@ -1612,7 +1616,7 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
                 // raw words take the type of the value
                 if ty == 0 || self.s.is_unspec(ty) && t.starts_with("LOOPHOLE[") { let w = self.cx.ty(x); if w != 0 && self.s.words(w) == n && !self.transient(w) && matches!(&**d, E::Mem { .. }) { let y = self.storage(d, w); if y.ty != 0 { t = y.s; ty = y.ty; } } }
                 let ty = if ty != 0 && self.s.words(ty) != n && !(self.s.words(ty) == 1 && n == 1) { 0 } else { ty };
-                vec![format!("{t} ← {}", if ty == 0 { self.expr(x, ty) } else { self.given(x, ty) })]
+                vec![format!("{t} ← {}", if ty == 0 { let y = self.expr(x, ty); if t.ends_with(".BASE") && y == "LONG[0]" { "NIL".into() } else { y } } else { self.given(x, ty) })]
             }
             S::Extract(ds, x) => {
                 let fs = if let E::Call(c) = &**x { self.call_results(c) } else { vec![] };

@@ -244,8 +244,9 @@ impl Ctx<'_> {
             T::If(c, a, d) if self.b[*d].pc < self.b[*a].pc && ![a, d].iter().any(|&&t| self.label[t] || self.header[t] && self.pos[t] <= self.pos[k]) => v.push(A::If(not(c), self.go(k, *d), self.go(k, *a))),
             T::If(c, a, d) => v.push(A::If(c.clone(), self.go(k, *a), self.go(k, *d))),
             T::Switch(e, ts, d) => {
+                let (e, low) = from_low(e);
                 let mut arms: Vec<(usize, Vec<X>)> = vec![];
-                for (i, &t) in ts.iter().enumerate() { if t == *d { continue; } let kx = x(E::K(i as u16)); match arms.iter_mut().find(|a| a.0 == t) { Some(a) => a.1.push(kx), None => arms.push((t, vec![kx])) } }
+                for (i, &t) in ts.iter().enumerate() { if t == *d { continue; } let kx = x(E::K(low.wrapping_add(i as u16))); match arms.iter_mut().find(|a| a.0 == t) { Some(a) => a.1.push(kx), None => arms.push((t, vec![kx])) } }
                 v.push(A::Select(e.clone(), arms.into_iter().map(|(t, ks)| (ks, self.go(k, t))).collect(), self.go(k, *d)));
             }
             T::Ret(r) => v.push(A::Ret(b.pc, r.clone())),
