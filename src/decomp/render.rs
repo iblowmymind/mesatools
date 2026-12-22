@@ -653,7 +653,6 @@ impl<'c, 'a> Ren<'c, 'a> {
     // ------------------------------------------------------ storage
 
     fn storage(&self, e: &E, want: Ty) -> V {
-        let s = self.s;
         let (inner, bits) = match e { E::Bits { e, pos, size } => (&**e, Some((*pos, *size))), e => (e, None) };
         if self.cx.sym.is_none() {
             match e {
@@ -1282,6 +1281,14 @@ impl<'c, 'a> Ren<'c, 'a> {
         match &**k { E::Cat(v) if v.len() == 2 => format!("IN [{}..{}]", self.expr(&v[0], t), self.expr(&v[1], t)), E::KK(z) if self.s.words(t) == 1 => format!("IN [{}..{}]", self.konst(t, *z as u16), self.konst(t, (*z >> 16) as u16)), _ => self.at(k, t, REL + 1) }
     }
 
+    fn exits(&self, l: usize, h: &[A], ind: usize, last: bool) -> Vec<String> { self.hang(format!("EXITS L{l} =>"), h, ind, last, ";") }
+    /// The statements of a procedure, whose braces serve for a block around them.
+    pub fn body(&self, a: &[A], ind: usize) -> Vec<String> {
+        match a {
+            [A::Block(l, b, h)] => { let mut v = self.block(b, ind, true); v.extend(self.exits(*l, h, ind, true)); v }
+            _ => self.block(a, ind, true),
+        }
+    }
     pub fn block(&self, a: &[A], ind: usize, end: bool) -> Vec<String> {
         let mut out: Vec<String> = vec![];
         let n = a.len();
@@ -1361,8 +1368,8 @@ impl<'c, 'a> Ren<'c, 'a> {
             }
             A::Block(l, b, h) => {
                 let mut v = vec![format!("{pad}BEGIN")];
-                v.extend(self.block(b, ind, false));
-                v.extend(self.hang(format!("EXITS L{l} =>"), h, ind, last, ";"));
+                v.extend(self.block(b, ind, last));
+                v.extend(self.exits(*l, h, ind, last));
                 v.push(format!("{pad}END;"));
                 v
             }
@@ -1642,7 +1649,6 @@ impl<'c, 'a> Ren<'c, 'a> {
     /// `Signal => statement; ...`
     fn phrase(&self, k: u32, ind: usize) -> Vec<String> {
         let Some(t) = self.catches.borrow().get(&k).cloned() else { self.bad(format!("catch phrase {k}")); return vec!["ANY => NULL".into()] };
-        if std::env::var_os("DECOMP_DEBUG").is_some() { eprintln!("phrase {k}: {t:?}"); }
         let save = (self.msg.take(), self.results.take());
         let mut out: Vec<String> = vec![];
         let mut arm = |ks: Option<&[X]>, b: &[A]| {

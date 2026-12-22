@@ -414,7 +414,7 @@ impl<'c, 'a> M<'c, 'a> {
         out.extend(nested);
         let mut enable = None;
         let rest: Vec<A> = match &rest[..] { [A::Enable(k, b)] => { enable = Some(*k); b.to_vec() } [A::Enable(k, b), r @ A::Ret(..)] => { enable = Some(*k); let mut b = b.clone(); b.push(r.clone()); b } r => r.to_vec() };
-        let body = self.r.block(&rest, ind, true);
+        let body = if enable.is_none() { self.r.body(&rest, ind) } else { self.r.block(&rest, ind, true) };
         if let Some(k) = enable { let c = self.r.enable_text(k, ind); out.insert(0, format!("{pad}ENABLE {c};")); }
         out.extend(body);
         let bad = self.r.trouble.borrow().clone();
@@ -633,7 +633,7 @@ impl<'c, 'a> M<'c, 'a> {
         let used = tmps(&outside(&t));
         let mine = |id: &u32| *id == p.param_tmp || self.cx.tmps.borrow().get(id).is_some_and(|t| t.name.starts_with("arg"));
         out.extend(self.s.group(used.keys().filter(|id| !self.r.loop_tmps.borrow().contains(id) && !mine(id)).map(|&id| (self.r.tmp(id), self.r.tmp_type(id))).collect()).into_iter().map(|d| format!("{pad}{d};")));
-        out.extend(self.r.block(&t, ind, true).iter().map(|l| uncast(l)));
+        out.extend(self.r.body(&t, ind).iter().map(|l| uncast(l)));
         let bad = self.r.trouble.borrow().clone();
         if !bad.is_empty() { bail!("{}", bad.join("; ")) }
         let (n, r) = self.cx.shapes.borrow().get(&e).copied().unwrap_or((p.params, 0));

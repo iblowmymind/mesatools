@@ -9,7 +9,6 @@ use super::ir::*;
 use super::place::*;
 use super::sym::*;
 use crate::disasm::{decode, full_len, Inst};
-use crate::mesac::symops::BitAddress;
 use crate::mesac::symtab::*;
 use anyhow::{anyhow, bail, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap};

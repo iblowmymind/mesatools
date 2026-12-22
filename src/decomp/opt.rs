@@ -855,7 +855,6 @@ fn thread(p: &mut Proc) -> bool {
             let b = std::mem::replace(&mut p.b[j], Block { pc: 0, s: vec![], t: T::Never, x: vec![] });
             p.b[i].s.extend(b.s);
             p.b[i].t = b.t;
-            ch = true;
             return true;
         }
     }

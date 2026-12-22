@@ -13,3 +13,5 @@ pub mod place;
 pub mod render;
 pub mod sym;
 pub mod tree;
+#[cfg(test)]
+mod tests;

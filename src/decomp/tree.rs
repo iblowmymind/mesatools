@@ -152,7 +152,6 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
     let mut fresh = n;
     for _ in 0..40 {
         let was = v.clone();
-        if std::env::var_os("DECOMP_DEBUG").is_some() { eprintln!("TREE"); show(&v, 1); }
         v = tidy(v, &mut fresh);
         if v == was { break; }
     }
@@ -869,17 +868,3 @@ fn has(a: &A, f: &dyn Fn(&A) -> bool) -> bool {
 }
 
 pub type Labels = HashMap<usize, String>;
-
-fn show(v: &[A], n: usize) {
-    let p = "  ".repeat(n);
-    for a in v { match a {
-        A::If(c, a, b) => { eprintln!("{p}If {}", short_text(c)); show(a, n + 1); eprintln!("{p}Else"); show(b, n + 1); }
-        A::Block(l, a, b) => { eprintln!("{p}Block {l}"); show(a, n + 1); eprintln!("{p}Exits {l}"); show(b, n + 1); }
-        A::Loop(l, h, b) => { eprintln!("{p}Loop {l} {}", short_text(h)); show(b, n + 1); }
-        A::Enable(l, b) => { eprintln!("{p}Enable {l}"); show(b, n + 1); }
-        A::Catch(l, b) => { eprintln!("{p}Catch {l}"); show(b, n + 1); }
-        A::S(pc, s) => eprintln!("{p}S {pc:x} {}", short_text(s)),
-        a => eprintln!("{p}{}", format!("{a:?}").chars().take(60).collect::<String>()),
-    } }
-}
-fn short_text(d: &dyn std::fmt::Debug) -> String { format!("{d:?}").chars().take(230).collect() }
