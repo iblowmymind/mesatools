@@ -722,6 +722,15 @@ impl<'c, 'a> Ren<'c, 'a> {
         // the variable at the address
         if let E::LA { v: id, wd, .. } = e { if *id != 0 { let a = crate::mesac::symops::BitAddress::from_unspec(s.st.id_value(*id)); if a.wd == *wd && a.bd == 0 && !known { let t = s.st.id_type(*id); return V { s: format!("@{}", self.id(*id)), p: UNARY, ty: 0, addr: Some((t, false)), fits: false }; } } }
         if let E::GA { wd, .. } = e { if !known { if let Some(g) = self.cx.globals.iter().find(|g| g.bit == wd * 16) { return V { s: format!("@{}", self.id(g.sei)), p: UNARY, ty: 0, addr: Some((g.ty, long)), fits: false }; } } }
+        // a relative pointer with its base
+        if let E::Bin { op: Op::Add, a: b, b: r, .. } = e {
+            let r = is_uint(r).unwrap_or(r);
+            if s.is_rel(self.cx.ty(r)) && !matches!(&**r, E::K(_)) {
+                if let Some((t, _)) = s.referent(s.range_root(s.st.rel_offset_type(s.range_root(self.cx.ty(r))))) {
+                    return V { s: format!("@{}[{}]", self.at(b, 0, PRIM), self.expr(r, 0)), p: UNARY, ty: 0, addr: Some((t, long)), fits: false };
+                }
+            }
+        }
         for n in [1, 2, 3, 4, 5, 6, 7, 8] { tries.push((n, 0)); }
         for (n, t) in tries {
             let m = mem(p.clone(), 0, n);
