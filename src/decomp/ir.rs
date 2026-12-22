@@ -335,6 +335,14 @@ pub fn bin(op: Op, num: Num, w: u32, a: X, b: X) -> X {
         (Op::Add, E::K(p), E::K(q)) => return x(E::K(p.wrapping_add(*q))),
         // `x + 1 + 2` from the two places the compiler folds constants
         (Op::Add, _, E::K(0)) => return a,
+        // the ways the compiler multiplies by small constants
+        (Op::Add, _, E::Bin { op: Op::Mul, w: v, a: q, b: k, .. }) if w == *v && *q == a => if let E::K(k) = &**k {
+            if matches!((w, k), (1, 4 | 6 | 9) | (2, 2 | 4)) { return bin(Op::Mul, Num::Any, w, a, x(E::K(k + 1))); }
+        },
+        (Op::Mul, E::Bin { op: Op::Mul, w: v, a: q, b: k, .. }, E::K(m)) if w == *v => if let E::K(k) = &**k {
+            if matches!((w, k, m), (1, 2, 2 | 3) | (1, 3, 3) | (2, 2, 2 | 3) | (2, 4, 2)) { return x(E::Bin { op, num, w, a: q.clone(), b: x(E::K(k * m)) }); }
+        },
+        (Op::Shift, _, E::K(n @ 4..=15)) if w == 2 => return x(E::Bin { op: Op::Mul, num: Num::Any, w, a, b: x(E::K(1 << n)) }),
         _ => {}
     }
     x(E::Bin { op, num, w, a, b })

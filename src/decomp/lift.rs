@@ -1026,9 +1026,9 @@ impl<'c, 'a> Lifter<'c, 'a> {
             "INC" => { let a = self.pop(1)?; self.push(x(E::Bin { op: Op::Add, num: Num::Any, w: 1, a, b: x(E::K(1)) })); }
             "DEC" => { let a = self.pop(1)?; self.push(x(E::Bin { op: Op::Sub, num: Num::Any, w: 1, a, b: x(E::K(1)) })); }
             "DINC" => { let a = self.pop(2)?; self.push(x(E::Bin { op: Op::Add, num: Num::Any, w: 2, a, b: x(E::K(1)) })); }
-            "DBL" => { let a = self.pop(1)?; self.push(x(E::Bin { op: Op::Mul, num: Num::Any, w: 1, a, b: x(E::K(2)) })); }
-            "DDBL" => { let a = self.pop(2)?; self.push(x(E::Bin { op: Op::Mul, num: Num::Any, w: 2, a, b: x(E::K(2)) })); }
-            "TRPL" => { let a = self.pop(1)?; self.push(x(E::Bin { op: Op::Mul, num: Num::Any, w: 1, a, b: x(E::K(3)) })); }
+            "DBL" => { let a = self.pop(1)?; self.push(bin(Op::Mul, Num::Any, 1, a, x(E::K(2)))); }
+            "DDBL" => { let a = self.pop(2)?; self.push(bin(Op::Mul, Num::Any, 2, a, x(E::K(2)))); }
+            "TRPL" => { let a = self.pop(1)?; self.push(bin(Op::Mul, Num::Any, 1, a, x(E::K(3)))); }
             "AND" => self.bin(Op::And, Num::Any, 1)?,
             "IOR" => self.bin(Op::Or, Num::Any, 1)?,
             "ADDSB" => {
