@@ -482,6 +482,20 @@ fn size(v: &[A]) -> usize { v.iter().map(|a| 1 + match a { A::If(_, a, b) | A::B
 
 /// The next free label, and the pcs of each loop's code.
 struct Seen { label: usize, spans: BTreeMap<usize, (usize, usize)> }
+impl Seen {
+    /// Whether the code of `h` is among that of the loop.
+    fn has(&self, id: usize, h: &[A]) -> bool { matches!((extent(h), self.spans.get(&id)), (Some(h), Some(l)) if l.0 <= h.0 && h.0 <= l.1) }
+    /// Whether a loop around the jump `w` has `h` in its code.
+    fn encloses(&self, v: &[A], w: &A, h: &[A]) -> bool {
+        v.iter().any(|a| match a {
+            A::Loop(id, _, b) => count(b, w) > 0 && self.has(*id, h) || self.encloses(b, w, h),
+            A::If(_, a, b) | A::Block(_, a, b) => self.encloses(a, w, h) || self.encloses(b, w, h),
+            A::Enable(_, b) | A::Scope(_, b) => self.encloses(b, w, h),
+            A::Select(_, arms, d) => arms.iter().any(|a| self.encloses(&a.1, w, h)) || self.encloses(d, w, h),
+            _ => false,
+        })
+    }
+}
 
 fn tidy(v: Vec<A>, fresh: &mut Seen) -> Vec<A> {
     let mut out: Vec<A> = vec![];
@@ -510,11 +524,11 @@ fn tidy(v: Vec<A>, fresh: &mut Seen) -> Vec<A> {
                 let total = count(&body, &w);
                 if total == 0 { out.extend(body); continue; }
                 // `IF x THEN {...; RETURN}` in a loop, taken out of it above
-                if count(&body, &w) == 1 && !falls(&h) && !thrown(&body, &w) && among(&h, &body) && splice(&mut body, &w, &h, false) { out.extend(body); continue; }
+                if count(&body, &w) == 1 && !falls(&h) && !thrown(&body, &w) && (among(&h, &body) || fresh.encloses(&body, &w, &h)) && splice(&mut body, &w, &h, false) { out.extend(body); continue; }
                 // `{...; EXIT}` in a loop
                 if let (Some(A::Loop(id, _, lb)), 1, true) = (body.last_mut(), total, falls(&h) && !h.is_empty() && !leaves(&h)) {
                     let ex = [&h[..], &[A::Exit(*id)]].concat();
-                    let inside = matches!((extent(&h), fresh.spans.get(id)), (Some(h), Some(l)) if l.0 <= h.0 && h.0 <= l.1);
+                    let inside = fresh.has(*id, &h);
                     if count(lb, &w) == 1 && !thrown(lb, &w) && inside && splice(lb, &w, &ex, false) { out.extend(body); continue; }
                 }
                 // what comes out of the end of the body goes past the exit
