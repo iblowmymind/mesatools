@@ -30,8 +30,8 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
         again |= thread(p);
         again |= shorts(p);
         again |= diamonds(p);
-        if !again { again = coalesce(p, &[]); }
         if !again { again = pull(p); }
+        if !again { again = coalesce(p, &[]); }
         if !again { break; }
     }
     // `v ← TRUE; IF v`, where the code tests the value it has just stored

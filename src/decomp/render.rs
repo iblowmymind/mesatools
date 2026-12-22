@@ -408,6 +408,12 @@ impl<'c, 'a> Ren<'c, 'a> {
         if ok { V { s: paren(&x, p), ..x } } else { fit(format!("LOOPHOLE[{}, {}]", x.s, s.type_text(t)), PRIM, t) }
     }
 
+    /// A word to be made long: one with no type would have to be long itself.
+    fn card(&self, e: &E, p: u8) -> V {
+        let x = self.as_int(e, false, p);
+        if s_unspec(self.s, x.ty) { fit(format!("LOOPHOLE[{}, CARDINAL]", x.s), PRIM, T_CARD) } else { x }
+    }
+
     fn arith(&self, e: &E, op: Op, num: Num, w: u32, a: &X, b: &X, want: Ty) -> V {
         let s = self.s;
         if num == Num::Real { return self.real(op, a, b); }
@@ -529,7 +535,7 @@ impl<'c, 'a> Ren<'c, 'a> {
         let s = self.s;
         if e.words() == 1 { return self.as_int(e, false, p).s; }
         if let E::Lint(a) = &**e { return self.as_int(a, true, p).s; }
-        if let Some(a) = is_uint(e) { return self.as_int(a, false, p).s; }
+        if let Some(a) = is_uint(e) { return self.card(a, p).s; }
         if let E::KK(k) = &**e { return num32(*k); }
         let x = self.val(e, 0);
         if x.ty == 0 && x.fits || x.ty != 0 && s.is_num(x.ty) { return paren(&x, p); }
@@ -654,6 +660,8 @@ impl<'c, 'a> Ren<'c, 'a> {
                 } else if *o == Op::Sub { if let E::Bin { op: Op::Sub, a: h, b: l2, .. } = &**b { if l2 == lo { return isin(x0, lo.clone(), h.clone()); } } }
             }
             if ta != 0 && (s.is_num(ta) && s.is_signed(ta)) { return isin(a, x(E::K(0)), b.clone()); }
+            // a comparison would work out the longer side first
+            if ta != 0 && s.is_num(ta) && at_hand(a) && !at_hand(b) { return isin(a, x(E::K(0)), b.clone()); }
         }
         if w == 1 && !s.is_num(ta) && ta != 0 && !s.is_unspec(ta) && matches!(s.tag(s.range_root(ta)), tc::BASIC | tc::ENUMERATED) {
             return fit(format!("{} {sign} {}", self.at(a, 0, REL + 1), self.at(b, ta, REL + 1)), REL, T_BOOL);
@@ -974,7 +982,7 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
     fn cat(&self, e: &E, parts: &[X], want: Ty) -> V {
         let s = self.s;
         if let Some(a) = parts.first().filter(|_| is_uint(e).is_some()) {
-            if s.is_num(want) && s.words(want) == 2 { let mut x = self.as_int(a, false, ANY); x.fits = true; return x; }
+            if s.is_num(want) && s.words(want) == 2 { let mut x = self.card(a, ANY); x.fits = true; return x; }
             if want == 0 || !matches!(s.tag(want), tc::RECORD | tc::ARRAY) {
                 let x = fit(format!("LONG[{}]", self.as_int(a, false, ANY).s), PRIM, 0);
                 return if want != 0 && s.under(want) != 0 && s.words(want) == 2 { self.loophole(x, want) } else { x };
@@ -1589,6 +1597,7 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
             }
             let whole = if let E::Mem { p, off: 0, n } = &**d { if let E::LA { lvl: 0, wd, v } = &**p { x_loc(*wd, *n, *v) } else { None } } else { None };
             let d = whole.as_ref().unwrap_or(d);
+            if let E::Loc { v, .. } = &**d { if let Some(i) = fs.iter().position(|f| f.sei == *v) { if i + 1 >= next && self.by_type(d, x) { init.entry(*v).or_default(); next = i + 1; k += 1; continue; } } }
             let id = match &**d { E::Loc { lvl: 0, v, .. } if *v != 0 => *v, E::Glo { .. } => match self.cx.place(d, 0) { Some(Place { root: Root::Var(id), sel, .. }) if sel.is_empty() => id, _ => break }, _ => break };
             let Some(i) = fs.iter().position(|f| f.sei == id) else { break };
             if i < next || d.words() != s.words(fs[i].ty) { break; }
@@ -1649,6 +1658,32 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
             if x.1.contains(" ← ") { out.extend(s.group(std::mem::take(&mut run))); out.push(format!("{}: {}", x.0, x.1)); } else { run.push(x); } }
         out.extend(s.group(run));
         (out, b.split_off(k))
+    }
+    /// Whether `d ← v` is what declaring a record does by itself: a field, or
+    /// all of them, getting the defaults.
+    pub fn by_type(&self, d: &X, v: &X) -> bool {
+        let s = self.s;
+        let E::Loc { lvl: 0, wd, n, v: id } = &**d else { return false };
+        if *id == 0 { return false; }
+        let at = crate::mesac::symops::BitAddress::from_unspec(s.st.id_value(*id)).wd;
+        if *wd < at { return false; }
+        let (mut off, mut ty) = ((*wd - at) * 16, s.st.id_type(*id));
+        loop {
+            let u = s.under(ty);
+            if u == 0 || s.tag(ty) != tc::RECORD { return false; }
+            let fs = s.fields(ty);
+            if off == 0 && *n == s.words(ty) && !fs.is_empty() {
+                let ds: Vec<String> = fs.iter().map(|f| s.default_known(f.sei)).collect();
+                if ds.iter().all(|d| !d.is_empty()) {
+                    let t = format!(" ← [{}]", ds.iter().map(|d| d.trim_start_matches(" ← ")).collect::<Vec<_>>().join(", "));
+                    if same_default(&self.expr(v, ty), &t) { return true; }
+                }
+            }
+            let Some(f) = fs.iter().find(|f| f.bit <= off && off + n * 16 <= f.bit + f.bits) else { return false };
+            if f.bit == off && f.bits == n * 16 { let d = s.default_known(f.sei); if !d.is_empty() { return same_default(&self.expr(v, f.ty), &d); } }
+            off -= f.bit;
+            ty = f.ty;
+        }
     }
     /// A first value: Some(true) when the type gives it by itself.
     fn implied(&self, t: Ty, x: &X) -> Option<bool> {
@@ -1953,6 +1988,16 @@ fn inst_name(code: &[u8]) -> String {
     format!("z{n}")
 }
 fn x_loc(wd: u32, n: u32, v: SEIndex) -> Option<X> { if v == 0 { None } else { Some(x(E::Loc { lvl: 0, wd, n, v })) } }
+/// Whether the compiler has nothing to work out before it loads a value.
+fn at_hand(e: &X) -> bool {
+    match &**e {
+        E::K(_) | E::KK(_) | E::Loc { .. } | E::Glo { .. } | E::Tmp { .. } | E::LA { .. } | E::GA { .. } => true,
+        E::Bits { e, .. } | E::Lp(e) => at_hand(e),
+        E::Mem { p, .. } => { let p = if let E::Lp(p) = &**p { p } else { p }; matches!(&**p, E::Loc { .. } | E::Glo { .. } | E::LA { .. } | E::GA { .. }) }
+        _ => false,
+    }
+}
+fn s_unspec(s: &Sym, t: Ty) -> bool { t != 0 && s.is_unspec(t) }
 fn num_text(k: u16) -> String { num(k) }
 
 fn has_word(l: &str, w: &str) -> bool {
