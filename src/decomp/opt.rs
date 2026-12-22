@@ -3,6 +3,7 @@
 //! expressions.
 
 use super::ir::*;
+use super::render::Ren;
 use super::lift::{Kind, Proc};
 use super::place::*;
 use super::sym::Ty;
@@ -934,6 +935,53 @@ fn zones(cx: &Cx, p: &mut Proc) -> bool {
                             c.args.extend(sets);
                             b.s[k].1 = S::Set(t.clone(), x(E::Call(c.into())));
                             b.s.drain(k + 1..j);
+                            ch = true;
+                        }
+                    }
+                }
+            }
+            // v ← NEW; v^... ← x, the pointer staying on the stack
+            if let S::Set(t, c) = &b.s[k].1 {
+                if let (E::Loc { .. } | E::Glo { .. }, E::Call(c)) = (&**t, &**c) {
+                    let rec = cx.sym.is_some_and(|s| s.referent(cx.ty(t)).is_some_and(|(r, _)| s.tag(r) == crate::mesac::symtab::tc::RECORD));
+                    if c.to == Callee::Sys(SYS_NEW) && c.args.len() == 2 && rec {
+                        let rows = cx.rows.borrow();
+                        let mut sets = vec![];
+                        let mut merged = 0;
+                        for (pc, s) in &b.s[k + 1..] {
+                            let S::Set(q, v) = s else { break };
+                            let base = match &**q { E::Bits { e, .. } => e, _ => q };
+                            if !matches!(&**base, E::Mem { p, .. } if p == t) || v.any(&mut |e| *e == **t || matches!(e, E::Mem { .. })) || v.acts() { break; }
+                            let Some(r) = rows.get(pc) else { break };
+                            if let (E::Row { t: 0 | NO_TYPE, st, .. }, E::Mem { p, off, .. }) = (&**v, &**q) {
+                                for (at, size, v) in st {
+                                    let m = |n| x(E::Mem { p: p.clone(), off: off + at / 16, n });
+                                    sets.push(x(E::Set(if size % 16 == 0 { m(size / 16) } else { x(E::Bits { e: m(1), pos: at % 16, size: *size }) }, v.clone())));
+                                }
+                                merged += st.len() - 1;
+                            } else { sets.push(x(E::Set(q.clone(), v.clone()))); }
+                            if !r.keep { break; }
+                        }
+                        let fits = || {
+                            let s = cx.sym?;
+                            let r = s.referent(cx.ty(t))?.0;
+                            let mut st = vec![];
+                            for k in &sets {
+                                let E::Set(q, v) = &**k else { return None };
+                                let (m, pos, size) = match &**q { E::Bits { e, pos, size } => (e, *pos, *size), _ => (q, 0, q.words() * 16) };
+                                let E::Mem { off, .. } = &**m else { return None };
+                                st.push((off * 16 + pos, size, v.clone()));
+                            }
+                            let w = Ren::new(cx, s);
+                            let st = w.split_constants(r, st)?;
+                            w.fields_value(r, &st, 0)
+                        };
+                        if sets.len() > 1 && fits().is_some() {
+                            let n = sets.len() - merged;
+                            let mut c = (**c).clone();
+                            for s in sets { c.args.push(map_ptr(&s, 0)); }
+                            b.s[k].1 = S::Set(t.clone(), x(E::Call(c.into())));
+                            b.s.drain(k + 1..k + 1 + n);
                             ch = true;
                         }
                     }
