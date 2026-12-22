@@ -790,8 +790,18 @@ fn pairs(cx: &Cx, p: &mut Proc) -> bool {
             let (S::Set(d1, v1), S::Set(d2, v2)) = (&b.s[k].1, &b.s[k + 1].1) else { k += 1; continue };
             let j = match (&**d1, &**d2) {
                 (E::Sub { e: a, off: o1, n: n1 }, E::Sub { e: c, off: o2, n: n2 }) if a == c && matches!(&**a, E::Tmp { .. }) => if o1 + n1 == *o2 { Some((false, sub_e(a.clone(), *o1, n1 + n2))) } else if o2 + n2 == *o1 { Some((true, sub_e(a.clone(), *o2, n1 + n2))) } else { None },
-                (E::Loc { lvl, wd, n, v }, E::Loc { lvl: l2, wd: w2, n: m, v: q }) if lvl == l2 && v == q && *v != 0 => if wd + n == *w2 { Some((false, E::Loc { lvl: *lvl, wd: *wd, n: n + m, v: *v })) } else if w2 + m == *wd { Some((true, E::Loc { lvl: *lvl, wd: *w2, n: n + m, v: *v })) } else { None },
                 // a descriptor stored in two pieces
+                (E::Loc { lvl, wd, n, v }, E::Loc { lvl: l2, wd: w2, n: m, v: q }) if (lvl, v) == (l2, q) && *v != 0 && w2 + m == *wd && m + n == 3 && cx.sym.is_some_and(|s| s.descriptor(s.st.id_type(*v)).is_some()) => {
+                    let e = cat_e(vec![v2.clone(), v1.clone()]);
+                    if matches!(&e, E::Cat(p) if p.len() == 2 && p[0].words() == 2) && !clash(&b.s[k].1, v2) {
+                        b.s[k].1 = S::Set(x(E::Loc { lvl: *lvl, wd: *w2, n: 3, v: *v }), x(e));
+                        b.s.remove(k + 1);
+                        ch = true;
+                        continue;
+                    }
+                    None
+                }
+                (E::Loc { lvl, wd, n, v }, E::Loc { lvl: l2, wd: w2, n: m, v: q }) if lvl == l2 && v == q && *v != 0 => if wd + n == *w2 { Some((false, E::Loc { lvl: *lvl, wd: *wd, n: n + m, v: *v })) } else if w2 + m == *wd { Some((true, E::Loc { lvl: *lvl, wd: *w2, n: n + m, v: *v })) } else { None },
                 (E::Glo { wd, n }, E::Glo { wd: w2, n: m }) if w2 + m == *wd && m + n == 3 => {
                     let v = cat_e(vec![v2.clone(), v1.clone()]);
                     let whole = cx.globals.iter().any(|g| g.bit == w2 * 16 && g.bits == 48 && cx.sym.is_some_and(|s| s.descriptor(g.ty).is_some()));
@@ -866,6 +876,19 @@ fn zones(cx: &Cx, p: &mut Proc) -> bool {
                         c.args.push(x(E::Set(x(E::Mem { p: x(E::MsgPtr), off: *off, n: 1 }), n.clone())));
                         b.s[k].1 = S::Set(t.clone(), x(E::Call(c.into())));
                         b.s.remove(k + 1);
+                        ch = true;
+                    }
+                }
+            }
+            // s ← NEW; s^ ← [maxlength: m, length: 0]: a string's body
+            if let S::Set(t, c) = &b.s[k].1 {
+                let word = |i: usize, o: u32| match b.s.get(k + i) { Some((_, S::Set(q, v))) => match (&**q, &**v) { (E::Mem { p, off, n: 1 }, E::K(v)) if p == t && *off == o => Some(*v as u32), _ => None }, _ => None };
+                if let (E::Loc { .. } | E::Glo { .. } | E::Tmp { .. }, E::Call(c)) = (&**t, &**c) {
+                    if c.to == Callee::Sys(SYS_NEW) && c.args.len() == 2 && word(2, 0) == Some(0) && matches!((&*c.args[1], word(1, 1)), (E::K(w), Some(m)) if *w as u32 == 2 + m.div_ceil(2)) {
+                        let mut c = (**c).clone();
+                        for i in 1..3 { if let S::Set(q, v) = &b.s[k + i].1 { if let E::Mem { off, .. } = &**q { c.args.push(x(E::Set(x(E::Mem { p: x(E::MsgPtr), off: *off, n: 1 }), v.clone()))); } } }
+                        b.s[k].1 = S::Set(t.clone(), x(E::Call(c.into())));
+                        b.s.drain(k + 1..k + 3);
                         ch = true;
                     }
                 }
