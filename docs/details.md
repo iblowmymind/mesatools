@@ -214,9 +214,9 @@ BCD, `MESAC_LOG=1` prints the whole compiler log and `MESAC_PANICS=1` keeps
 panic messages.
 
 Of the 785 sources with a BCD, 208 can't be tested because an interface
-BCD of the right version isn't in the archive. Of the other 577, **573
+BCD of the right version isn't in the archive. Of the other 577, **574
 compile to the original BCD word for word** (December 2026). The other
-four:
+three:
 
 - `DaybreakMicrocodeTools/Private/CPSymbolImpl` and `CPEvalImpl`: their
   BCDs were compiled before the edits logged at the end of the sources
@@ -224,9 +224,6 @@ four:
   interfaces the BCDs never used. Not a compiler problem.
 - `MesaBasics/Private/CommandPack`: cross jumping keeps the earlier of two
   identical code sequences where the original kept the later one.
-- `Adobe/Private/AdobeToolsA`: a wrong "cannot be updated" error on a field
-  of a variant record selected by `WITH ... SELECT` through a sequence
-  element.
 
 The original compiler left a few fields uninitialized, so they hold
 whatever an earlier compilation in the same session left in that table

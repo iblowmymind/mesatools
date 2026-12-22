@@ -372,6 +372,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 Some(format!("[{}]", out.join(", ")))
             }
             tc::UNION | tc::SEQUENCE | tc::OPAQUE => None,
+            _ if w.len() == 3 && s.descriptor(t).is_some() => w.iter().all(|&k| k == 0).then(|| "NIL".into()),
             _ => match w { [a] => Some(s.const_text(t, *a)), [a, b] => Some(s.const2_text(t, *a, *b)), _ => None },
         }
     }
@@ -1957,7 +1958,7 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
                 for f in ["BASE", "LENGTH"] { if let Some(q) = t.strip_prefix(f).and_then(|q| q.strip_prefix('[')).and_then(|q| q.strip_suffix(']')) { if q.chars().all(|c| c.is_alphanumeric() || c == '.') { t = format!("{q}.{f}"); } } }
                 let n = d.words();
                 // raw words take the type of the value
-                if ty == 0 || self.s.is_unspec(ty) && t.starts_with("LOOPHOLE[") { let w = self.cx.ty(x); if w != 0 && self.s.words(w) == n && !self.transient(w) && matches!(&**d, E::Mem { .. }) { let y = self.storage(d, w); if y.ty != 0 { t = y.s; ty = y.ty; } } }
+                if ty == 0 || self.s.is_unspec(ty) && t.starts_with("LOOPHOLE[") { let w = self.cx.ty(x); if w != 0 && self.s.words(w) == n && !self.transient(w) && (matches!(&**d, E::Mem { .. }) || n > 2) { let y = self.storage(d, w); if y.ty != 0 { t = y.s; ty = y.ty; } } }
                 let ty = if ty != 0 && self.s.words(ty) != n && !(self.s.words(ty) == 1 && n == 1) { 0 } else { ty };
                 vec![format!("{t} ← {}", if ty == 0 { let y = self.expr(x, ty); if !t.ends_with(".BASE") { y } else if y == "LONG[0]" { "NIL".into() } else if y.contains("NEW[") { format!("LOOPHOLE[{y}]") } else { y } } else { self.given(x, ty) })]
             }
