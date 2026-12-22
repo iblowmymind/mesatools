@@ -1543,12 +1543,31 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
 
     /// The first assignments, as first values of the variables they set
     /// (in the order of declaration), and how many statements those are.
-    pub fn first_values(&self, fs: &[Field], b: &[A]) -> (HashMap<SEIndex, String>, usize) {
+    pub fn first_values(&self, fs: &[Field], b: &[A]) -> (HashMap<SEIndex, String>, usize, HashSet<SEIndex>) {
         let s = self.s;
         let mut init: HashMap<SEIndex, String> = HashMap::new();
         let mut k = 0;
         let mut next = 0;
+        // variables declared together, after the first
+        let mut with = HashSet::new();
         while let Some(A::S(_, S::Set(d, x))) = b.get(k) {
+            if let E::Set(..) = &**x {
+                let mut all = vec![d];
+                let mut x = x;
+                while let E::Set(d, y) = &**x { all.push(d); x = y; }
+                let at: Option<Vec<usize>> = all.iter().map(|d| {
+                    let id = match &***d { E::Loc { lvl: 0, v, .. } if *v != 0 => *v, E::Glo { .. } => match self.cx.place(d, 0) { Some(Place { root: Root::Var(id), sel, .. }) if sel.is_empty() => id, _ => return None }, _ => return None };
+                    fs.iter().position(|f| f.sei == id && d.words() == s.words(f.ty))
+                }).collect();
+                let Some(at) = at else { break };
+                if at[0] < next || at.windows(2).any(|w| w[1] != w[0] + 1) || at.iter().any(|&i| s.type_text(fs[i].ty) != s.type_text(fs[at[0]].ty)) { break; }
+                if x.any(&mut |e| match e { E::Loc { v, .. } | E::LA { v, .. } => fs[at[0]..].iter().any(|f| f.sei == *v), E::Tmp { .. } => true, _ => false }) { break; }
+                let t = format!(" ← {}", self.given(x, fs[at[0]].ty));
+                for &i in &at { init.insert(fs[i].sei, t.clone()); if i != at[0] { with.insert(fs[i].sei); } }
+                next = at[at.len() - 1] + 1;
+                k += 1;
+                continue;
+            }
             let id = match &**d { E::Loc { lvl: 0, v, .. } if *v != 0 => *v, E::Glo { .. } => match self.cx.place(d, 0) { Some(Place { root: Root::Var(id), sel, .. }) if sel.is_empty() => id, _ => break }, _ => break };
             let Some(i) = fs.iter().position(|f| f.sei == id) else { break };
             if i < next || d.words() != s.words(fs[i].ty) { break; }
@@ -1558,7 +1577,7 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
             next = i + 1;
             k += 1;
         }
-        (init, k)
+        (init, k, with)
     }
     /// Strings declared with their size, wherever the code sets them up.
     pub fn rooms(&self, fs: &[Field], b: &mut Vec<A>) -> HashMap<SEIndex, String> {
@@ -1591,12 +1610,14 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
         let s = self.s;
         let mut b = b.to_vec();
         let rooms = self.rooms(fs, &mut b);
-        let (mut init, k) = self.first_values(fs, &b);
+        let (mut init, k, with) = self.first_values(fs, &b);
         init.extend(rooms);
         let mut out: Vec<String> = vec![];
-        let list: Vec<(String, String)> = fs.iter().map(|f| (self.id(f.sei), format!("{}{}", s.type_text(f.ty), init.get(&f.sei).cloned().unwrap_or_default()))).collect();
+        let list: Vec<(bool, (String, String))> = fs.iter().map(|f| (with.contains(&f.sei), (self.id(f.sei), format!("{}{}", s.type_text(f.ty), init.get(&f.sei).cloned().unwrap_or_default())))).collect();
         let mut run: Vec<(String, String)> = vec![];
-        for x in list { if x.1.contains(" ← ") { out.extend(s.group(std::mem::take(&mut run))); out.push(format!("{}: {}", x.0, x.1)); } else { run.push(x); } }
+        for (with, x) in list {
+            if with { if let Some((names, _)) = out.last_mut().and_then(|l| l.split_once(": ")) { let l = format!("{names}, {}: {}", x.0, x.1); out.pop(); out.push(l); continue; } }
+            if x.1.contains(" ← ") { out.extend(s.group(std::mem::take(&mut run))); out.push(format!("{}: {}", x.0, x.1)); } else { run.push(x); } }
         out.extend(s.group(run));
         (out, b.split_off(k))
     }

@@ -6,7 +6,7 @@ use super::ir::*;
 use super::sym::*;
 use crate::mesac::symtab::*;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 /// One step from a base to a part of it.
@@ -62,6 +62,8 @@ pub struct Cx<'a> {
     pub ops: RefCell<BTreeMap<String, String>>,
     /// Variables of the current procedure's frame, by level.
     pub frame: RefCell<Vec<Vec<Field>>>,
+    /// Stores of a value that the statement before has just stored.
+    pub chained: RefCell<HashSet<usize>>,
     /// The type of a catch phrase's signal, while in its arm.
     pub msg: Cell<Ty>,
 }
@@ -87,7 +89,7 @@ impl<'a> Cx<'a> {
                 for o in [false, true] { if let Some(a) = s.args(t, o) { for f in a { let r = s.vars(s.st.id_ctx(f.sei)); for v in r { if !globals.iter().any(|g: &Field| g.sei == v.sei) { globals.push(v); } } } } }
             }
         }
-        Cx { u, sym, tmps: Default::default(), next_tmp: Cell::new(1), procs, shapes: Default::default(), signals, globals, variants: Default::default(), ops: Default::default(), frame: Default::default(), msg: Cell::new(0) }
+        Cx { u, sym, tmps: Default::default(), next_tmp: Cell::new(1), procs, shapes: Default::default(), signals, globals, variants: Default::default(), ops: Default::default(), frame: Default::default(), chained: Default::default(), msg: Cell::new(0) }
     }
     pub fn new_tmp(&self, n: u32, ty: Ty) -> X {
         let id = self.next_tmp.get();

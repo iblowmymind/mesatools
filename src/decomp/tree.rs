@@ -8,6 +8,8 @@
 use super::ir::*;
 use super::lift::rpo;
 use super::opt::preds;
+use super::place::Cx;
+use super::sym::Sym;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Clone, PartialEq, Debug)]
@@ -584,6 +586,57 @@ fn tidy(v: Vec<A>, fresh: &mut usize) -> Vec<A> {
 }
 
 fn kept(c: &X) -> bool { match &**c { E::Bin { num: Num::Again, .. } => true, E::AndIf(p, _) | E::OrIf(p, _) => kept(p), _ => false } }
+
+/// `b ← x; a ← x` as `a ← b ← x`, where the code keeps x on the stack.
+pub fn chains(cx: &Cx, v: &mut Vec<A>) {
+    fn has(v: &X, d: &X, e: &X) -> bool { if d == e || v == e { return true; } if let E::Set(d, v) = &**v { has(v, d, e) } else { false } }
+    fn go(cx: &Cx, s: &Sym, v: &mut Vec<A>) {
+        for a in v.iter_mut() { match a {
+            A::If(_, a, b) | A::Block(_, a, b) => { go(cx, s, a); go(cx, s, b); }
+            A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => go(cx, s, b),
+            A::Select(_, arms, d) => { for a in arms { go(cx, s, &mut a.1); } go(cx, s, d); }
+            _ => {}
+        } }
+        let fits = |a: &X, b: &X| { let (p, q) = (cx.ty(a), cx.ty(b)); p != 0 && q != 0 && (s.under(p) == s.under(q) || s.is_num(p) && s.is_num(q)) };
+        let mut k = 1;
+        while k < v.len() {
+            if let (A::S(_, S::Set(b, x1)), A::S(pc, S::Set(a, x2))) = (&v[k - 1], &v[k]) {
+                if cx.chained.borrow().contains(pc) && has(x1, b, x2) && !matches!(&**a, E::Tmp { .. }) && !matches!(&**b, E::Tmp { .. }) && fits(a, b) {
+                    let one = x(E::Set(b.clone(), x1.clone()));
+                    v[k] = A::S(*pc, S::Set(a.clone(), one));
+                    v.remove(k - 1);
+                    continue;
+                }
+            }
+            k += 1;
+        }
+    }
+    let Some(s) = cx.sym else { return };
+    go(cx, s, v);
+    // the temporaries that kept the values
+    let mut n = BTreeMap::new();
+    each(v, &mut |e| tmps_in(e, &mut n));
+    direct(v, &n);
+}
+
+/// `t ← x; a ← b ← t` as `a ← b ← x`.
+fn direct(v: &mut Vec<A>, n: &BTreeMap<u32, u32>) {
+    for a in v.iter_mut() { match a {
+        A::If(_, a, b) | A::Block(_, a, b) => { direct(a, n); direct(b, n); }
+        A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => direct(b, n),
+        A::Select(_, arms, d) => { for a in arms { direct(&mut a.1, n); } direct(d, n); }
+        _ => {}
+    } }
+    let mut k = 1;
+    while k < v.len() {
+        let one = if let (A::S(_, S::Set(t, y)), A::S(pc, S::Set(a, e))) = (&v[k - 1], &v[k]) {
+            let mut last = e;
+            while let E::Set(_, x) = &**last { last = x; }
+            match (&**t, &**last) { (E::Tmp { id, .. }, E::Tmp { id: j, .. }) if id == j && n.get(id) == Some(&2) && last != e => Some(A::S(*pc, S::Set(a.clone(), map_tmp(e, *id, y)))), _ => None }
+        } else { None };
+        if let Some(one) = one { v[k] = one; v.remove(k - 1); } else { k += 1; }
+    }
+}
 
 /// The tested value and the constants of `x = 1 OR x = 2`, `x IN [1..3]`.
 fn tests(c: &X) -> Option<(X, Vec<X>)> {

@@ -179,6 +179,7 @@ impl<'c, 'a> M<'c, 'a> {
             if left.is_empty() || !super::opt::settle(self.cx, &mut p, &left) { break; }
             t = tree::build(&p.b, &extra);
         }
+        tree::chains(self.cx, &mut t);
         if extra.spill.get() { bail!("statements outside an ENABLE are mixed with those in it") }
         // blocks with declarations; what procedures inside use is declared with them
         let hoist: HashSet<SEIndex> = self.hoisted(b).iter().map(|f| f.sei).collect();
@@ -509,10 +510,10 @@ impl<'c, 'a> M<'c, 'a> {
         let entry: HashMap<SEIndex, u32> = self.cx.procs.iter().map(|(&e, &i)| (i, e)).collect();
         // the main body first: its first assignments belong to the declarations
         let vars: Vec<Field> = self.cx.globals.iter().filter(|g| ids.contains(&g.sei)).cloned().collect();
-        let (mut main, mut inits) = (vec![], HashMap::new());
+        let (mut main, mut inits, mut with) = (vec![], HashMap::new(), HashSet::new());
         self.procs += 1;
         match self.main_body(&vars) {
-            Ok((m, i)) => { main = m; inits = i; }
+            Ok((m, i, w)) => { main = m; inits = i; with = w; }
             Err(e) => { self.failed.push((self.u.name.clone(), e.to_string())); main.push(format!("  -- NOT DECOMPILED: the main body: {e}")); }
         }
         for &id in &ids {
@@ -528,6 +529,9 @@ impl<'c, 'a> M<'c, 'a> {
                 self.constant(id, &name, public)
             } else {
                 if s.under(t) == s.under(T_LOCK) && name == "LOCK" { continue; }
+                if with.contains(&id) {
+                    if let Some((_, l)) = items.last_mut() { if let Some((names, rest)) = l.last().and_then(|l| l.split_once(": ")) { let one = format!("{names}, {name}: {rest}"); l.pop(); l.push(one); continue; } }
+                }
                 let i = inits.get(&id).cloned().unwrap_or_default();
                 let (sep, i) = match i.strip_prefix(" ← ") { Some(x) if st.id_immutable(id) => ("=", x.to_string()), Some(x) => ("←", x.to_string()), None => ("", String::new()) };
                 vec![if i.is_empty() { format!("  {name}: {public}{};", s.type_text(t)) } else { format!("  {name}: {public}{} {sep} {i};", s.type_text(t)) }]
@@ -679,8 +683,8 @@ impl<'c, 'a> M<'c, 'a> {
         Ok((head, out))
     }
 
-    fn main_body(&mut self, vars: &[Field]) -> Result<(Vec<String>, HashMap<SEIndex, String>)> {
-        let Some(&start) = self.u.entries.first() else { return Ok((vec![], HashMap::new())) };
+    fn main_body(&mut self, vars: &[Field]) -> Result<(Vec<String>, HashMap<SEIndex, String>, HashSet<SEIndex>)> {
+        let Some(&start) = self.u.entries.first() else { return Ok((vec![], HashMap::new(), HashSet::new())) };
         let b = lift::body_of(self.s, Kind::Proc(0));
         self.caught.borrow_mut().clear();
         let (mut t, p) = self.body(Kind::Proc(0), start, b, 0, &[])?;
@@ -696,7 +700,7 @@ impl<'c, 'a> M<'c, 'a> {
         t.retain(|a| !matches!(a, A::S(_, S::Set(d, v)) if matches!((&**d, &**v), (E::Glo { wd, .. }, E::KK(_) | E::K(_)) if self.cx.globals.iter().any(|g| g.bit == wd * 16 && s.under(g.ty) == s.under(T_CONDITION)))));
         let mut sorted = vars.to_vec();
         sorted.sort_by_key(|f| s.ids(s.outer_ctx()).iter().position(|&i| i == f.sei));
-        let (inits, n) = self.r.first_values(&sorted, &t);
+        let (inits, n, with) = self.r.first_values(&sorted, &t);
         let mut rest = t.split_off(n);
         // a module's own code can't RETURN: it goes to its end
         if matches!(rest.last(), Some(A::Ret(..))) { rest.pop(); }
@@ -707,7 +711,7 @@ impl<'c, 'a> M<'c, 'a> {
         out.extend(self.r.block(rest, 1, true));
         let bad = self.r.trouble.borrow().clone();
         if !bad.is_empty() { bail!("{}", bad.join("; ")) }
-        Ok((out, inits))
+        Ok((out, inits, with))
     }
 
     fn constant(&self, id: SEIndex, name: &str, public: &str) -> Vec<String> {

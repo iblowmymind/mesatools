@@ -56,6 +56,10 @@ pub struct Lifter<'c, 'a> {
     sp: usize,
     /// The slot whose value the block found on the stack.
     again: Option<usize>,
+    /// Whether this instruction, and the one before it, stored a value.
+    stored: (bool, bool),
+    /// The slots of a value recovered just after it was stored.
+    kept: Option<(usize, usize)>,
     /// Where the block starts.
     start: usize,
     out: Vec<(usize, S)>,
@@ -297,7 +301,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
         for n in tries {
             let mark = cx.next_tmp.get();
             let param = cx.new_tmp(n.max(1), 0);
-            let mut l = Lifter { cx, kind, scope: sc.clone(), has_link: matches!(kind, Kind::Catch(_)), st: vec![], sp: 0, again: None, start, out: vec![], pc: start, taken: BTreeSet::new(), param, nparams: n, entry: start, results: nr };
+            let mut l = Lifter { cx, kind, scope: sc.clone(), has_link: matches!(kind, Kind::Catch(_)), st: vec![], sp: 0, again: None, stored: (false, false), kept: None, start, out: vec![], pc: start, taken: BTreeSet::new(), param, nparams: n, entry: start, results: nr };
             match l.run(start, body, extra) {
                 Ok(p) => return Ok(p),
                 Err(e) => { cx.next_tmp.set(mark); err = e; if !err.to_string().contains("underflow") { break; } }
@@ -473,6 +477,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
     fn push(&mut self, e: X) {
         let n = e.words();
         self.again = None;
+        if self.kept.is_some_and(|k| self.sp < k.1) { self.kept = None; }
         for k in 0..n {
             let s = Slot { e: e.clone(), k, n };
             if self.sp < self.st.len() { self.st[self.sp] = s; } else { self.st.push(s); }
@@ -487,6 +492,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
     fn recover(&mut self, n: usize) -> Result<()> {
         if self.sp + n > self.st.len() { bail!("nothing to recover at {:#x}", self.pc) }
         self.again = (n == 1 && self.pc == self.start).then_some(self.sp);
+        if self.stored.0 || self.stored.1 { self.kept = Some((self.sp, self.sp + n)); }
         self.sp += n;
         Ok(())
     }
@@ -551,6 +557,8 @@ impl<'c, 'a> Lifter<'c, 'a> {
             }
         };
         self.flush(&*hit);
+        if self.kept == Some((self.sp, self.sp + v.words() as usize)) { self.cx.chained.borrow_mut().insert(self.pc); }
+        self.stored.0 = true;
         self.emit(S::Set(dx, v));
     }
 
@@ -609,10 +617,12 @@ impl<'c, 'a> Lifter<'c, 'a> {
         let mut pc = start;
         self.again = None;
         self.start = start;
+        (self.stored, self.kept) = ((false, false), None);
         loop {
             let i = &f.insts[&pc];
             let next = pc + i.len;
             self.pc = pc;
+            self.stored = (false, self.stored.0);
             // a jump to the start with the parameters on the stack calls it again
             if let (Some(t), Kind::Proc(e)) = (jump_target(i), self.kind) {
                 if is_goto(&i.name) && t == self.entry && self.nparams > 0 && self.sp == self.nparams as usize && pc != start || is_goto(&i.name) && t == self.entry && self.nparams > 0 {
