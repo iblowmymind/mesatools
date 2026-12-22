@@ -51,6 +51,8 @@ pub struct Ren<'c, 'a> {
     inner: Cell<usize>,
     /// How deep the statement being written is.
     ind: Cell<usize>,
+    /// How many INLINE procedures with a lock there are.
+    locked: Cell<usize>,
     pub scopes: RefCell<Vec<Vec<Field>>>,
     pub results: RefCell<Vec<Field>>,
     pub consts: RefCell<BTreeMap<u32, (SEIndex, Ty, u32)>>,
@@ -67,7 +69,7 @@ fn paren(v: &V, p: u8) -> String { if v.p < p { format!("({})", v.s) } else { v.
 
 impl<'c, 'a> Ren<'c, 'a> {
     pub fn new(cx: &'c Cx<'a>, s: &'a Sym<'a>) -> Self {
-        Ren { cx, s, catches: Default::default(), msg: Default::default(), trouble: Default::default(), names: Default::default(), declared: Default::default(), loop_vars: Default::default(), loop_tmps: Default::default(), inner: Cell::new(usize::MAX), ind: Cell::new(0), scopes: Default::default(), results: Default::default(), consts: Default::default(), inner_consts: Default::default(), frame: Default::default(), globs: Default::default(), depth: Cell::new(0) }
+        Ren { cx, s, locked: Cell::new(0), catches: Default::default(), msg: Default::default(), trouble: Default::default(), names: Default::default(), declared: Default::default(), loop_vars: Default::default(), loop_tmps: Default::default(), inner: Cell::new(usize::MAX), ind: Cell::new(0), scopes: Default::default(), results: Default::default(), consts: Default::default(), inner_consts: Default::default(), frame: Default::default(), globs: Default::default(), depth: Cell::new(0) }
     }
     fn bad(&self, s: impl Into<String>) { let s = s.into(); let mut t = self.trouble.borrow_mut(); if !t.contains(&s) { t.push(s); } }
 
@@ -1636,9 +1638,25 @@ impl<'c, 'a> Ren<'c, 'a> {
     pub fn block(&self, a: &[A], ind: usize, end: bool) -> Vec<String> {
         let mut out: Vec<String> = vec![];
         let n = a.len();
+        let mut past = 0;
         for (i, k) in a.iter().enumerate() {
+            if i < past { continue; }
             let last = end && i + 1 == n;
             if let A::Catch(..) = k { continue; }
+            // an ENTRY procedure expanded here
+            if let Some(j) = super::tree::locked(a, i) {
+                let pad = "  ".repeat(ind);
+                self.locked.set(self.locked.get() + 1);
+                let name = format!("Locked{}", self.locked.get());
+                out.push(format!("{pad}BEGIN"));
+                out.push(format!("{pad}{name}: ENTRY PROCEDURE = INLINE {{"));
+                out.extend(self.block(&a[i + 1..j], ind + 1, false));
+                out.push(format!("{pad}  }};"));
+                out.push(format!("{pad}{name}[];"));
+                out.push(format!("{pad}END;"));
+                past = j + 1;
+                continue;
+            }
             out.extend(self.stmt(k, ind, last));
         }
         out
@@ -2077,7 +2095,8 @@ impl<'c, 'a> Ren<'c, 'a> {
             },
             S::Wait(c, k) => vec![format!("WAIT {}{}", self.cond_var(c), k.map(|k| format!("[{}]", self.catch_text(k).trim_start())).unwrap_or_default())],
             S::Notify(c, all) => vec![format!("{} {}", if *all { "BROADCAST" } else { "NOTIFY" }, self.cond_var(c))],
-            S::Lock(_) | S::Unlock(_) => { self.bad("a monitor lock"); vec![] }
+            S::Lock(_) => { self.bad("a monitor lock"); vec!["LOCK".into()] }
+            S::Unlock(_) => { self.bad("a monitor lock"); vec!["UNLOCK".into()] }
         }
     }
     fn acts(&self, e: &E, out: &mut Vec<String>) {

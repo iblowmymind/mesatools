@@ -203,6 +203,7 @@ impl<'c, 'a> M<'c, 'a> {
         }
         tree::chains(self.cx, &mut t);
         tree::by_strings(&mut t, &|c| levels[0].iter().find(|s| s.1 <= c && c < s.1 + s.2).map_or((0, c), |s| (s.1, c)), &mut vec![]);
+        tree::pair_locks(&mut t);
         if extra.spill.get() { bail!("statements outside an ENABLE are mixed with those in it") }
         // blocks with declarations; what procedures inside use is declared with them
         let hoist: HashSet<SEIndex> = self.hoisted(b).iter().map(|f| f.sei).collect();
@@ -235,6 +236,7 @@ impl<'c, 'a> M<'c, 'a> {
             if tree::enclose(&mut t, &uses, &deep, &mut |b| A::Scope(k, b)) { scopes.push(fs); }
         }
         drop(scopes);
+        tree::pair_locks(&mut t);
         Ok((t, p))
     }
 
@@ -408,8 +410,11 @@ impl<'c, 'a> M<'c, 'a> {
         while top != lift::NO_BODY && lift::outer(self.s, top) != crate::mesac::symtab::BT_NULL && self.s.st.bb_nesting(top) != crate::mesac::symtab::body::OUTER { top = lift::outer(self.s, top); }
         if top != lift::NO_BODY && !self.s.st.bb_entry(top) && !self.s.st.bb_internal(top) {
             let mut to = BTreeSet::new();
-            tree::each(&t, &mut |x| x.count(&mut |x| if let E::Call(c) = x { if let Callee::Entry(k) = c.to { to.insert(k); } }));
-            self.outside.extend(to);
+            let free = tree::unlocked(&t);
+            // which calls are under a lock isn't known where one is left
+            let left = tree::has_lock(&free);
+            tree::each(&free, &mut |x| x.count(&mut |x| if let E::Call(c) = x { if let Callee::Entry(k) = c.to { to.insert(k); } }));
+            if !left { self.outside.extend(to); }
         }
         self.flat(e, &p);
         self.r.trouble.borrow_mut().clear();

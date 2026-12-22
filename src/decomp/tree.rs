@@ -1074,6 +1074,91 @@ fn uses(v: &[A], id: u32) -> u32 {
     each(v, &mut |e| n += e.uses_tmp(id));
     n
 }
+/// The end of what the lock taken by statement `i` covers: `UNLOCK` further on
+/// in the same list, with no way out in between.
+pub fn locked(v: &[A], i: usize) -> Option<usize> {
+    if !matches!(v[i], A::S(_, S::Lock(_))) { return None; }
+    let n = v[i + 1..].iter().position(|a| matches!(a, A::S(_, S::Lock(_) | S::Unlock(_))))?;
+    if !matches!(v[i + 1 + n], A::S(_, S::Unlock(_))) { return None; }
+    fn inside(v: &[A], loops: &mut Vec<usize>, labels: &mut Vec<usize>) -> bool {
+        v.iter().all(|a| match a {
+            A::Ret(..) | A::Leave(..) => false,
+            A::S(_, S::Lock(_) | S::Unlock(_)) => false,
+            A::Goto(l) => labels.contains(l),
+            A::Exit(l) | A::Next(l) => loops.contains(l),
+            A::If(_, a, b) => inside(a, loops, labels) && inside(b, loops, labels),
+            A::Loop(l, _, b) => { loops.push(*l); let r = inside(b, loops, labels); loops.pop(); r }
+            A::Block(l, a, b) => { labels.push(*l); let r = inside(a, loops, labels); labels.pop(); r && inside(b, loops, labels) }
+            A::Select(_, arms, d) => arms.iter().all(|a| inside(&a.1, loops, labels)) && inside(d, loops, labels),
+            A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => inside(b, loops, labels),
+            _ => true,
+        })
+    }
+    inside(&v[i + 1..i + 1 + n], &mut vec![], &mut vec![]).then_some(i + 1 + n)
+}
+/// Locks and unlocks that are one INLINE procedure's in one list each: out of
+/// an ENABLE that ends with the unlock, into the arms that took the lock.
+pub fn pair_locks(v: &mut Vec<A>) {
+    // whether the lock it takes is held at its end
+    fn open(v: &[A]) -> bool {
+        match v.iter().rposition(|a| matches!(a, A::S(_, S::Lock(_) | S::Unlock(_)))) {
+            Some(k) => matches!(v[k], A::S(_, S::Lock(_))),
+            None => match v.last() { Some(A::If(_, a, b)) => ends(a) && ends(b) && (open(a) || open(b)), _ => false },
+        }
+    }
+    fn ends(v: &[A]) -> bool { !falls(v) || open(v) }
+    fn put(v: &mut Vec<A>, u: &A) {
+        if !v.iter().any(|a| matches!(a, A::S(_, S::Lock(_)))) { if let Some(A::If(_, a, b)) = v.last_mut() { for k in [a, b] { if falls(k) { put(k, u); } } return; } }
+        v.push(u.clone());
+    }
+    for a in v.iter_mut() {
+        match a {
+            A::If(_, a, b) | A::Block(_, a, b) => { pair_locks(a); pair_locks(b); }
+            A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => pair_locks(b),
+            A::Select(_, arms, d) => { for k in arms { pair_locks(&mut k.1); } pair_locks(d); }
+            _ => {}
+        }
+    }
+    let mut i = 0;
+    while i < v.len() {
+        if let A::Enable(_, b) | A::Scope(_, b) = &mut v[i] {
+            if matches!(b.last(), Some(A::S(_, S::Unlock(_)))) && !b.iter().any(|a| matches!(a, A::S(_, S::Lock(_)))) {
+                let u = b.pop().unwrap();
+                v.insert(i + 1, u);
+            }
+        }
+        if i > 0 && matches!(v[i], A::S(_, S::Unlock(_))) && matches!(v[i - 1], A::If(..)) && open(&v[i - 1..i]) {
+            let u = v.remove(i);
+            let mut one = vec![v.remove(i - 1)];
+            put(&mut one, &u);
+            v.insert(i - 1, one.pop().unwrap());
+            continue;
+        }
+        i += 1;
+    }
+}
+/// The statements without those under a lock.
+pub fn unlocked(v: &[A]) -> Vec<A> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i < v.len() {
+        if let Some(j) = locked(v, i) { i = j + 1; continue; }
+        out.push(match &v[i] {
+            A::If(c, a, b) => A::If(c.clone(), unlocked(a), unlocked(b)),
+            A::Loop(l, h, b) => A::Loop(*l, h.clone(), unlocked(b)),
+            A::Block(l, a, b) => A::Block(*l, unlocked(a), unlocked(b)),
+            A::Select(e, arms, d) => A::Select(e.clone(), arms.iter().map(|a| (a.0.clone(), unlocked(&a.1))).collect(), unlocked(d)),
+            A::Enable(k, b) => A::Enable(*k, unlocked(b)),
+            A::Scope(k, b) => A::Scope(*k, unlocked(b)),
+            A::Catch(k, b) => A::Catch(*k, unlocked(b)),
+            a => a.clone(),
+        });
+        i += 1;
+    }
+    out
+}
+/// Whether a lock is taken somewhere in the statements.
+pub fn has_lock(v: &[A]) -> bool { v.iter().any(|a| has(a, &|a| matches!(a, A::S(_, S::Lock(_))))) }
 /// The statement without those in it.
 pub fn hollow(a: &A) -> A {
     match a {

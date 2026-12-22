@@ -15,7 +15,7 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
     super::big::run(cx, p)?;
     signals(cx, p);
     fills(p);
-    locks(p);
+    locks(cx, p);
     reachable(cx, p);
     super::rows::run(cx, p);
     webs(cx, p)?;
@@ -467,7 +467,9 @@ pub fn reach(b: &[Block]) -> Vec<bool> {
 fn is_inst(e: &X, c: &[u8]) -> bool { matches!(&**e, E::Inst { code, .. } if code.starts_with(c)) }
 
 /// ENTRY's lock, WAIT's retry loop.
-fn locks(p: &mut Proc) {
+fn locks(cx: &Cx, p: &mut Proc) {
+    // in another procedure the lock is an INLINE ENTRY procedure's
+    let entry = matches!(p.kind, Kind::Catch(_)) || cx.sym.is_none_or(|s| p.body == super::lift::NO_BODY || s.st.bb_entry(p.body));
     let n = p.b.len();
     for i in 0..n {
         let T::If(c, a, b) = p.b[i].t.clone() else { continue };
@@ -477,7 +479,10 @@ fn locks(p: &mut Proc) {
         if again != i || !p.b[i].s.is_empty() { continue; }
         if is_inst(l, &[0o361]) {
             let E::Inst { args, .. } = &**l else { continue };
-            p.entry_lock = Some(args[0].clone());
+            if !entry && matches!(&*args[0], E::GA { .. } | E::Lp(_)) {
+                let pc = p.b[i].pc;
+                p.b[i].s.push((pc, S::Lock(args[0].clone())));
+            } else { p.entry_lock = Some(args[0].clone()); }
             p.b[i].t = T::Jump(next);
         } else if is_inst(l, &[0o370, 3]) {
             let E::Inst { args, code, .. } = &**l else { continue };
