@@ -212,6 +212,35 @@ fn coalesce(p: &mut Proc, these: &[u32]) -> bool {
     }
     false
 }
+/// A loop entered at two places: the piece of code that is the second way in
+/// is copied for those outside.
+pub fn reduce(p: &mut Proc) {
+    for _ in 0..8 {
+        let succ: Vec<Vec<usize>> = p.b.iter().map(|k| { let mut v = k.t.succs(); v.extend(&k.x); v }).collect();
+        let order = super::lift::rpo(&succ, &[0]);
+        let mut pos = vec![usize::MAX; p.b.len()];
+        for (i, &k) in order.iter().enumerate() { pos[k] = i; }
+        // whether `k` is reached without going through `t`
+        let around = |t: usize, k: usize| -> bool {
+            if t == 0 { return false; }
+            let mut seen = vec![false; succ.len()];
+            let mut st = vec![0];
+            seen[0] = true;
+            while let Some(i) = st.pop() { if i == k { return true; } for &j in &succ[i] { if j != t && !seen[j] { seen[j] = true; st.push(j); } } }
+            false
+        };
+        let pr = preds(&p.b);
+        let bad = order.iter().find(|&&k| matches!(p.b[k].t, T::Jump(t) if pos[t] <= pos[k] && around(t, k)) && p.b[k].s.len() <= 4 && pr[k].len() > 1 && k != 0).copied();
+        let Some(k) = bad else { return };
+        for &q in &pr[k][1..] {
+            if p.b[q].x.contains(&k) { return; }
+            let n = p.b.len();
+            let copy = p.b[k].clone();
+            p.b.push(copy);
+            p.b[q].t.retarget(&mut |t| if t == k { n } else { t });
+        }
+    }
+}
 /// Temporaries that a loop's variable is set from as each turn begins.
 pub fn round(p: &Proc) -> Vec<u32> {
     (0..p.b.len()).filter_map(|j| match p.b[j].s.first() { Some((_, S::Set(d, v))) => match (&**d, &**v) { (E::Loc { .. } | E::Tmp { .. }, E::Tmp { id, .. }) if loops_back(&p.b, j) => Some(*id), _ => None }, _ => None }).collect()

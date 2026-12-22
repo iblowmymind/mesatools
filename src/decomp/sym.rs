@@ -125,7 +125,10 @@ impl<'a> Sym<'a> {
         v.sort();
         let mut at = 0;
         let n = self.bits(rec);
-        for (lo, hi) in v { if lo >= at + 16 { return false; } at = at.max(hi); }
+        // packed fields of an included record leave no holes
+        let part = { let u = self.under(rec); u != 0 && self.ctx_ok(self.st.rec_field_ctx(u)) && self.st.ctx_tag(self.st.rec_field_ctx(u)) == ctx_tag::INCLUDED };
+        for (lo, hi) in v { if lo >= at + 16 || part && lo > at && lo % 16 != 0 { return false; } at = at.max(hi); }
+        if part && n < 16 && at < n { return false; }
         at >= n || at / 16 + 1 >= n.div_ceil(16) && n % 16 != 0 || n - at < 16 && at % 16 != 0
     }
     /// Parameter or result fields of a transfer type.
@@ -230,7 +233,7 @@ impl<'a> Sym<'a> {
         match ta {
             tc::LONG => self.assign_n(st.long_range_type(a), st.long_range_type(b), d + 1),
             tc::REF => {
-                if st.ref_read_only(b) && !st.ref_read_only(a) { return false; }
+                if st.ref_read_only(b) && !st.ref_read_only(a) || st.ref_basing(a) != st.ref_basing(b) || st.ref_ordered(a) && !st.ref_ordered(b) { return false; }
                 let (x, y) = (st.ref_type(a), st.ref_type(b));
                 self.is_unspec(x) || self.is_unspec(y) || self.same_n(x, y, d + 1) || self.variant_of(y, x)
             }
@@ -305,6 +308,11 @@ impl<'a> Sym<'a> {
         };
         if !self.st.id_public(sei) { self.shares.borrow_mut().insert(q.clone()); }
         format!("{q}.{n}")
+    }
+    /// A private field of another module's record needs SHARES.
+    pub fn share(&self, sei: SEIndex) {
+        let c = self.st.id_ctx(sei);
+        if self.ctx_ok(c) && self.st.ctx_tag(c) == ctx_tag::INCLUDED && !self.st.id_public(sei) { let m = self.module_name(self.st.ctx_module(c)); self.shares.borrow_mut().insert(m); }
     }
     /// The name the DIRECTORY gives an included module's context.
     pub fn dir_name(&self, c: CTXIndex) -> Option<String> { if !self.ctx_ok(c) || self.st.ctx_tag(c) != ctx_tag::INCLUDED { return None; } self.alias.get(&self.st.ctx_module(c)).cloned() }
@@ -468,7 +476,10 @@ impl<'a> Sym<'a> {
         let st = self.st;
         let md = st.rec_machine_dep(t);
         let ind = "  ".repeat(d as usize + 2);
-        let fs = self.field_list(st.rec_field_ctx(t), md, d);
+        // a variant part without a tag shows no positions: none were given
+        let at = md && !self.ids(st.rec_field_ctx(t)).iter().any(|&s| self.id(s).is_empty() && self.tag(st.id_type(s)) == tc::UNION && !st.union_controlled(self.under(st.id_type(s))));
+        let mut fs = self.field_list(st.rec_field_ctx(t), at, d);
+        if st.rec_monitored(t) && fs.first().is_some_and(|f| f.starts_with("LOCK: ")) { fs.remove(0); }
         let pre = if st.rec_monitored(t) { "MONITORED " } else if md { "MACHINE DEPENDENT " } else { "" };
         let one = fs.join(", ");
         if one.len() < 72 && !one.contains('\n') { format!("{pre}RECORD [{one}]") } else { format!("{pre}RECORD [\n{ind}{}]", fs.join(&format!(",\n{ind}"))) }

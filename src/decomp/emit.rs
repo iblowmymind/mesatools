@@ -138,6 +138,7 @@ impl<'c, 'a> M<'c, 'a> {
             }
         }
         super::opt::run(self.cx, &mut p)?;
+        super::opt::reduce(&mut p);
         let extra = Extra { catches: phrases, enables: en.iter().map(|e| (e.catch, e.lo, e.hi)).collect(), spill: Default::default() };
         let mut t = tree::build(&p.b, &extra);
         // a loop that turned out not to be a FOR has its value in the variable
@@ -147,7 +148,8 @@ impl<'c, 'a> M<'c, 'a> {
             t = tree::build(&p.b, &extra);
         }
         if extra.spill.get() { bail!("statements outside an ENABLE are mixed with those in it") }
-        // blocks with declarations
+        // blocks with declarations; what procedures inside use is declared with them
+        let hoist: HashSet<SEIndex> = self.hoisted(b).iter().map(|f| f.sei).collect();
         let mut sc = p.scope.blocks.clone();
         sc.sort_by_key(|b| (std::cmp::Reverse(b.1 - b.0), b.0));
         let mut scopes = self.r.scopes.borrow_mut();
@@ -157,6 +159,7 @@ impl<'c, 'a> M<'c, 'a> {
             let uses = |a: &A| { let mut y = false; tree::each(std::slice::from_ref(a), &mut |e| y |= e.any(&mut |e| matches!(e, E::Loc { v, .. } | E::LA { v, .. } if ids.contains(v)))); y };
             // a FOR's own variable needs no block
             let mut fs = fs;
+            fs.retain(|f| !hoist.contains(&f.sei));
             fs.retain(|f| { let l = only_loop(&t, f.sei); if l { self.r.loop_vars.borrow_mut().insert(f.sei); } !l });
             if fs.is_empty() { continue; }
             if tree::enclose(&mut t, &uses, &mut |b| A::Scope(k, b)) { scopes.push(fs); }
@@ -247,6 +250,11 @@ impl<'c, 'a> M<'c, 'a> {
         levels
     }
 
+    /// Variables of blocks that have procedures inside them.
+    fn hoisted(&self, b: u32) -> Vec<Field> {
+        if b == lift::NO_BODY { return vec![]; }
+        lift::blocks_of(self.s, b).into_iter().filter(|&c| lift::has_inner(self.s, c)).flat_map(|c| self.s.vars(self.s.st.bb_local_ctx(c))).filter(|f| !f.name.is_empty()).collect()
+    }
     /// Types and signals declared in a procedure.
     fn local_types(&self, c: u32, pad: &str) -> Vec<String> {
         let s = self.s;
@@ -298,6 +306,7 @@ impl<'c, 'a> M<'c, 'a> {
         self.r.results.replace(s.args(ty, true).unwrap_or_default().into_iter().map(|f| f).collect());
         // the results and parameters as variables of the frame
         let mut locals = if b == lift::NO_BODY { vec![] } else { s.vars(s.st.bb_local_ctx(b)) };
+        locals.extend(self.hoisted(b));
         let mut t = t;
         names(self, &t, &p, e);
         self.r.catches.replace(collect(&t));
@@ -314,7 +323,10 @@ impl<'c, 'a> M<'c, 'a> {
         locals.retain(|f| { let l = only_loop(&t, f.sei) && false; !l });
         let pad = "  ".repeat(ind);
         let mut out: Vec<String> = vec![];
-        if b != lift::NO_BODY { out.extend(self.local_types(s.st.bb_local_ctx(b), &pad)); }
+        if b != lift::NO_BODY {
+            out.extend(self.local_types(s.st.bb_local_ctx(b), &pad));
+            for c in lift::blocks_of(s, b) { for l in self.local_types(s.st.bb_local_ctx(c), &pad) { if !out.contains(&l) { out.push(l); } } }
+        }
         if let (Some(l), true) = (&p.entry_lock, self.locks.is_none()) {
             let mut v = 0;
             l.any(&mut |e| { if let E::Loc { lvl: 0, v: id, .. } = e { v = *id; } v != 0 });
@@ -324,7 +336,7 @@ impl<'c, 'a> M<'c, 'a> {
         }
         let (decls, rest) = self.r.with_inits(&locals, &t);
         out.extend(decls.into_iter().map(|d| format!("{pad}{d};")));
-        out.extend(s.group(tmps(&t).keys().filter(|id| !self.r.loop_tmps.borrow().contains(id)).map(|&id| (self.r.tmp(id), self.r.tmp_type(id))).collect()).into_iter().map(|d| format!("{pad}{d};")));
+        out.extend(s.group(tmps(&outside(&t)).keys().filter(|id| !self.r.loop_tmps.borrow().contains(id)).map(|&id| (self.r.tmp(id), self.r.tmp_type(id))).collect()).into_iter().map(|d| format!("{pad}{d};")));
         out.extend(nested);
         let mut enable = None;
         let rest: Vec<A> = match &rest[..] { [A::Enable(k, b)] => { enable = Some(*k); b.to_vec() } [A::Enable(k, b), r @ A::Ret(..)] => { enable = Some(*k); let mut b = b.clone(); b.push(r.clone()); b } r => r.to_vec() };
@@ -346,7 +358,7 @@ impl<'c, 'a> M<'c, 'a> {
         let r = self.proc_text(e, ind + 1, nested.clone());
         let attr = if b == lift::NO_BODY { "" } else if s.st.bb_entry(b) { "ENTRY " } else if s.st.bb_internal(b) { "INTERNAL " } else { "" };
         let public = if s.st.id_public(id) && ind == 1 { "PUBLIC " } else { "" };
-        let head = format!("{pad}{}: {public}{attr}{} = {{", s.id(id), s.type_text(s.st.id_type(id)));
+        let head = format!("{pad}{}: {public}{attr}{} = {{", self.r.names.borrow().get(&id).cloned().unwrap_or_else(|| s.id(id)), s.type_text(s.st.id_type(id)));
         let mut v = vec![];
         match r {
             Ok((body, _)) if body.is_empty() => v.push(format!("{head}}};")),
@@ -371,6 +383,9 @@ impl<'c, 'a> M<'c, 'a> {
         let s = self.s;
         let mut v: Vec<(SEIndex, u32)> = self.cx.procs.iter().filter(|(&e, _)| e != 0).filter(|(&e, _)| { let k = lift::body_of(s, Kind::Proc(e)); k != lift::NO_BODY && k != b && lift::outer(s, k) == b }).map(|(&e, &i)| (i, e)).collect();
         v.sort();
+        // procedures of the same name in different blocks
+        let mut seen: HashMap<String, u32> = HashMap::new();
+        for &(i, _) in &v { let n = seen.entry(s.id(i)).or_insert(0); *n += 1; if *n > 1 && b != crate::mesac::symtab::ROOT_BTI { self.r.names.borrow_mut().insert(i, format!("{}{n}", s.id(i))); } }
         v
     }
 
@@ -472,7 +487,7 @@ impl<'c, 'a> M<'c, 'a> {
         names(self, &t, &p, 0);
         self.r.catches.replace(collect(&t));
         let s = self.s;
-        t.retain(|a| !matches!(a, A::S(_, S::Set(d, v)) if matches!((&**d, &**v), (E::Glo { wd, n: 1 }, E::K(0x8000)) if self.cx.globals.iter().any(|g| g.bit == wd * 16 && g.name == "LOCK"))));
+        t.retain(|a| !matches!(a, A::S(_, S::Set(d, v)) if matches!((&**d, &**v), (E::Glo { wd, n: 1 }, E::K(0x8000)) if self.cx.globals.iter().any(|g| g.bit == wd * 16 && s.under(g.ty) == s.under(T_LOCK)))));
         // a CONDITION is set up where it is declared
         t.retain(|a| !matches!(a, A::S(_, S::Set(d, v)) if matches!((&**d, &**v), (E::Glo { wd, .. }, E::KK(_) | E::K(_)) if self.cx.globals.iter().any(|g| g.bit == wd * 16 && s.under(g.ty) == s.under(T_CONDITION)))));
         let mut sorted = vars.to_vec();
@@ -480,7 +495,7 @@ impl<'c, 'a> M<'c, 'a> {
         let (inits, n) = self.r.first_values(&sorted, &t);
         let rest = &t[n..];
         let mut out = vec![];
-        out.extend(s.group(tmps(rest).keys().filter(|id| !self.r.loop_tmps.borrow().contains(id)).map(|&id| (self.r.tmp(id), self.r.tmp_type(id))).collect()).into_iter().map(|d| format!("  {d};")));
+        out.extend(s.group(tmps(&outside(rest)).keys().filter(|id| !self.r.loop_tmps.borrow().contains(id)).map(|&id| (self.r.tmp(id), self.r.tmp_type(id))).collect()).into_iter().map(|d| format!("  {d};")));
         out.extend(self.r.block(rest, 1, true));
         let bad = self.r.trouble.borrow().clone();
         if !bad.is_empty() { bail!("{}", bad.join("; ")) }
@@ -548,8 +563,20 @@ fn collect(t: &[A]) -> HashMap<u32, Vec<A>> {
     m
 }
 
+/// Statements without the catch phrases in them.
+pub fn outside(t: &[A]) -> Vec<A> {
+    t.iter().filter(|a| !matches!(a, A::Catch(..))).map(|a| match a {
+        A::If(c, a, b) => A::If(c.clone(), outside(a), outside(b)),
+        A::Block(l, a, b) => A::Block(*l, outside(a), outside(b)),
+        A::Loop(l, h, b) => A::Loop(*l, h.clone(), outside(b)),
+        A::Enable(k, b) => A::Enable(*k, outside(b)),
+        A::Scope(k, b) => A::Scope(*k, outside(b)),
+        A::Select(e, arms, d) => A::Select(e.clone(), arms.iter().map(|a| (a.0.clone(), outside(&a.1))).collect(), outside(d)),
+        a => a.clone(),
+    }).collect()
+}
 /// The temporaries statements use, in order.
-fn tmps(t: &[A]) -> BTreeMap<u32, u32> {
+pub fn tmps(t: &[A]) -> BTreeMap<u32, u32> {
     let mut m = BTreeMap::new();
     tree::each(t, &mut |e| e.count(&mut |e| if let E::Tmp { id, n } = e { m.insert(*id, *n); }));
     m
@@ -571,7 +598,10 @@ fn only_loop(t: &[A], id: SEIndex) -> bool {
     }
     let mut n = 0;
     go(t, id, &mut n);
-    n > 0 && n == uses_var(t, id)
+    // (nothing may assign to it, as FREE does)
+    let mut freed = false;
+    tree::each(t, &mut |e| freed |= e.any(&mut |e| matches!(e, E::Call(c) if c.to == Callee::Sys(super::place::SYS_FREE) && matches!(&*c.args[1], E::Loc { v, .. } if *v == id))));
+    n > 0 && n == uses_var(t, id) && !freed
 }
 
 /// Names for temporaries, clear of the names in the module; parameters first.

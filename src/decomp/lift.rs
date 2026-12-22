@@ -78,7 +78,7 @@ fn parent(s: &Sym, mut b: u32) -> u32 {
     for _ in 0..100000 { if s.st.bb_link_which(b) == body::PARENT { return s.st.bb_link_index(b); } b = s.st.bb_link_index(b); if b == BT_NULL { break; } }
     BT_NULL
 }
-fn sons(s: &Sym, b: u32) -> Vec<u32> {
+pub fn sons(s: &Sym, b: u32) -> Vec<u32> {
     let mut v = vec![];
     let mut c = s.st.bb_first_son(b);
     while c != BT_NULL && v.len() < 20000 { v.push(c); if s.st.bb_link_which(c) == body::PARENT { break; } c = s.st.bb_link_index(c); }
@@ -92,6 +92,12 @@ pub fn outer(s: &Sym, b: u32) -> u32 {
     p
 }
 
+/// The blocks inside a body, outer ones first.
+pub fn blocks_of(s: &Sym, b: u32) -> Vec<u32> {
+    let mut v = vec![];
+    for c in sons(s, b) { if s.st.bb_kind(c) == body::OTHER { v.push(c); v.extend(blocks_of(s, c)); } }
+    v
+}
 /// Whether a body has procedures inside it.
 pub fn has_inner(s: &Sym, b: u32) -> bool {
     sons(s, b).into_iter().any(|c| if s.st.bb_kind(c) == body::CALLABLE && s.st.bb_nesting(c) != body::CATCH { !s.st.bb_inline(c) } else { has_inner(s, c) })
@@ -351,7 +357,6 @@ impl<'c, 'a> Lifter<'c, 'a> {
             } else if done.is_empty() { self.st = vec![]; self.sp = 0; }
             else {
                 let sp = exits[done[0]].as_ref().unwrap().1;
-                if std::env::var_os("DECOMP_DEBUG").is_some() { for p in &done { eprintln!("at {:#x} from {:#x}: {} {:?}", leaders[b], leaders[*p], exits[*p].as_ref().unwrap().1, exits[*p].as_ref().unwrap().0); } }
                 for p in &done { if exits[*p].as_ref().unwrap().1 != sp { bail!("stack depths differ at {:#x}", leaders[b]) } }
                 let want = sp + need[b];
                 let mut got: Vec<Vec<Slot>> = vec![];

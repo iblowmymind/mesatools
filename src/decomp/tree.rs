@@ -128,20 +128,50 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
     for &(k, lo, hi) in extra.enables.iter().rev() {
         let within = |a: &A| { let (p, q) = span(a); p != usize::MAX && lo <= p && q < hi };
         let part = |a: &A| { let (p, q) = span(a); p != usize::MAX && p < hi && q >= lo };
-        let body = extra.catches.get(&k).cloned().unwrap_or_default();
+        let mut body = extra.catches.get(&k).cloned().unwrap_or_default();
         let mut wide = false;
+        // `DO ENABLE X => LOOP; ...`
+        let heads: Vec<usize> = c.header.iter().enumerate().filter(|h| *h.1 && count(&body, &A::Goto(h.0)) > 0).map(|h| h.0).collect();
+        if let [h] = heads[..] { if in_loop(&mut v, h, &mut |b| {
+            swap(&mut body, &A::Goto(h), &A::Next(h), true);
+            enclose(b, &within, &mut |b| A::Enable(k, vec![A::Catch(k, body.clone())].into_iter().chain(b).collect()));
+        }) { continue; } }
         enclose(&mut v, &within, &mut |b| { if b.iter().any(|a| part(a) && !within(a) && calls(a, lo, hi)) { wide = true; } A::Enable(k, vec![A::Catch(k, body.clone())].into_iter().chain(b).collect()) });
         if wide { extra.spill.set(true); }
     }
+    turns(&mut v, &mut vec![], &c.header);
     let mut fresh = n;
     for _ in 0..40 {
         let was = v.clone();
+        if std::env::var_os("DECOMP_DEBUG").is_some() { eprintln!("TREE"); show(&v, 1); }
         v = tidy(v, &mut fresh);
         if v == was { break; }
     }
     v
 }
 
+/// A catch phrase that goes on with the next turn of a loop around it.
+fn turns(v: &mut [A], around: &mut Vec<usize>, header: &[bool]) {
+    for a in v { match a {
+        A::Catch(_, b) => for h in around.iter() { swap(b, &A::Goto(*h), &A::Next(*h), true); },
+        A::Loop(id, _, b) => { around.push(*id); turns(b, around, header); around.pop(); }
+        A::If(_, a, b) | A::Block(_, a, b) => { turns(a, around, header); turns(b, around, header); }
+        A::Enable(_, b) | A::Scope(_, b) => turns(b, around, header),
+        A::Select(_, arms, d) => { for a in arms { turns(&mut a.1, around, header); } turns(d, around, header); }
+        _ => {}
+    } }
+}
+/// Do something to the body of loop `h`.
+fn in_loop(v: &mut Vec<A>, h: usize, f: &mut dyn FnMut(&mut Vec<A>)) -> bool {
+    for a in v { match a {
+        A::Loop(id, _, b) if *id == h => { f(b); return true; }
+        A::If(_, a, b) | A::Block(_, a, b) => if in_loop(a, h, f) || in_loop(b, h, f) { return true; },
+        A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) => if in_loop(b, h, f) { return true; },
+        A::Select(_, arms, d) => { if arms.iter_mut().any(|a| in_loop(&mut a.1, h, f)) || in_loop(d, h, f) { return true; } }
+        _ => {}
+    } }
+    false
+}
 /// Whether the loop has another way out than `k`.
 fn later_exit(b: &[Block], set: &BTreeSet<usize>, k: usize) -> bool { set.iter().any(|&q| b[q].t.succs().iter().any(|t| !set.contains(t) && *t != k)) }
 
@@ -669,3 +699,16 @@ fn has(a: &A, f: &dyn Fn(&A) -> bool) -> bool {
 }
 
 pub type Labels = HashMap<usize, String>;
+
+fn show(v: &[A], n: usize) {
+    let p = "  ".repeat(n);
+    for a in v { match a {
+        A::If(_, a, b) => { eprintln!("{p}If"); show(a, n + 1); eprintln!("{p}Else"); show(b, n + 1); }
+        A::Block(l, a, b) => { eprintln!("{p}Block {l}"); show(a, n + 1); eprintln!("{p}Exits {l}"); show(b, n + 1); }
+        A::Loop(l, _, b) => { eprintln!("{p}Loop {l}"); show(b, n + 1); }
+        A::Enable(l, b) => { eprintln!("{p}Enable {l}"); show(b, n + 1); }
+        A::Catch(l, b) => { eprintln!("{p}Catch {l}"); show(b, n + 1); }
+        A::S(pc, _) => eprintln!("{p}S {pc:x}"),
+        a => eprintln!("{p}{}", format!("{a:?}").chars().take(60).collect::<String>()),
+    } }
+}
