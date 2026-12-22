@@ -1032,8 +1032,8 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
         match s.st.cons_tag(u) {
             tc::RECORD if !s.is_string_body(t) => {
                 let fs = s.fields(t);
+                if fs.iter().any(|f| s.tag(f.ty) == tc::UNION) { return if s.enough(t) { self.with_variant(t, part) } else { None }; }
                 if fs.is_empty() || !s.complete(t) { return None; }
-                if fs.iter().any(|f| s.tag(f.ty) == tc::UNION) { return self.with_variant(t, part); }
                 let mut out = vec![];
                 for f in &fs {
                     if f.bit % 16 != 0 || f.bits % 16 != 0 {
@@ -1082,7 +1082,7 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
             let k = get(tb, tn)?;
             let E::K(kv) = &*k else { return None };
             let c = s.case_for(un, *kv as u32)?;
-            if !s.complete(c) { return None; }
+            if !s.enough(c) { return None; }
             st.push((tb, tn, k));
             for g in s.vars(s.st.rec_field_ctx(s.under(c))) { if g.bits > 0 && g.bit != tb { if matches!(s.tag(g.ty), tc::UNION | tc::SEQUENCE) { return None; } st.push((g.bit, g.bits, get(g.bit, g.bits)?)); } }
         }
@@ -1118,7 +1118,7 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
             let bits = s.bits(t);
             if st.iter().any(|x| x.0 == base && (x.1 == bits || x.1 == s.words(t) * 16) && !matches!(&*x.2, E::K(_) | E::KK(_))) { out.push((base, bits)); return Some(()); }
             { let u = s.under(t); if s.tag(t) == tc::RECORD && s.st.rec_linked(u) && s.st.rec_link_type(u) != t { return leaves(s, s.st.rec_link_type(u), base, st, out); } }
-            if s.tag(t) != tc::RECORD || s.is_string_body(t) || !s.complete(t) { out.push((base, bits)); return Some(()); }
+            if s.tag(t) != tc::RECORD || s.is_string_body(t) || !s.enough(t) { out.push((base, bits)); return Some(()); }
             for f in s.fields(t) {
                 if s.tag(f.ty) != tc::UNION { if s.tag(f.ty) == tc::RECORD && f.bits == s.bits(f.ty) { leaves(s, f.ty, base + f.bit, st, out)?; } else { out.push((base + f.bit, f.bits)); } continue; }
                 let un = s.under(f.ty);
@@ -1129,7 +1129,7 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
                 out.push((tb, tn));
                 let k = st.iter().find_map(|x| part_of(x, tb, tn))?;
                 let c = s.case_for(un, k as u32)?;
-                if !s.complete(c) { return None; }
+                if !s.enough(c) { return None; }
                 for g in s.vars(s.st.rec_field_ctx(s.under(c))) {
                     if g.bits == 0 || base + g.bit == tb { continue; }
                     if s.tag(g.ty) == tc::RECORD && g.bits == s.bits(g.ty) { leaves(s, g.ty, base + g.bit, st, out)?; } else if matches!(s.tag(g.ty), tc::UNION | tc::SEQUENCE) { return None; } else { out.push((base + g.bit, g.bits)); }
@@ -1170,7 +1170,7 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
         if let [(b, n, val)] = st { if *b == base && (*n == s.bits(t) || *n == s.words(t) * 16) { return Some(self.given(val, t)); } }
         let u = s.under(t);
         if u != 0 && s.st.cons_tag(u) == tc::ARRAY { return self.construct(t, &|off, n| st.iter().find(|x| x.0 <= base + off * 16 && base + (off + n) * 16 <= x.0 + x.1).map(|w| Rc::new(sub_e(w.2.clone(), off + base / 16 - w.0 / 16, n)))); }
-        if u == 0 || s.st.cons_tag(u) != tc::RECORD || s.is_string_body(t) || !s.complete(t) { return None; }
+        if u == 0 || s.st.cons_tag(u) != tc::RECORD || s.is_string_body(t) || !s.enough(t) { return None; }
         // one variant: a record of the whole type, its tag among the values
         if s.st.rec_linked(u) && s.st.rec_link_type(u) != t { return self.fields_value(s.st.rec_link_type(u), st, base); }
         let mut out: Vec<String> = vec![];
@@ -1194,7 +1194,7 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
                 used += 1;
                 for g in s.vars(s.st.rec_field_ctx(r)) {
                     let part: Vec<_> = here.iter().filter(|x| x.0 >= base + g.bit && x.0 + x.1 <= base + g.bit + g.bits && x.0 != tb).cloned().collect();
-                    if part.is_empty() { continue; }
+                    if part.is_empty() { if s.default_known(g.sei).is_empty() && s.type_default_known(g.ty).is_empty() && g.bit != a.wd * 16 + a.bd { fv.push(format!("{}: NULL", g.name)); } continue; }
                     used += part.len();
                     fv.push(format!("{}: {}", g.name, self.fields_value(g.ty, &part, base + g.bit)?));
                 }

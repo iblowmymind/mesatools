@@ -162,6 +162,20 @@ impl<'a> Sym<'a> {
         if part && n < 16 && at < n { return false; }
         at >= n || at / 16 + 1 >= n.div_ceil(16) && n % 16 != 0 || n - at < 16 && at % 16 != 0
     }
+    /// Whether a constructor can name all the fields of a record, or of a
+    /// variant, that have to be named: those not known have defaults.
+    pub fn enough(&self, t: Ty) -> bool {
+        let u = self.under(t);
+        if u == 0 || self.st.cons_tag(u) != tc::RECORD { return false; }
+        let c = self.st.rec_field_ctx(u);
+        if !self.ctx_ok(c) || self.st.ctx_tag(c) != ctx_tag::INCLUDED { return true; }
+        if self.st.se_is_cons(t) { return self.complete(t); }
+        let ours: Vec<String> = self.vars(c).into_iter().map(|f| f.name).collect();
+        self.abroad(t, |o, i| {
+            let u = o.under(i);
+            u != 0 && o.st.cons_tag(u) == tc::RECORD && o.vars(o.st.rec_field_ctx(u)).iter().all(|f| ours.contains(&f.name) || !o.default_text(f.sei).is_empty() || !o.type_default_known(f.ty).is_empty())
+        }).unwrap_or_else(|| self.complete(t))
+    }
     /// Parameter or result fields of a transfer type.
     pub fn args(&self, t: Ty, out: bool) -> Option<Vec<Field>> {
         let u = self.under(t);
