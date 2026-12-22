@@ -665,7 +665,7 @@ pub fn num32(v: u32) -> String { if v < 100000 { v.to_string() } else { format!(
 /// A constant that is a LONG CARDINAL whatever its value.
 pub fn long_num(v: u32) -> String { if v < 0x10000 { format!("LONG[{}]", num(v as u16)) } else { num32(v) } }
 pub fn char_text(v: u16) -> String {
-    match v as u8 { c @ 33..=126 if v < 256 => format!("'{}", c as char), _ => if v < 256 { format!("{v:o}C") } else { format!("LOOPHOLE[{v:o}B, CHARACTER]") } }
+    match v as u8 { b'\\' if v < 256 => "'\\\\".into(), c @ 33..=126 if v < 256 => format!("'{}", c as char), _ => if v < 256 { format!("{v:o}C") } else { format!("LOOPHOLE[{v:o}B, CHARACTER]") } }
 }
 pub fn string_text(s: &[u8]) -> String {
     let mut r = String::from("\"");

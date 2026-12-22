@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
     super::big::run(cx, p)?;
+    signals(cx, p);
     fills(p);
     locks(p);
     reachable(cx, p);
@@ -34,6 +35,20 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
     while dead(p) | inline(p) {}
     types(cx, p);
     Ok(())
+}
+
+/// Signals of this module compiled with /o: the global frame's address and
+/// the signal's number.
+fn signals(cx: &Cx, p: &mut Proc) {
+    if cx.u.long_globals { return; }
+    fn go(cx: &Cx, e: &X) -> X {
+        if let E::Cat(v) = &**e { if let [g, k] = &v[..] { if let (E::GA { wd: 0, long: false }, E::K(k)) = (&**g, &**k) { if cx.signals.contains_key(&(*k as u32)) { return x(E::SDesc(*k as u32)); } } } }
+        x(e.map(&mut |k| go(cx, k)))
+    }
+    for b in p.b.iter_mut() {
+        for (_, s) in b.s.iter_mut() { *s = s.map(&mut |e| go(cx, e)); }
+        b.t = b.t.map(&mut |e| go(cx, e));
+    }
 }
 
 /// A word stored and copied on to the words after it: `ALL[x]`.

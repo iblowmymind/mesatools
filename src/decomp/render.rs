@@ -49,6 +49,8 @@ pub struct Ren<'c, 'a> {
     pub loop_tmps: RefCell<HashSet<u32>>,
     /// The loop EXIT and LOOP belong to.
     inner: Cell<usize>,
+    /// How deep the statement being written is.
+    ind: Cell<usize>,
     pub scopes: RefCell<Vec<Vec<Field>>>,
     pub results: RefCell<Vec<Field>>,
     pub consts: RefCell<BTreeMap<u32, (SEIndex, Ty, u32)>>,
@@ -58,7 +60,7 @@ fn paren(v: &V, p: u8) -> String { if v.p < p { format!("({})", v.s) } else { v.
 
 impl<'c, 'a> Ren<'c, 'a> {
     pub fn new(cx: &'c Cx<'a>, s: &'a Sym<'a>) -> Self {
-        Ren { cx, s, catches: Default::default(), msg: Default::default(), trouble: Default::default(), names: Default::default(), declared: Default::default(), loop_vars: Default::default(), loop_tmps: Default::default(), inner: Cell::new(usize::MAX), scopes: Default::default(), results: Default::default(), consts: Default::default() }
+        Ren { cx, s, catches: Default::default(), msg: Default::default(), trouble: Default::default(), names: Default::default(), declared: Default::default(), loop_vars: Default::default(), loop_tmps: Default::default(), inner: Cell::new(usize::MAX), ind: Cell::new(0), scopes: Default::default(), results: Default::default(), consts: Default::default() }
     }
     fn bad(&self, s: impl Into<String>) { let s = s.into(); let mut t = self.trouble.borrow_mut(); if !t.contains(&s) { t.push(s); } }
 
@@ -695,7 +697,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                     let f = s.fields(ty).into_iter().find(|f| f.name == *n);
                     if let Some(f) = &f { s.share(f.sei); }
                     let nt = match f { Some(f) => f.ty, None => self.special(ty, n).unwrap_or(0) };
-                    t = format!("{t}.{n}");
+                    if !n.is_empty() { t = format!("{t}.{n}"); }
                     ty = nt;
                 }
                 Sel::Index(e, k) => {
@@ -772,6 +774,8 @@ impl<'c, 'a> Ren<'c, 'a> {
                     let q = self.val(p, 0);
                     return (format!("LOOPHOLE[{} + {off}, {}POINTER TO CARDINAL]^", paren(&q, ADD), if p.words() == 2 { "LONG " } else { "" }), T_CARD);
                 }
+                // BASE and LENGTH are assigned to in this form
+                for (w, f) in [("BASE[", "BASE"), ("LENGTH[", "LENGTH")] { if let Some(t) = x.s.strip_prefix(w).and_then(|t| t.strip_suffix(']')) { return (format!("{t}.{f}"), x.ty); } }
                 (x.s, x.ty)
             }
         }
@@ -1030,7 +1034,8 @@ impl<'c, 'a> Ren<'c, 'a> {
                     let word = match k { 0o41 => "SIGNAL", 0o43 => "ERROR", _ => "RETURN WITH ERROR" };
                     let a = self.args(t, a);
                     let tail = if a.is_empty() && catch.is_empty() { String::new() } else { close(a) };
-                    v(format!("{word} {}{tail}", self.at(d, 0, PRIM)), if tail.is_empty() { PRIM } else { UNARY }, ty)
+                    let d = match &**d { E::KK(0x10000) => "UNWIND".to_string(), E::KK(0x20000) => "ABORTED".into(), _ => self.at(d, 0, PRIM) };
+                    v(format!("{word} {d}{tail}"), if tail.is_empty() { PRIM } else { UNARY }, ty)
                 }
                 0o46 => v("ERROR", PRIM, 0),
                 0o52 => { let (d, a) = c.args.split_last().unwrap(); let t = self.cx.ty(d); fit(format!("FORK {}{}", self.at(d, 0, PRIM), close(self.args(t, a))), UNARY, 0) }
@@ -1217,6 +1222,7 @@ impl<'c, 'a> Ren<'c, 'a> {
     }
 
     fn stmt(&self, a: &A, ind: usize, last: bool) -> Vec<String> {
+        self.ind.set(ind);
         let pad = "  ".repeat(ind);
         let one = |s: String| vec![format!("{pad}{s};")];
         match a {
@@ -1313,7 +1319,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 v
             }
             A::Enable(k, b) => {
-                let mut v = vec![format!("{pad}BEGIN ENABLE {};", self.phrase(*k, ind + 1))];
+                let mut v = vec![format!("{pad}BEGIN ENABLE {};", self.enable_text(*k, ind))];
                 v.extend(self.block(b, ind, false));
                 v.push(format!("{pad}END;"));
                 v
@@ -1332,7 +1338,10 @@ impl<'c, 'a> Ren<'c, 'a> {
         }
     }
 
-    pub fn enable_text(&self, k: u32, ind: usize) -> String { self.phrase(k, ind + 1) }
+    pub fn enable_text(&self, k: u32, ind: usize) -> String {
+        let t = self.phrase(k, ind + 1);
+        if t.len() == 1 { t[0].trim_start().to_string() } else { format!("{{\n{};\n{}  }}", t.join(";\n"), "  ".repeat(ind)) }
+    }
 
     /// The first assignments, as first values of the variables they set
     /// (in the order of declaration), and how many statements those are.
@@ -1355,11 +1364,28 @@ impl<'c, 'a> Ren<'c, 'a> {
     }
     /// Strings declared with their size, wherever the code sets them up.
     pub fn rooms(&self, fs: &[Field], b: &mut Vec<A>) -> HashMap<SEIndex, String> {
+        fn go(fs: &[Field], b: &mut Vec<A>, turns: bool, m: &mut HashMap<SEIndex, String>) {
+            b.retain_mut(|a| {
+                match a {
+                    A::S(_, S::Set(d, v)) => if let (E::Loc { lvl: 0, v: id, .. }, Some(n)) = (&**d, room(v)) {
+                        if fs.iter().any(|f| f.sei == *id) && !m.contains_key(id) {
+                            m.insert(*id, format!(" ← [{n}]"));
+                            // the code empties it on every turn
+                            if turns { (*d, *v) = (x(mem(d.clone(), 0, 1)), x(E::K(0))); return true; }
+                            return false;
+                        }
+                    },
+                    A::If(_, a, b) | A::Block(_, a, b) => { go(fs, a, turns, m); go(fs, b, turns, m); }
+                    A::Loop(_, _, b) => go(fs, b, true, m),
+                    A::Enable(_, b) | A::Scope(_, b) => go(fs, b, turns, m),
+                    A::Select(_, arms, d) => { for a in arms { go(fs, &mut a.1, turns, m); } go(fs, d, turns, m); }
+                    _ => {}
+                }
+                true
+            });
+        }
         let mut m = HashMap::new();
-        b.retain(|a| match a {
-            A::S(_, S::Set(d, x)) => match (&**d, room(x)) { (E::Loc { lvl: 0, v, .. }, Some(n)) if fs.iter().any(|f| f.sei == *v) && !m.contains_key(v) => { m.insert(*v, format!(" ← [{n}]")); false } _ => true },
-            _ => true,
-        });
+        go(fs, b, false, &mut m);
         m
     }
     /// Declarations of variables, with the first assignments that can go in them.
@@ -1512,11 +1538,16 @@ impl<'c, 'a> Ren<'c, 'a> {
 
     // ------------------------------------------------------ catch phrases
 
-    fn catch_text(&self, k: u32) -> String { format!(" ! {}", self.phrase(k, 2)) }
+    fn catch_text(&self, k: u32) -> String {
+        let ind = self.ind.get();
+        let t = self.phrase(k, ind + 2);
+        self.ind.set(ind);
+        format!(" ! {}", t.join(";\n").trim_start())
+    }
 
     /// `Signal => statement; ...`
-    fn phrase(&self, k: u32, ind: usize) -> String {
-        let Some(t) = self.catches.borrow().get(&k).cloned() else { self.bad(format!("catch phrase {k}")); return "ANY => NULL".into() };
+    fn phrase(&self, k: u32, ind: usize) -> Vec<String> {
+        let Some(t) = self.catches.borrow().get(&k).cloned() else { self.bad(format!("catch phrase {k}")); return vec!["ANY => NULL".into()] };
         if std::env::var_os("DECOMP_DEBUG").is_some() { eprintln!("phrase {k}: {t:?}"); }
         let save = (self.msg.take(), self.results.take());
         let mut out: Vec<String> = vec![];
@@ -1537,19 +1568,27 @@ impl<'c, 'a> Ren<'c, 'a> {
             let ts: Vec<(String, String)> = super::emit::tmps(&super::emit::outside(b)).keys().filter(|id| !self.loop_tmps.borrow().contains(id)).map(|&id| (self.tmp(id), self.tmp_type(id))).collect();
             if !ts.is_empty() {
                 let pad = "  ".repeat(ind + 1);
-                let mut v = vec![format!("{head} {{")];
+                let mut v = vec![format!("{}{head} {{", "  ".repeat(ind))];
                 v.extend(self.s.group(ts).into_iter().map(|d| format!("{pad}{d};")));
                 v.extend(self.block(b, ind + 1, true));
                 v.push(format!("{pad}}}"));
                 out.push(v.join("\n"));
                 return;
             }
-            out.push(self.hang(head, b, ind, true, "").join("\n").trim_start().to_string());
+            out.push(self.hang(head, b, ind, true, "").join("\n"));
         };
-        match &t[..] {
+        // the arms' variables are declared around all of them
+        let mut t = &t[..];
+        let mut around = vec![];
+        while let [A::Scope(k, b)] = t { around.push(*k); t = b; }
+        let within = |b: &[A]| around.iter().rev().fold(b.to_vec(), |b, k| vec![A::Scope(*k, b)]);
+        let mut arm = |ks: Option<&[X]>, b: &[A]| arm(ks, &within(b));
+        match t {
             [A::Select(on, arms, other)] if is_sig(on) => {
                 for (ks, b) in arms { arm(Some(ks), b); }
-                if !matches!(&other[..], [] | [A::Reject]) { arm(None, other); }
+                let (more, other) = by_signal(other).unwrap_or_else(|| (vec![], other.clone()));
+                for (ks, b) in &more { arm(Some(ks), b); }
+                if !matches!(&other[..], [] | [A::Reject]) { arm(None, &other); }
             }
             t if by_signal(t).is_some() => {
                 let (arms, other) = by_signal(t).unwrap();
@@ -1559,10 +1598,9 @@ impl<'c, 'a> Ren<'c, 'a> {
             [A::Reject] | [] => arm(Some(&[x(E::KK(0x10000))]), &[]),
             t => arm(None, t),
         }
-        drop(arm);
         self.msg.replace(save.0);
         self.results.replace(save.1);
-        out.join(";\n    ")
+        out
     }
 }
 
@@ -1584,6 +1622,17 @@ fn by_signal(t: &[A]) -> Option<(Arms, Vec<A>)> {
     };
     if let Some((ks, m)) = conj(c) { return more(ks, m, a, b, false); }
     if let Some((ks, m)) = conj(&not(c)) { return more(ks, m, b, a, true); }
+    // `IF signal = UNWIND OR signal # s THEN REJECT`
+    if sig_test(c).is_none() && sig_test(&not(c)).is_none() {
+        let v = match &**c {
+            E::OrIf(p, q) if a.len() <= 1 => A::If(p.clone(), a.clone(), vec![A::If(q.clone(), a.clone(), b.clone())]),
+            E::AndIf(p, q) if b.len() <= 1 => A::If(p.clone(), vec![A::If(q.clone(), a.clone(), b.clone())], b.clone()),
+            _ => return None,
+        };
+        let v: Vec<A> = std::iter::once(v).chain(rest.iter().cloned()).collect();
+        let A::If(p, ..) = &v[0] else { return None };
+        return if sig_test(p).is_some() || sig_test(&not(p)).is_some() { by_signal(&v) } else { None };
+    }
     let (ks, a, b) = match sig_test(c) { Some(k) => (k, a, b), None => (sig_test(&not(c))?, b, a) };
     let with = |v: &[A]| { let mut v = v.to_vec(); if falls(&v) { v.extend(rest.iter().cloned()); } v };
     if !rest.is_empty() && falls(a) && falls(b) { return None; }
