@@ -288,6 +288,13 @@ impl Ctx<'_> {
                 let (e, low) = from_low(e);
                 let mut arms: Vec<(usize, Vec<X>)> = vec![];
                 for (i, &t) in ts.iter().enumerate() { if t == *d { continue; } let kx = x(E::K(low.wrapping_add(i as u16))); match arms.iter_mut().find(|a| a.0 == t) { Some(a) => a.1.push(kx), None => arms.push((t, vec![kx])) } }
+                // the arms stand in the code as they do in the source
+                // (one that only leaves has no code of its own there)
+                let (away, mut own): (Vec<_>, Vec<_>) = arms.into_iter().partition(|a| self.label[a.0] || self.b[a.0].s.is_empty() && matches!(self.b[a.0].t, T::Ret(_) | T::Jump(_)));
+                own.sort_by_key(|a| self.b[a.0].pc);
+                let first = |a: &(usize, Vec<X>)| if let E::K(k) = &*a.1[0] { *k } else { 0 };
+                for a in away { let i = own.iter().position(|o| first(o) > first(&a)).unwrap_or(own.len()); own.insert(i, a); }
+                let arms = own;
                 v.push(A::Select(e.clone(), arms.into_iter().map(|(t, ks)| (ks, self.go(k, t))).collect(), self.go(k, *d)));
             }
             T::Ret(r) => v.push(A::Ret(b.pc, r.clone())),
@@ -611,6 +618,9 @@ fn tidy(v: Vec<A>, fresh: &mut Seen) -> Vec<A> {
                 if jump(&a) || jump(&b) { out.push(A::If(c, a, b)); continue; }
                 // what the code has first and leaves goes first
                 if !a.is_empty() && !falls(&b) && b.len() > 0 && falls(&a) && before(&b, &a) { out.push(A::If(not(&c), b, vec![])); out.extend(a); continue; }
+                // a RETURN that serves several arms stands with the last
+                let twin = |v: &[A], w: &[A]| v.len() == 1 && plain(&v[0]) && count(w, &v[0]) > 0;
+                if !b.is_empty() && twin(&a, &b) { out.push(A::If(c, a, vec![])); out.extend(b); continue; }
                 if !a.is_empty() && !b.is_empty() && !brief(&a) && !brief(&b) && (!falls(&a) || !falls(&b)) && extent(&a).is_some() && extent(&b).is_some() {
                     let (c, a, b) = if before(&b, &a) { (not(&c), b, a) } else { (c, a, b) };
                     if falls(&a) { out.push(A::If(c, a, b)); } else { out.push(A::If(c, a, vec![])); out.extend(b); }
