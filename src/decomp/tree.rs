@@ -668,6 +668,8 @@ fn tidy(v: Vec<A>, fresh: &mut Seen) -> Vec<A> {
                 }
                 // the way out of a FOR may be a RETURN
                 let mut ends = vec![];
+                let mut around = None;
+                if std::env::var_os("DBG").is_some() { eprintln!("LOOP {head:?} {:?} {body:#?}", out.last()); }
                 if let (Head::Ever, Some(A::S(_, S::Set(t, _)))) = (&head, out.last()) {
                     let lone = |v: &[A]| v.len() == 1 && short(v) && !matches!(v[0], A::Next(_));
                     let steps = |v: &[A]| matches!(v.last(), Some(A::S(_, S::Set(q, _))) if q == t);
@@ -679,19 +681,38 @@ fn tidy(v: Vec<A>, fresh: &mut Seen) -> Vec<A> {
                         flat.extend(b);
                     }
                     if steps(&flat) { body = flat; }
-                    if count(&body, &A::Exit(id)) == 0 && steps(&body) {
+                    let kept = body.clone();
+                    if !steps(&body) { if let Some(b) = unroll(id, &steps, &body) { body = b; } }
+                    let mut turned = false;
+                    if steps(&body) {
                         let n = body.len();
                         let turn = |k: usize, seq: bool| -> Option<(Vec<A>, Vec<A>)> {
                             let Some(A::If(c, a, b)) = body.get(k) else { return None };
-                            if !b.is_empty() || falls(a) || count(a, &A::Next(id)) > 0 { return None; }
+                            if !b.is_empty() || falls(a) || count(a, &A::Next(id)) > 0 || count(a, &A::Exit(id)) > 0 { return None; }
                             let mut b2 = body.clone();
                             b2[k] = A::If(c.clone(), vec![A::Exit(id)], vec![]);
                             let h = for_loop(id, &Head::Ever, &b2, &out)?.0;
                             (seq || matches!(h, Head::For { .. })).then(|| (b2, a.clone()))
                         };
                         let found = turn(n.saturating_sub(2), false).or_else(|| turn(0, true)).or_else(|| turn(1, true));
-                        if let Some((b2, a)) = found { body = b2; ends = a; }
+                        if let Some((mut b2, a)) = found {
+                            // the other ways out go around it: the FINISHED part
+                            if count(&body, &A::Exit(id)) > 0 {
+                                fresh.label += 1;
+                                let m = fresh.label;
+                                let mut b3 = body.clone();
+                                swap(&mut b3, &A::Exit(id), &A::Goto(m), true);
+                                let k = (0..n).find(|&k| b2[k] != body[k]).unwrap();
+                                b3[k] = b2[k].clone();
+                                b2 = b3;
+                                around = Some(m);
+                            }
+                            body = b2;
+                            ends = a;
+                            turned = true;
+                        }
                     }
+                    if !turned && !steps(&kept) { body = kept; }
                 }
                 // `DO IF c THEN {...} ELSE {...; RETURN}; ENDLOOP`, whose last part comes after the loop in the code
                 if let (Head::Ever, [A::If(c, a, b)], 0) = (&head, &body[..], count(&body, &A::Exit(id))) {
@@ -717,6 +738,10 @@ fn tidy(v: Vec<A>, fresh: &mut Seen) -> Vec<A> {
                 }
                 let (head, body, init) = heading(id, head, body, &mut out);
                 if let Some(i) = init { out.truncate(i); }
+                if let Some(m) = around {
+                    out.push(A::Block(m, [vec![A::Loop(id, head, body)], ends].concat(), vec![]));
+                    continue;
+                }
                 out.push(A::Loop(id, head, body));
                 out.extend(ends);
                 if let Some(l) = after { out.push(A::Goto(l)); }
@@ -966,6 +991,20 @@ fn is_exit(v: &[A], id: usize) -> bool { v == [A::Exit(id)] }
 /// WHILE, UNTIL and FOR from a loop's first test and last assignment.
 /// Returns how much of `before` to keep when its last statement is the
 /// FOR's first value.
+/// A loop's body with the way on, which ends in a step, as its last part.
+fn unroll(id: usize, steps: &dyn Fn(&[A]) -> bool, v: &[A]) -> Option<Vec<A>> {
+    let v = if v.last() == Some(&A::Next(id)) { &v[..v.len() - 1] } else { v };
+    if steps(v) { return Some(v.to_vec()); }
+    let leaves = |v: &[A]| !v.is_empty() && !falls(v) && count(v, &A::Next(id)) == 0;
+    for k in (0..v.len()).rev() {
+        let A::If(c, a, b) = &v[k] else { continue };
+        let rest = &v[k + 1..];
+        let (c, u, r) = if rest.is_empty() && leaves(b) { (not(c), a, &b[..]) } else if rest.is_empty() && leaves(a) { (c.clone(), b, &a[..]) } else if b.is_empty() && !falls(a) && leaves(rest) { (not(c), a, rest) } else { return None };
+        let u = unroll(id, steps, u)?;
+        return Some([&v[..k], &[A::If(c, r.to_vec(), vec![])], &u[..]].concat());
+    }
+    None
+}
 fn heading(id: usize, head: Head, mut body: Vec<A>, before: &mut [A]) -> (Head, Vec<A>, Option<usize>) {
     if !matches!(head, Head::Ever | Head::While(_) | Head::Until(_)) { return (head, body, None); }
     if let Some((h, b)) = for_loop(id, &head, &body, before) { return (h, b, Some(before.len() - 1)); }
@@ -1064,7 +1103,19 @@ fn for_loop(id: usize, head: &Head, body: &[A], before: &[A]) -> Option<(Head, V
     // an early test, before the control variable has its value
     let mut first: Option<X> = match head { Head::Until(c) => Some(c.clone()), Head::While(c) => Some(not(c)), _ => None };
     if first.is_none() { if let Some(A::If(c, a, b)) = body.first() { if is_exit(a, id) && b.is_empty() && c.uses_tmp(*tid) > 0 { first = Some(c.clone()); body.remove(0); } } }
-    let var = match body.first() { Some(A::S(_, S::Set(v, s))) if s == t => { let v = v.clone(); body.remove(0); Some(v) } _ => None };
+    let (mut init, mut next) = (init.clone(), next);
+    let var = match body.first() {
+        Some(A::S(_, S::Set(v, s))) if s == t => { let v = v.clone(); body.remove(0); Some(v) }
+        // `FOR v ← a.next, v.next`, which fetch it in one place
+        Some(A::S(_, S::Set(v, s))) if first.is_none() && !s.acts() && s.uses_tmp(*tid) == 1 && matches!(&**v, E::Loc { .. }) && next == *v && !s.any(&mut |e| *e == **v) => {
+            let v = v.clone();
+            init = map_tmp(s, *tid, &init);
+            next = map_tmp(s, *tid, &next);
+            body.remove(0);
+            Some(v)
+        }
+        _ => None,
+    };
     // the value on the stack is the variable's
     if let Some(v) = &var { if !sets(&body, v) { let id = *tid; body = map(&body, &mut |e| map_tmp(e, id, v)); } }
     // a loop that only counts has no variable

@@ -359,7 +359,21 @@ pub fn reduce(p: &mut Proc) {
 }
 /// Temporaries that a loop's variable is set from as each turn begins.
 pub fn round(p: &Proc) -> Vec<u32> {
-    (0..p.b.len()).filter_map(|j| match p.b[j].s.first() { Some((_, S::Set(d, v))) => match (&**d, &**v) { (E::Loc { .. } | E::Tmp { .. }, E::Tmp { id, .. }) if loops_back(&p.b, j) => Some(*id), _ => None }, _ => None }).collect()
+    (0..p.b.len()).filter_map(|j| {
+        let Some((_, S::Set(d, v))) = p.b[j].s.first() else { return None };
+        let id = match (&**d, &**v) {
+            (E::Loc { .. } | E::Tmp { .. }, E::Tmp { id, .. }) => *id,
+            // `FOR v ← a.next, v.next`, which fetch it in one place
+            (E::Loc { lvl: 0, .. }, E::Mem { p: q, .. }) => {
+                let E::Tmp { id, .. } = &**q else { return None };
+                let sets: Vec<&X> = p.b.iter().flat_map(|b| &b.s).filter_map(|(_, s)| match s { S::Set(t, x) if t == q => Some(x), _ => None }).collect();
+                if sets.len() < 2 || !sets.contains(&d) { return None; }
+                *id
+            }
+            _ => return None,
+        };
+        loops_back(&p.b, j).then_some(id)
+    }).collect()
 }
 /// Join these temporaries, of loops that are no FOR, to their variables.
 pub fn settle(cx: &Cx, p: &mut Proc, these: &[u32]) -> bool {
