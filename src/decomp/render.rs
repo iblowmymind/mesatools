@@ -1167,7 +1167,7 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
     }
     pub fn fields_value(&self, t: Ty, st: &[(u32, u32, X)], base: u32) -> Option<String> {
         let s = self.s;
-        if let [(b, n, val)] = st { if *b == base && (*n == s.bits(t) || *n == s.words(t) * 16) { return Some(self.given(val, t)); } }
+        if let [(b, n, val)] = st { if *b == base && (*n == s.bits(t) || *n == s.words(t) * 16 || (s.bits(t)..=16).contains(n)) { return Some(self.given(val, t)); } }
         let u = s.under(t);
         if u != 0 && s.st.cons_tag(u) == tc::ARRAY { return self.construct(t, &|off, n| st.iter().find(|x| x.0 <= base + off * 16 && base + (off + n) * 16 <= x.0 + x.1).map(|w| Rc::new(sub_e(w.2.clone(), off + base / 16 - w.0 / 16, n)))); }
         if u == 0 || s.st.cons_tag(u) != tc::RECORD || s.is_string_body(t) || !s.enough(t) { return None; }

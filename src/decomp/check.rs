@@ -297,8 +297,8 @@ fn meaning(s: &Side, p: (usize, usize), slots: bool) -> Vec<String> {
     // jumps by how many instructions on they go
     for (k, t) in targets { let to = v.partition_point(|x| x.0 < t); v[k].1 += &format!(" {}", to as i64 - k as i64); }
     let mut v: Vec<String> = v.into_iter().map(|x| x.1).collect();
-    // the first global is only where the frame starts in a nested procedure's descriptor
-    let frame = format!("GA {}", s.globals.iter().find(|g| g.0 == 0).map_or("?0".into(), |g| format!("{}+0", g.2)));
+    // the address of word 1 is only the frame's, marked, in a procedure's descriptor
+    let frame = format!("GA {}", s.globals.iter().find(|g| g.0 <= 1 && 1 < g.0 + g.1.max(1)).map_or("?1".into(), |g| format!("{}+{}", g.2, 1 - g.0)));
     for k in 1..v.len() { if v[k].starts_with("LI or DESC") && v[k - 1] == frame { v[k - 1] = "GA frame".into(); } }
     // the words of the frame around it that a nested procedure uses
     if slots && v.first().is_some_and(|t| t.starts_with("LKB")) {
