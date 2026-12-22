@@ -986,7 +986,17 @@ impl<'c, 'a> Lifter<'c, 'a> {
                 else { let v = self.pop(1)?; self.put(p, (d >> 8) as u32, v, Some(*d as u8), false); }
             }
             "REC" => self.recover(if k == Some(2) { 2 } else { 1 })?,
-            "DIS" => { self.pop(if k == Some(2) { 2 } else { 1 })?; }
+            "DIS" => {
+                self.pop(if k == Some(2) { 2 } else { 1 })?;
+                // the low word of a long value
+                if k != Some(2) && self.sp > 0 && self.sp < self.st.len() {
+                    let (lo, hi) = (&self.st[self.sp - 1], &self.st[self.sp]);
+                    if lo.n == 2 && lo.k == 0 && hi.k == 1 && lo.e == hi.e && self.cx.sym.is_some_and(|s| { let t = self.cx.ty(&lo.e); t != 0 && s.tag(s.under(t)) == tc::LONG }) {
+                        let e = x(E::Inst { code: vec![0o244], args: vec![lo.e.clone()], n: 1 });
+                        self.st[self.sp - 1] = Slot { e, k: 0, n: 1 };
+                    }
+                }
+            }
             "EXCH" => { let b = self.pop(1)?; let a = self.pop(1)?; self.push(b); self.push(a); }
             "DEXCH" => { let b = self.pop(2)?; let a = self.pop(2)?; self.push(b); self.push(a); }
             "DUP" => { self.pop(1)?; let s = self.st[self.sp].clone(); self.sp += 1; if self.sp < self.st.len() { self.st[self.sp] = s; } else { self.st.push(s); } self.sp += 1; }

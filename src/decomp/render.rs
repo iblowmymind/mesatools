@@ -105,6 +105,16 @@ impl<'c, 'a> Ren<'c, 'a> {
         self.op(name, args, res, bytes)
     }
 
+    /// Inline's LowHalf or HighHalf, or one like it.
+    fn half(&self, low: bool) -> String {
+        let (name, field) = if low { ("LowHalf", "low") } else { ("HighHalf", "high") };
+        if let Some(id) = self.s.included("Inline", name) { return self.s.qualified(id); }
+        self.long_words();
+        self.cx.ops.borrow_mut().insert(name.into(), format!("PROCEDURE [u: LONG UNSPECIFIED] RETURNS [UNSPECIFIED] = INLINE {{RETURN[LOOPHOLE[u, LongWords].{field}]}}"));
+        name.into()
+    }
+    fn long_words(&self) -> String { self.type_op("LongWords", "RECORD [low, high: UNSPECIFIED]".into()) }
+
     // ------------------------------------------------------ values
 
     pub fn expr(&self, e: &E, want: Ty) -> String { self.at(e, want, ANY) }
@@ -197,7 +207,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 if let Some(p) = self.cx.place(e, want) { if let Some(t) = self.place_text(&p) { return v(t, PRIM, p.ty); } }
                 let w = x.words();
                 if w == 2 && *n == 1 {
-                    let f = if *off == 0 { self.inline("LowHalf", "u: LONG UNSPECIFIED", "UNSPECIFIED", &[&[0o244]]) } else { self.inline("HighHalf", "u: LONG UNSPECIFIED", "UNSPECIFIED", &[&[0o246], &[0o244]]) };
+                    let f = self.half(*off == 0);
                     return v(format!("{f}[{}]", self.loose(x, 2)), PRIM, T_UNSPEC);
                 }
                 if *n == 1 { return v(format!("LOOPHOLE[{}, {}][{off}]", self.expr(x, 0), raw_type(w)), PRIM, T_UNSPEC); }
@@ -669,7 +679,7 @@ impl<'c, 'a> Ren<'c, 'a> {
     }
     fn short_address(&self, e: &E, x: V) -> V {
         if !self.global(e) { return x; }
-        let f = self.inline("LowHalf", "u: LONG UNSPECIFIED", "UNSPECIFIED", &[&[0o244]]);
+        let f = self.half(true);
         v(format!("{f}[{}]", x.s), PRIM, T_UNSPEC)
     }
     /// Words of a frame in a module without symbols, as a variable or a part of one.
@@ -1301,6 +1311,11 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
                 0o105 => { let f = self.op("Fix", "REAL", "LONG INTEGER", &[&[0o370, 0o105]]); return fit(format!("{f}[{}]", real(0)), PRIM, 0); }
                 _ => {}
             }
+        }
+        if let ([0o244], [a]) = (code, args) {
+            if matches!(&**a, E::Call(_)) { return v(format!("LOOPHOLE[{}, {}].low", self.val(a, 0).s, self.long_words()), PRIM, T_UNSPEC); }
+            let f = self.op("LowWord", "LONG UNSPECIFIED", "UNSPECIFIED", &[code]);
+            return v(format!("{f}[{}]", self.loose(a, 2)), PRIM, T_UNSPEC);
         }
         let i = inst_name(code);
         let types: Vec<String> = args.iter().map(|a| raw_type(a.words())).collect();
