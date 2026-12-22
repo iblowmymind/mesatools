@@ -282,6 +282,11 @@ fn meaning(s: &Side, p: (usize, usize), slots: bool) -> Vec<String> {
             ("CATCH" | "RCFS" | "CAW" | "JIB" | "JIW", _) => put(base.to_string()),
             ("R" | "RL" | "RD" | "RDL" | "W" | "WL" | "WD" | "WDL" | "PS" | "PSL" | "PSD" | "PSDL", _) => put(format!("{base} {n}")),
             (_, "R" | "RL" | "RD" | "RDL" | "W" | "WL" | "WD" | "WDL" | "PS" | "PSL" | "PSD" | "PSDL") => put(format!("{f} {n}")),
+            // a constant of several words in the code
+            ("RC/L", _) if v.len() > 1 && v[v.len() - 1].1 == "ADD " => {
+                if let Some(&(a, wd)) = last.last() { if a + 2 == v.len() { v[a].1 = format!("CODE {:x}", lift::word(&s.code, wd as usize + n as usize).unwrap_or(0)); } }
+                put(format!("{} {}", i.name, n));
+            }
             _ => put(format!("{} {}", i.name, ops.iter().map(|b| format!("{b:x}")).collect::<Vec<_>>().join(" "))),
         }
         v.extend(new);

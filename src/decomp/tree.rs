@@ -522,6 +522,12 @@ fn tidy(v: Vec<A>, fresh: &mut usize) -> Vec<A> {
                 if !b.is_empty() && matches!(&*c, E::Bin { op: Op::Ne, .. }) && tests(&not(&c)).is_some() && b.len() == 1 && !matches!(a[0], A::If(..) | A::Select(..)) && false { out.push(A::If(not(&c), b, a)); continue; }
                 if a == b && !c.acts() { out.extend(a); continue; }
                 if let Some(s) = select(&c, &a, &b).or_else(|| select(&not(&c), &b, &a)) { out.push(s); continue; }
+                // several tests of one value on the stack
+                if let Some((v, ks)) = picks(&c) {
+                    if falls(&a) || b.is_empty() || short(&b) { out.push(A::Select(v, vec![(ks, a)], b)); } else { out.push(A::Select(v, vec![(ks, a)], vec![])); out.extend(b); }
+                    continue;
+                }
+                if let Some((v, ks)) = picks(&not(&c)) { out.push(A::Select(v, vec![(ks, b)], a)); continue; }
                 // `IF c THEN {...; EXIT}; rest`
                 let jump = |v: &[A]| v.iter().any(|a| matches!(a, A::Goto(_)));
                 if !b.is_empty() && matches!(a[..], [A::Goto(_)]) && falls(&b) { out.push(A::If(c, a, vec![])); out.extend(b); continue; }
@@ -572,6 +578,10 @@ fn tidy(v: Vec<A>, fresh: &mut usize) -> Vec<A> {
             A::Catch(k, b) => { let b = tidy(b, fresh); out.push(A::Catch(k, b)); }
             A::Enable(k, b) => { let b = tidy(b, fresh); out.push(A::Enable(k, b)); }
             A::Scope(k, b) => { let b = tidy(b, fresh); out.push(A::Scope(k, b)); }
+            A::Ret(pc, r) => {
+                if let [c] = &r[..] { if let Some((v, ks)) = picks(c) { let ret = |k| vec![A::Ret(pc, vec![x(E::K(k))])]; out.push(A::Select(v, vec![(ks, ret(1))], ret(0))); continue; } }
+                out.push(A::Ret(pc, r));
+            }
             a => out.push(a),
         }
     }
@@ -585,6 +595,11 @@ fn tidy(v: Vec<A>, fresh: &mut usize) -> Vec<A> {
     out
 }
 
+/// `x = 1 OR x = 2` that tests one value on the stack.
+pub fn picks(c: &X) -> Option<(X, Vec<X>)> {
+    fn again(c: &X) -> bool { if let E::OrIf(p, q) = &**c { again(p) || again(q) || kept(q) } else { false } }
+    if again(c) { tests(c) } else { None }
+}
 fn kept(c: &X) -> bool { match &**c { E::Bin { num: Num::Again, .. } => true, E::AndIf(p, _) | E::OrIf(p, _) => kept(p), _ => false } }
 
 /// `b ← x; a ← x` as `a ← b ← x`, where the code keeps x on the stack.

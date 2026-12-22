@@ -536,6 +536,10 @@ impl<'c, 'a> Ren<'c, 'a> {
         let mut l = vec![];
         list(e, and, &mut l);
         let p = if and { AND } else { OR };
+        if !and { if let Some((on, ks)) = super::tree::picks(&Rc::new(e.clone())) {
+            let k = self.val(&E::Case { on: Some(on), arms: vec![(ks, x(E::K(1)))], other: x(E::K(0)), n: 1 }, T_BOOL);
+            return fit(format!("({})", k.s), PRIM, T_BOOL);
+        } }
         let mut parts: Vec<V> = vec![];
         let mut i = 0;
         while i < l.len() {
