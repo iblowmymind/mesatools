@@ -112,6 +112,24 @@ fn catch_table(u: &Unit) -> (Vec<usize>, Vec<Enable>) {
 /// A catch phrase that could not be read is a failure of its procedure.
 type Phrases = BTreeMap<u32, Vec<A>>;
 
+/// Strings of the frames around that are chosen after the frame's address:
+/// `f[SELECT x FROM a => "one"L, ...]` in a catch phrase.
+fn far_strings(p: &mut Proc, outer: &[Strings]) {
+    if outer.iter().all(|l| l.is_empty()) { return; }
+    fn go(e: &X, outer: &[Strings]) -> X {
+        if let E::Bin { op: Op::Add, a, b, .. } = &**e {
+            if let (E::LA { lvl, wd, .. }, E::K(k)) | (E::K(k), E::LA { lvl, wd, .. }) = (&**a, &**b) {
+                if let Some(s) = (*lvl as usize).checked_sub(1).and_then(|l| outer.get(l)).and_then(|l| l.iter().find(|s| s.0 <= wd + *k as u32 && wd + (*k as u32) < s.0 + s.2)) { return x(E::Str { wd: s.1 + wd + *k as u32 - s.0, local: true }); }
+            }
+        }
+        x(e.map(&mut |k| go(k, outer)))
+    }
+    for b in p.b.iter_mut() {
+        for (_, s) in b.s.iter_mut() { *s = s.map(&mut |e| go(e, outer)); }
+        b.t = b.t.map(&mut |e| go(e, outer));
+    }
+}
+
 impl<'c, 'a> M<'c, 'a> {
     /// Lift a body and the catch phrases in it, inner ones first.  Returns
     /// its statements; jumps out of catch phrases to the levels around it
@@ -173,6 +191,7 @@ impl<'c, 'a> M<'c, 'a> {
         }
         super::opt::run(self.cx, &mut p)?;
         super::opt::reduce(&mut p);
+        far_strings(&mut p, outer);
         if let Kind::Catch(k) = kind { self.caught.borrow_mut().insert(k, p.clone()); }
         let extra = Extra { catches: phrases, enables: en.iter().map(|e| (e.catch, e.lo, e.hi)).collect(), spill: Default::default() };
         let mut t = tree::build(&p.b, &extra);

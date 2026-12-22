@@ -644,6 +644,16 @@ fn params(cx: &Cx, p: &mut Proc) {
     // a catch phrase's arguments come from the message
     if matches!(p.kind, Kind::Catch(_)) {
         for b in p.b.iter_mut() { b.s.retain(|(_, s)| !matches!(s, S::Set(d, v) if matches!(&**d, E::Tmp { .. }) && matches!(&**v, E::MsgPtr))); }
+        // whose words it copies to its frame first
+        let d = counts(p).1;
+        let from: Vec<(u32, X)> = p.b.iter().flat_map(|b| &b.s).filter_map(|(_, s)| match s { S::Set(t, v) => match (&**t, &**v) { (E::Tmp { id, .. }, E::Mem { p, .. }) if matches!(&**p, E::MsgPtr) && d.get(id) == Some(&1) => Some((*id, v.clone())), _ => None }, _ => None }).collect();
+        for (id, v) in from {
+            for b in p.b.iter_mut() {
+                b.s.retain(|(_, s)| !matches!(s, S::Set(t, _) if matches!(&**t, E::Tmp { id: i, .. } if *i == id)));
+                for (_, s) in b.s.iter_mut() { if s.uses(id) > 0 { *s = s.map(&mut |e| map_tmp(e, id, &v)); } }
+                b.t = b.t.map(&mut |e| map_tmp(e, id, &v));
+            }
+        }
     }
 }
 
@@ -1093,7 +1103,7 @@ fn pull(p: &mut Proc) -> bool {
         let id = *id;
         let total = u.get(&id).copied().unwrap_or(0);
         // not into a loop: that is its FOR
-        if loops_back(&p.b, j) { continue; }
+        if loop_head(&p.b, j) { continue; }
         if p.b.iter().any(|b| b.x.contains(&j)) { continue; }
         // other temporaries that every way in sets just before
         let run = |q: usize| -> Vec<u32> { p.b[q].s.iter().rev().map_while(|(_, s)| if let S::Set(t, _) = s { if let E::Tmp { id, .. } = &**t { Some(*id) } else { None } } else { None }).collect() };
@@ -1125,6 +1135,19 @@ fn loops_back(b: &[Block], j: usize) -> bool {
     let mut st = b[j].t.succs();
     while let Some(i) = st.pop() { if i == j { return true; } if seen[i] { continue; } seen[i] = true; st.extend(b[i].t.succs()); }
     false
+}
+/// Whether `j` is the head of a loop: some way into it only comes from it.
+fn loop_head(b: &[Block], j: usize) -> bool {
+    let mut seen = vec![false; b.len()];
+    if j != 0 {
+        seen[0] = true;
+        let mut st = vec![0];
+        while let Some(i) = st.pop() { for t in b[i].t.succs() { if t != j && !seen[t] { seen[t] = true; st.push(t); } } }
+        // (what a catch phrase goes to is reached in other ways)
+        for k in b.iter().flat_map(|b| b.x.iter().copied()) { if k != j && !seen[k] { seen[k] = true; st.push(k); while let Some(i) = st.pop() { for t in b[i].t.succs() { if t != j && !seen[t] { seen[t] = true; st.push(t); } } } } }
+    }
+    let live = reach(b);
+    b.iter().enumerate().any(|(q, b)| live[q] && !seen[q] && b.t.succs().contains(&j))
 }
 fn split_tmp(p: &mut Proc, at: &[usize], id: u32) {
     // the copies are used once each, right after their assignment: substitute
