@@ -46,7 +46,8 @@ struct M<'c, 'a> {
 pub fn module(u: &Unit) -> Output {
     let own;
     let st = match &u.syms { Some(s) => s, None => { own = super::nosym::table(u); &own } };
-    let s = Sym::new(st);
+    let mut s = Sym::new(st);
+    s.search = u.search.clone();
     let cx = Cx::new(u, u.syms.as_ref().map(|_| &s));
     let (catch_pcs, enables) = catch_table(u);
     let r = Ren::new(&cx, &s);
@@ -387,9 +388,11 @@ impl<'c, 'a> M<'c, 'a> {
         // a result's default is stored first
         let rs = self.r.results.borrow().clone();
         let mut k = 0;
-        for f in rs.iter().filter(|f| !s.default_text(f.sei).is_empty()) {
+        for f in rs.iter() {
+            let d0 = s.default_known(f.sei);
+            if d0.is_empty() { continue; }
             if let Some(A::S(_, S::Set(d, v))) = t.get(k) {
-                if matches!(&**d, E::Loc { v, lvl: 0, .. } if *v == f.sei) && Some(self.r.expr(v, f.ty).as_str()) == s.default_text(f.sei).strip_prefix(" ← ") { k += 1; }
+                if matches!(&**d, E::Loc { v, lvl: 0, .. } if *v == f.sei || s.id(*v) == f.name) && super::render::same_default(&self.r.expr(v, f.ty), &d0) { k += 1; }
             }
         }
         // (inside an ENABLE too)

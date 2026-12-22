@@ -89,6 +89,10 @@ enum Cmd {
         /// Only this module (by name)
         #[arg(short, long)]
         module: Option<String>,
+        /// Directory with the BCDs of the interfaces the module uses, for their defaults
+        /// (repeatable; the input's own directory is searched too)
+        #[arg(short = 'I', long)]
+        search: Vec<PathBuf>,
         /// Hidden: print the symbol table instead
         #[arg(long, hide = true)]
         dump_symbols: bool,
@@ -604,7 +608,7 @@ fn run(cmd: Cmd) -> Result<()> {
             }
             write_out(&output, &text)
         }
-        Cmd::Decompile { input, output, symbols, module, dump_symbols, archive_test } => {
+        Cmd::Decompile { input, output, symbols, module, mut search, dump_symbols, archive_test } => {
             if archive_test { print!("{}", decomp::check::run(&input)?); return Ok(()); }
             let mut syms = Vec::new();
             for s in &symbols { syms.push(read_symbols(s)?); }
@@ -623,7 +627,8 @@ fn run(cmd: Cmd) -> Result<()> {
                 }
             };
             let mut text = String::new();
-            for (_, u) in units { let u = u?;
+            search.extend(input.parent().map(|p| if p.as_os_str().is_empty() { PathBuf::from(".") } else { p.to_path_buf() }));
+            for (_, u) in units { let u = decomp::input::Unit { search: search.clone(), ..u? };
                 if dump_symbols { if let Some(s) = &u.syms { text += &mesac::log::debug::dump_symtab(s); } }
                 else { text += &decomp::emit::module(&u).text; }
             }

@@ -24,6 +24,11 @@ pub struct Sym<'a> {
     pub shares: RefCell<BTreeSet<String>>,
     /// Names declared in the module's outer block, which hide nothing else.
     globals: BTreeMap<String, SEIndex>,
+    /// Where interfaces' BCDs may be, and those looked up.
+    pub search: Vec<std::path::PathBuf>,
+    others: RefCell<BTreeMap<MDIndex, Option<std::rc::Rc<SymTab>>>>,
+    /// For an interface's own symbols: what the module that uses it calls it.
+    home: Option<String>,
 }
 
 /// One id of a context that has storage.
@@ -32,7 +37,7 @@ pub struct Field { pub sei: SEIndex, pub name: String, pub bit: u32, pub bits: u
 
 impl<'a> Sym<'a> {
     pub fn new(st: &'a SymTab) -> Sym<'a> {
-        let mut s = Sym { st, alias: BTreeMap::new(), import_names: BTreeMap::new(), used: Default::default(), shares: Default::default(), globals: BTreeMap::new(), long_string: 0 };
+        let mut s = Sym { st, alias: BTreeMap::new(), import_names: BTreeMap::new(), used: Default::default(), shares: Default::default(), globals: BTreeMap::new(), long_string: 0, search: vec![], others: Default::default(), home: None };
         if st.header.len() > sth::IMPORT_CTX as usize {
             for id in s.ids(sth_directory_ctx(&st.header)) {
                 let u = s.under(st.id_type(id));
@@ -342,7 +347,7 @@ impl<'a> Sym<'a> {
                 let m = self.module_name(self.st.ctx_module(self.st.ctx_include_link(c)));
                 self.import_names.get(&c).cloned().unwrap_or(m)
             }
-            _ => return n,
+            _ => match &self.home { Some(h) if c == self.outer_ctx() => h.clone(), _ => return n },
         };
         if !self.st.id_public(sei) { self.shares.borrow_mut().insert(q.clone()); }
         format!("{q}.{n}")
@@ -585,6 +590,30 @@ impl<'a> Sym<'a> {
     // -------------------------------------------------- defaults and constants
 
     /// ` ← NIL` after an id's type, if it has a default.
+    /// What `f` finds in the interface that an included id is from.
+    fn abroad<T>(&self, s: SEIndex, f: impl Fn(&Sym, SEIndex) -> T) -> Option<T> {
+        let c = self.st.id_ctx(s);
+        if self.search.is_empty() || !self.ctx_ok(c) || self.st.ctx_tag(c) != ctx_tag::INCLUDED { return None; }
+        let m = self.st.ctx_module(c);
+        let o = self.others.borrow_mut().entry(m).or_insert_with(|| super::input::interface(&self.search, &self.st.ht_name(self.st.md_file_id(m)), { let w = self.st.md_stamp(m).to_words(); crate::bcd::Stamp([w[0], w[1], w[2]]) }).map(std::rc::Rc::new)).clone()?;
+        let mut t = Sym::new(&o);
+        t.home = Some(self.module_name(m));
+        let n = self.id(s);
+        let i = t.ids(self.st.ctx_map(c)).into_iter().find(|&i| t.id(i) == n)?;
+        Some(f(&t, i))
+    }
+    /// The default of a field, parameter or result, also when only the
+    /// interface that declares it tells.
+    pub fn default_known(&self, s: SEIndex) -> String {
+        let d = self.default_text(s);
+        if d.is_empty() { self.abroad(s, |t, i| t.default_text(i)).unwrap_or_default() } else { d }
+    }
+    /// The same for the default of a type.
+    pub fn type_default_known(&self, s: SEIndex) -> String {
+        if self.st.se_is_cons(s) { return String::new(); }
+        let d = self.type_default_text(s);
+        if d.is_empty() { self.abroad(s, |t, i| t.type_default_text(i)).unwrap_or_default() } else { d }
+    }
     pub fn default_text(&self, s: SEIndex) -> String {
         if !self.st.id_extended(s) || self.st.id_constant(s) { return String::new(); }
         let (k, t) = self.st.find_extension(s);

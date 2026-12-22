@@ -85,6 +85,7 @@ fn one(index: &Index, path: &Path, work: &Path, show: bool) -> Report {
     if !missing.is_empty() { let _ = std::fs::remove_dir_all(work); return r; }
     let Ok(b) = Bcd::parse(&to_words(&bytes)) else { return r };
     let Some((_, Ok(u))) = input::from_bcd(&b, &path.display().to_string(), &[], None).into_iter().next() else { return r };
+    let u = input::Unit { search: vec![work.to_path_buf()], ..u };
     r.t.modules = 1;
     let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| emit::module(&u))) { Ok(o) => o, Err(p) => { r.lines.push(format!("PANIC decompiling: {}", harness::panic_text(&*p))); r.t.procs = theirs.procs.len(); return r; } };
     if let Some(d) = std::env::var_os("DECOMP_KEEP") { let _ = std::fs::write(Path::new(&d).join(format!("{name}.mesa")), &out.text); }
@@ -112,7 +113,6 @@ fn one(index: &Index, path: &Path, work: &Path, show: bool) -> Report {
         let _ = tx.send(c);
     });
     let Ok(c) = rx.recv_timeout(std::time::Duration::from_secs(120)) else { r.lines.push("PANIC compiling: no end after two minutes".into()); let _ = std::fs::remove_dir_all(work); return r };
-    let _ = std::fs::remove_dir_all(work);
     let obj = match c {
         Ok(Ok(o)) => match o.object { Some(b) => b, None => {
             let l: Vec<&str> = o.log.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -126,8 +126,9 @@ fn one(index: &Index, path: &Path, work: &Path, show: bool) -> Report {
     r.t.compiled = 1;
     let Some(ours) = side(&obj) else { r.lines.push("our object is unreadable".into()); return r };
     // what our object decompiles to: the same statements and jumps, or not
-    let twice = Bcd::parse(&to_words(&obj)).ok().and_then(|b| input::from_bcd(&b, "", &[], None).into_iter().next()).and_then(|u| u.1.ok())
+    let twice = Bcd::parse(&to_words(&obj)).ok().and_then(|b| input::from_bcd(&b, "", &[], None).into_iter().next()).and_then(|u| u.1.ok()).map(|u| input::Unit { search: vec![work.to_path_buf()], ..u })
         .and_then(|u| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| emit::module(&u))).ok());
+    let _ = std::fs::remove_dir_all(work);
     if let (Some(d), Some(t)) = (std::env::var_os("DECOMP_KEEP"), &twice) { let _ = std::fs::write(Path::new(&d).join(format!("{name}.again")), &t.text); let _ = std::fs::write(Path::new(&d).join(format!("{name}.bcd")), &obj); }
     let failed: Vec<&String> = out.failed.iter().map(|f| &f.0).collect();
     for (p, &at) in &theirs.procs {
@@ -244,7 +245,7 @@ fn meaning(s: &Side, p: (usize, usize), slots: bool) -> Vec<String> {
         let mut put = |t: String| new.push((pc, t));
         let global = |n: u32| s.globals.iter().find(|g| g.0 <= n && n < g.0 + g.1.max(1)).map_or(format!("?{n}"), |g| format!("{}+{}", g.2, n - g.0));
         let link = |n: u32| s.links.get(&n).cloned().unwrap_or_else(|| format!("?{n}"));
-        if let Some(c) = lift::konst(&i) { last.push((first, c as u32)); v.push((pc, format!("LI {c:x}"))); pc += len; continue; }
+        if let Some(c) = lift::konst(&i) { last.push((first, c as u32)); v.push((pc, match s.entries.get(&(c as usize)) { Some(e) if c > 255 => format!("LI or DESC {e}"), _ => format!("LI {c:x}") })); pc += len; continue; }
         if let Some(t) = lift::jump_target(&i) {
             targets.push((first + usize::from(matches!(base, "JEP" | "JNEP" | "JEBB" | "JNEBB")), t));
             match base {

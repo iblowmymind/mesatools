@@ -538,6 +538,18 @@ impl<'c, 'a> Ren<'c, 'a> {
         Some(fit(format!("{} IN [{}..{}{}", paren(&x, REL + 1), self.expr(lo, t), self.expr(hi, t), if *o2 == Op::Le { "]" } else { ")" }), REL, T_BOOL))
     }
 
+    /// Whether a two word number is signed, if its text says.
+    fn long_sign(&self, e: &X) -> Option<bool> {
+        match &**e {
+            E::KK(_) => None,
+            E::Lint(a) => if self.s.is_nat(self.cx.ty(a)) { None } else { Some(true) },
+            _ if is_uint(e).is_some() => is_uint(e).filter(|a| !matches!(&***a, E::K(_)) && !self.s.is_nat(self.cx.ty(a))).map(|_| false),
+            E::Bin { op: Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod, a, b, .. } => self.long_sign(a).or_else(|| self.long_sign(b)),
+            E::Neg(_) => Some(true),
+            _ => { let t = self.cx.ty(e); (t != 0 && self.s.is_num(t) && !self.s.is_unspec(t)).then(|| self.s.is_signed(t)) }
+        }
+    }
+
     fn relation(&self, op: Op, num: Num, w: u32, a: &X, b: &X) -> V {
         let s = self.s;
         let sign = match op { Op::Eq => "=", Op::Ne => "#", Op::Lt => "<", Op::Ge => ">=", Op::Gt => ">", _ => "<=" };
@@ -548,7 +560,19 @@ impl<'c, 'a> Ren<'c, 'a> {
         }
         if w == 2 && (s.is_num(ta) || s.is_num(tb) || ta == 0 && tb == 0) {
             let ptr = |e: &X| matches!(&**e, E::Lp(_) | E::Str { .. } | E::PDesc(_) | E::Link(_) | E::SDesc(_));
-            if !ptr(a) && !ptr(b) { let (x, y) = (self.long(a, REL + 1), self.long(b, REL + 1)); return fit(format!("{x} {sign} {y}"), REL, T_BOOL); }
+            if !ptr(a) && !ptr(b) {
+                let (mut x, mut y) = (self.long(a, REL + 1), self.long(b, REL + 1));
+                if !matches!(op, Op::Eq | Op::Ne) && matches!(num, Num::Signed | Num::Unsigned) {
+                    // which of the two orders it is, the types say
+                    let g = num == Num::Signed;
+                    let (p, q) = (self.long_sign(a), self.long_sign(b));
+                    let t = if g { "LONG INTEGER" } else { "LONG CARDINAL" };
+                    let seen = |x: &str| format!("LOOPHOLE[{}, {t}]", x);
+                    if p == Some(!g) || p.is_none() && q != Some(g) && g { x = seen(&self.expr(a, 0)); }
+                    if q == Some(!g) { y = seen(&self.expr(b, 0)); }
+                }
+                return fit(format!("{x} {sign} {y}"), REL, T_BOOL);
+            }
         }
         if matches!(op, Op::Eq | Op::Ne) {
             if ta == 0 { ta = tb; }
@@ -1059,7 +1083,7 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
                 continue;
             }
             let part: Vec<(u32, u32, X)> = st.iter().filter(|x| x.0 >= lo && x.0 + x.1 <= hi).cloned().collect();
-            if part.is_empty() { if s.default_text(f.sei).is_empty() && s.type_default_text(f.ty).is_empty() && !f.name.is_empty() { out.push(format!("{}: NULL", f.name)); } continue; }
+            if part.is_empty() { if s.default_known(f.sei).is_empty() && s.type_default_known(f.ty).is_empty() && !f.name.is_empty() { out.push(format!("{}: NULL", f.name)); } continue; }
             used += part.len();
             if [T_LOCK, T_CONDITION].iter().any(|&t| s.under(f.ty) == s.under(t)) && part.iter().all(|p| matches!(&*p.2, E::K(_) | E::KK(_))) { continue; }
             let val = self.fields_value(f.ty, &part, lo)?;
@@ -1087,8 +1111,8 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
         // arguments that have their defaults
         while let Some(l) = out.last() {
             let Some(f) = fs.get(out.len() - 1) else { break };
-            let d = s.default_text(f.sei);
-            if fs.len() == args.len() && !d.is_empty() && d.strip_prefix(" ← ") == Some(l.as_str()) { out.pop(); } else { break; }
+            let d = s.default_known(f.sei);
+            if fs.len() == args.len() && !d.is_empty() && same_default(l, &d) { out.pop(); } else { break; }
         }
         // names make short lists of constants readable
         if out.len() == fs.len() || !fs.is_empty() {
@@ -1426,7 +1450,7 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
                     let all = cat_e(r.clone());
                     let n = all.words();
                     let all = Rc::new(all);
-                    rs.iter().all(|f| { let w = self.s.words(f.ty); let k = at; at += w; at <= n && matches!(sub_e(all.clone(), k, w), E::Loc { v, n: m, .. } if v == f.sei && m == w) }) && at == n
+                    rs.iter().all(|f| { let w = self.s.words(f.ty); let k = at; at += w; at <= n && matches!(sub_e(all.clone(), k, w), E::Loc { v, lvl: 0, n: m, .. } if (v == f.sei || v != 0 && self.s.id(v) == f.name) && m == w) }) && at == n
                 };
                 if r.is_empty() && rs.is_empty() || same { return if last { vec![] } else { one("RETURN".into()) }; }
                 let t: Vec<String> = if self.cx.sym.is_none() { r.iter().map(|x| self.expr(x, 0)).collect() } else if rs.len() == r.len() { r.iter().zip(rs.iter()).map(|(x, f)| self.given(x, f.ty)).collect() } else {
@@ -1553,8 +1577,8 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
         let u = s.under(t);
         if (u == s.under(T_CONDITION) || u == s.under(T_LOCK)) && matches!(&**x, E::K(_) | E::KK(_)) { return Some(true); }
         if !s.st.se_is_cons(t) {
-            let d = s.type_default_text(t);
-            if !d.is_empty() && !d.contains('|') && d.strip_prefix(" ← ") == Some(&self.expr(x, t)) { return Some(true); }
+            let d = s.type_default_known(t);
+            if !d.is_empty() && !d.contains('|') && same_default(&self.expr(x, t), &d) { return Some(true); }
         }
         Some(false)
     }
@@ -1824,6 +1848,15 @@ fn sig_test(c: &X) -> Option<Vec<X>> {
 pub fn var_type(s: &Sym, id: SEIndex) -> Ty { let t = s.st.id_type(id); if s.st.id_link_space(id) { if let Some((r, _)) = s.referent(t) { return r; } } t }
 
 /// A word with a zero above it.
+/// Whether `text` is what the default ` ← x` gives.
+pub fn same_default(text: &str, d: &str) -> bool {
+    let Some(d) = d.strip_prefix(" ← ") else { return false };
+    if text == d { return true; }
+    // the interface may qualify names in its own way
+    let plain = |t: &str| { let mut o = String::new(); for w in t.split_inclusive(|c: char| !c.is_alphanumeric()) { if w.ends_with('.') && w.starts_with(|c: char| c.is_alphabetic()) { continue; } o += w; } o };
+    plain(text) == plain(d)
+}
+
 fn is_uint(e: &E) -> Option<&X> { match e { E::Cat(v) if v.len() == 2 && v[0].words() == 1 && matches!(&*v[1], E::K(0)) => Some(&v[0]), _ => None } }
 
 /// UNTIL c, or WHILE when that reads better.

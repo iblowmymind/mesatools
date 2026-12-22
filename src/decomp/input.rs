@@ -3,7 +3,7 @@
 //! `disassemble` wrote.
 
 use crate::asm;
-use crate::bcd::{Bcd, Module, FT_NULL, FT_SELF};
+use crate::bcd::{Bcd, Stamp, Module, FT_NULL, FT_SELF};
 use crate::disasm::{module_code, SymSource};
 use crate::info::link_name;
 use crate::mesac::copier::symtab_from_segment;
@@ -57,6 +57,8 @@ pub struct Unit {
     pub source_file: String,
     /// `@` of a global variable is a LONG POINTER (compiled without /o).
     pub long_globals: bool,
+    /// Directories that may have the interfaces' BCDs.
+    pub search: Vec<std::path::PathBuf>,
 }
 
 impl Unit {
@@ -126,6 +128,20 @@ fn symbols_by_name(name: &str, syms: &[SymSource]) -> Option<(SymTab, String)> {
 fn base_name(p: &str) -> String { p.rsplit(['/', '\\']).next().unwrap_or(p).to_string() }
 
 /// Read a symbol segment, if it is one and its tables hold together.
+/// The symbols of the interface in `file`, if it is one of `dirs` in the
+/// version that `stamp` says.
+pub fn interface(dirs: &[std::path::PathBuf], file: &str, stamp: Stamp) -> Option<SymTab> {
+    let file = file.rsplit(['>', '/']).next()?.split('.').next()?.to_string();
+    dirs.iter().find_map(|d| {
+        let exact = d.join(format!("{file}.bcd"));
+        let path = if exact.exists() { exact } else { std::fs::read_dir(d).ok()?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("bcd")) && p.file_stem().is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case(&file)))? };
+        let b = Bcd::parse(&to_words(&std::fs::read(path).ok()?)).ok()?;
+        if b.version() != stamp { return None; }
+        let m = b.modules().into_iter().next()?;
+        symbols_for(&b, &m, &[]).map(|s| s.0)
+    })
+}
+
 fn open(seg: &[u16]) -> Option<SymTab> {
     if !KNOWN_VERSIONS.contains(seg.first()?) { return None; }
     SymbolTable::parse(seg).ok()?;
@@ -169,6 +185,7 @@ fn module_unit(b: &Bcd, m: &Module, file: &str, syms: &[SymSource]) -> Result<Un
         source: base_name(file),
         source_file,
         long_globals: m.flags & 0x0008 != 0,
+        search: vec![],
     })
 }
 
@@ -215,6 +232,7 @@ pub fn from_listing(text: &str, file: &str, syms: &[SymSource], want: Option<&st
             source: base_name(file),
             source_file: String::new(),
             long_globals: false,
+            search: vec![],
         })));
     }
     Ok(v)
