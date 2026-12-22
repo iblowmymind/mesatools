@@ -535,15 +535,24 @@ fn tidy(v: Vec<A>, fresh: &mut Seen) -> Vec<A> {
         match a {
             A::Block(l, mut body, h) => {
                 // the first value of a FOR goes with it
-                fn to_loop(v: &[A]) -> bool { match v.first() { Some(A::Loop(_, Head::Ever, _)) => true, Some(A::Block(_, b, _)) => to_loop(b), _ => false } }
-                if matches!(out.last(), Some(A::S(_, S::Set(t, _))) if matches!(&**t, E::Tmp { .. })) && to_loop(&body) { body.insert(0, out.pop().unwrap()); }
+                // (a variable's too, when the loop steps it)
+                fn stepped(v: &[A], t: &X) -> bool {
+                    let on = |c: &X| matches!(&**c, E::Bin { a, .. } if a == t);
+                    match v.first() {
+                        Some(A::Loop(_, h, b)) if matches!(&**t, E::Loc { lvl: 0, n: 1, v: 1.., .. }) => match h { Head::Ever => matches!(b.first(), Some(A::If(c, ..)) if on(c)), Head::While(c) | Head::Until(c) => on(c), _ => false },
+                        Some(A::Loop(_, Head::Ever, _)) => matches!(&**t, E::Tmp { .. }),
+                        Some(A::Block(_, b, _)) => stepped(b, t),
+                        _ => false,
+                    }
+                }
+                if matches!(out.last(), Some(A::S(_, S::Set(t, _))) if stepped(&body, t)) { body.insert(0, out.pop().unwrap()); }
                 let mut body = tidy(body, fresh);
                 let h = tidy(h, fresh);
                 let w = A::Goto(l);
                 // what comes first needs no label
                 let mut k = body.iter().take_while(|a| matches!(a, A::S(..))).count();
                 // but the first value of a FOR stays with it
-                if k > 0 && matches!(body[k - 1], A::S(_, S::Set(ref t, _)) if matches!(&**t, E::Tmp { .. })) && body.get(k).is_some_and(|a| to_loop(std::slice::from_ref(a))) { k -= 1; }
+                if k > 0 && matches!(body[k - 1], A::S(_, S::Set(ref t, _)) if body.get(k).is_some_and(|a| stepped(std::slice::from_ref(a), t))) { k -= 1; }
                 out.extend(body.drain(..k));
                 let total = count(&body, &w);
                 if total == 0 { out.extend(body); continue; }
@@ -942,6 +951,24 @@ fn for_loop(id: usize, head: &Head, body: &[A], before: &[A]) -> Option<(Head, V
                 return Some((Head::For { v: t.clone(), a: init.clone(), b: hi.clone(), closed: true, down, cond: None }, mid.to_vec()));
             }
         } }
+    }
+    // `v ← n; WHILE v > a DO v ← v - 1; ... ENDLOOP`: from the end down
+    if let E::Loc { lvl: 0, n: 1, v: 1.., .. } | E::Tmp { n: 1, .. } = &**t {
+        let (c, k) = match (head, body.first()) {
+            (Head::Until(c), _) => (Some(c.clone()), 0),
+            (Head::While(c), _) => (Some(not(c)), 0),
+            (Head::Ever, Some(A::If(c, a, b))) if is_exit(a, id) && b.is_empty() => (Some(c.clone()), 1),
+            _ => (None, 0),
+        };
+        if let (Some(c), Some(A::S(_, S::Set(v, next)))) = (c, body.get(k)) {
+            if let (E::Bin { op: Op::Le, a, b: lo, .. }, true) = (&*c, v == t && step(next) == Some((t.clone(), true))) {
+                let mut rest = body[k + 1..].to_vec();
+                if a == t && !sets(&rest, t) && !lo.any(&mut |e| *e == **t) {
+                    let cond = until_first(&mut rest, id);
+                    return Some((Head::For { v: t.clone(), a: init.clone(), b: lo.clone(), closed: false, down: true, cond }, rest));
+                }
+            }
+        }
     }
     let E::Tmp { id: tid, .. } = &**t else { return None };
     let mut body = body.to_vec();
