@@ -905,6 +905,17 @@ fn zones(cx: &Cx, p: &mut Proc) -> bool {
                         b.s.drain(k + 1..k + 3);
                         ch = true;
                     }
+                    // the same for a length that isn't a constant
+                    else if c.to == Callee::Sys(SYS_NEW) && c.args.len() == 2 && word(2, 0) == Some(0) && b.s.get(k + 1).is_some_and(|s| matches!(&s.1, S::Set(q, v) if !v.acts() && string_room(&c.args[1], v) && matches!(&**q, E::Mem { p, off: 1, n: 1 } if p == t))) {
+                        let mut c = (**c).clone();
+                        let S::Set(_, m) = &b.s[k + 1].1 else { unreachable!() };
+                        let at = |off, v: X| x(E::Set(x(E::Mem { p: x(E::MsgPtr), off, n: 1 }), v));
+                        c.args[1] = x(E::K(2));
+                        c.args.extend([at(1, m.clone()), at(0, x(E::K(0)))]);
+                        b.s[k].1 = S::Set(t.clone(), x(E::Call(c.into())));
+                        b.s.drain(k + 1..k + 3);
+                        ch = true;
+                    }
                     // p ← NEW[ARRAY ...]; p^ ← [a, b]: every word, one by one
                     else if let (Callee::Sys(SYS_NEW), 2, E::K(w @ 2..=8), true) = (&c.to, c.args.len(), c.args.get(1).map_or(&E::MsgPtr, |a| &**a), cx.sym.is_none_or(|s| s.referent(cx.ty(t)).is_none_or(|r| s.is_unspec(r.0)))) {
                         let mut seen = 0u32;
@@ -960,6 +971,13 @@ fn zones(cx: &Cx, p: &mut Proc) -> bool {
         }
     }
     ch
+}
+/// Whether `e` is the words of a string's body for `n` characters.
+fn string_room(e: &X, n: &X) -> bool {
+    let E::Bin { op: Op::Add, a, b, .. } = &**e else { return false };
+    let E::Bin { op: half, a: h, b: by, .. } = &**a else { return false };
+    let E::Bin { op: Op::Add, a: m, b: one, .. } = &**h else { return false };
+    matches!((&**b, &**one), (E::K(2), E::K(1))) && matches!((half, &**by), (Op::Div, E::K(2)) | (Op::Shift, E::K(0xFFFF))) && m == n
 }
 /// Whether pointer type `t` is to one variant of a record, whose tag is the
 /// `size` bits at `at`, with the value `v`.
