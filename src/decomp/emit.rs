@@ -391,7 +391,7 @@ impl<'c, 'a> M<'c, 'a> {
         let mut k = 0;
         for f in rs.iter() {
             let d0 = s.default_known(f.sei);
-            while let Some(A::S(_, S::Set(d, v))) = t.get(k) { if d0.is_empty() && matches!(&**d, E::Loc { v, lvl: 0, .. } if *v == f.sei || s.id(*v) == f.name) && self.r.by_type(d, v) { k += 1; } else { break; } }
+            while let Some(A::S(_, S::Set(d, v))) = t.get(k) { if d0.is_empty() && super::render::var_of(d).is_some_and(|v| v == f.sei || s.id(v) == f.name) && self.r.by_type(d, v) { k += 1; } else { break; } }
             if d0.is_empty() { continue; }
             if let Some(A::S(_, S::Set(d, v))) = t.get(k) {
                 if matches!(&**d, E::Loc { v, lvl: 0, .. } if *v == f.sei || s.id(*v) == f.name) && super::render::same_default(&self.r.expr(v, f.ty), &d0) { k += 1; }

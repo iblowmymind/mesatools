@@ -1593,7 +1593,7 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
             }
             let whole = if let E::Mem { p, off: 0, n } = &**d { if let E::LA { lvl: 0, wd, v } = &**p { x_loc(*wd, *n, *v) } else { None } } else { None };
             let d = whole.as_ref().unwrap_or(d);
-            if let E::Loc { v, .. } = &**d { if let Some(i) = fs.iter().position(|f| f.sei == *v) { if i + 1 >= next && self.by_type(d, x) { init.entry(*v).or_default(); next = i + 1; k += 1; continue; } } }
+            if let Some(v) = var_of(d) { if let Some(i) = fs.iter().position(|f| f.sei == v) { if i + 1 >= next && self.by_type(d, x) { init.entry(v).or_default(); next = i + 1; k += 1; continue; } } }
             let id = match &**d { E::Loc { lvl: 0, v, .. } if *v != 0 => *v, E::Glo { .. } => match self.cx.place(d, 0) { Some(Place { root: Root::Var(id), sel, .. }) if sel.is_empty() => id, _ => break }, _ => break };
             let Some(i) = fs.iter().position(|f| f.sei == id) else { break };
             if i < next || d.words() != s.words(fs[i].ty) { break; }
@@ -1647,7 +1647,7 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
         let (mut init, k, with) = self.first_values(fs, &b);
         init.extend(rooms);
         let mut out: Vec<String> = vec![];
-        let list: Vec<(bool, (String, String))> = fs.iter().map(|f| (with.contains(&f.sei), (self.id(f.sei), format!("{}{}", s.type_text(f.ty), init.get(&f.sei).cloned().unwrap_or_default())))).collect();
+        let list: Vec<(bool, (String, String))> = fs.iter().map(|f| (with.contains(&f.sei), (self.id(f.sei), format!("{}{}", s.type_text(f.ty), init.get(&f.sei).cloned().unwrap_or_else(|| if self.not_set(f.ty) { " ← NULL".into() } else { String::new() }))))).collect();
         let mut run: Vec<(String, String)> = vec![];
         for (with, x) in list {
             if with { if let Some((names, _)) = out.last_mut().and_then(|l| l.split_once(": ")) { let l = format!("{names}, {}: {}", x.0, x.1); out.pop(); out.push(l); continue; } }
@@ -1659,27 +1659,37 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
     /// all of them, getting the defaults.
     pub fn by_type(&self, d: &X, v: &X) -> bool {
         let s = self.s;
-        let E::Loc { lvl: 0, wd, n, v: id } = &**d else { return false };
-        if *id == 0 { return false; }
+        let whole = |e: &X| match &**e { E::Loc { lvl: 0, wd, n, v } if *v != 0 => Some((*wd, *n, *v)), E::Mem { p, off, n } => match &**p { E::LA { lvl: 0, wd, v } if *v != 0 => Some((wd + *off as u32, *n, *v)), _ => None }, _ => None };
+        let (word, bits) = if let E::Bits { e, pos, size } = &**d { (whole(e), Some((*pos, *size))) } else { (whole(d), None) };
+        let Some((wd, n, id)) = &word else { return false };
         let at = crate::mesac::symops::BitAddress::from_unspec(s.st.id_value(*id)).wd;
         if *wd < at { return false; }
-        let (mut off, mut ty) = ((*wd - at) * 16, s.st.id_type(*id));
+        let (mut off, mut ty) = ((*wd - at) * 16 + bits.map_or(0, |b| b.0), s.st.id_type(*id));
+        let size = bits.map_or(n * 16, |b| b.1);
         loop {
             let u = s.under(ty);
             if u == 0 || s.tag(ty) != tc::RECORD { return false; }
             let fs = s.fields(ty);
-            if off == 0 && *n == s.words(ty) && !fs.is_empty() {
+            if off == 0 && size == s.words(ty) * 16 && !fs.is_empty() {
                 let ds: Vec<String> = fs.iter().map(|f| s.default_known(f.sei)).collect();
                 if ds.iter().all(|d| !d.is_empty()) {
                     let t = format!(" ← [{}]", ds.iter().map(|d| d.trim_start_matches(" ← ")).collect::<Vec<_>>().join(", "));
                     if same_default(&self.expr(v, ty), &t) { return true; }
                 }
             }
-            let Some(f) = fs.iter().find(|f| f.bit <= off && off + n * 16 <= f.bit + f.bits) else { return false };
-            if f.bit == off && f.bits == n * 16 { let d = s.default_known(f.sei); if !d.is_empty() { return same_default(&self.expr(v, f.ty), &d); } }
+            let Some(f) = fs.iter().find(|f| f.bit <= off && off + size <= f.bit + f.bits) else { return false };
+            if f.bit == off && f.bits == size { let d = s.default_known(f.sei); if !d.is_empty() { return same_default(&self.expr(v, f.ty), &d); } }
             off -= f.bit;
             ty = f.ty;
         }
+    }
+    /// Whether a variable of this type, with no first value in the code, has to
+    /// say so: its fields have defaults, or may have none.
+    fn not_set(&self, t: Ty) -> bool {
+        let s = self.s;
+        if s.tag(t) != tc::RECORD { return false; }
+        let d: Vec<String> = s.fields(t).iter().map(|f| s.default_known(f.sei)).filter(|d| !d.is_empty()).collect();
+        !d.is_empty() && d.iter().all(|d| d.split(" | ").any(|x| x.trim_start_matches(" ← ") == "NULL")) && d.iter().any(|d| d != " ← NULL")
     }
     /// A first value: Some(true) when the type gives it by itself.
     fn implied(&self, t: Ty, x: &X) -> Option<bool> {
@@ -1993,6 +2003,8 @@ pub fn var_type(s: &Sym, id: SEIndex) -> Ty { let t = s.st.id_type(id); if s.st.
 /// Whether `text` is what the default ` ← x` gives.
 pub fn same_default(text: &str, d: &str) -> bool {
     let Some(d) = d.strip_prefix(" ← ") else { return false };
+    // `0 | NULL`: what else it may be
+    let d = d.split(" | ").next().unwrap_or(d);
     if text == d { return true; }
     // the interface may qualify names in its own way
     let plain = |t: &str| { let mut o = String::new(); for w in t.split_inclusive(|c: char| !c.is_alphanumeric()) { if w.ends_with('.') && w.starts_with(|c: char| c.is_alphabetic()) { continue; } o += w; } o };
@@ -2025,6 +2037,10 @@ fn at_hand(e: &X) -> bool {
     }
 }
 fn s_unspec(s: &Sym, t: Ty) -> bool { t != 0 && s.is_unspec(t) }
+/// The variable of this frame that a destination is, or is in.
+pub fn var_of(d: &X) -> Option<SEIndex> {
+    match &**d { E::Loc { lvl: 0, v, .. } if *v != 0 => Some(*v), E::Bits { e, .. } => var_of(e), E::Mem { p, .. } => if let E::LA { lvl: 0, v: v @ 1.., .. } = &**p { Some(*v) } else { None }, _ => None }
+}
 fn num_text(k: u16) -> String { num(k) }
 
 fn has_word(l: &str, w: &str) -> bool {
