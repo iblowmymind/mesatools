@@ -102,7 +102,9 @@ fn whole(cx: &Cx, s: &super::sym::Sym, p: &X, sets: &[(u32, u32, X)]) -> Option<
     let mut at = sets[0].0;
     for k in sets { if k.0 != at { return None; } at += k.1; }
     let d = x(mem(p.clone(), first, end - first));
-    if sets.len() < 2 || !matches!(&*d, E::Loc { v: 0, .. }) { return None; }
+    if sets.len() < 2 || !matches!(&*d, E::Loc { v: 0, .. } | E::Mem { .. }) { return None; }
+    let mem = matches!(&*d, E::Mem { .. });
+    if mem && (end - first > 12 || sets.iter().all(|k| k.1 % 16 == 0)) { return None; }
     if sets.iter().any(|k| k.1 % 16 != 0) {
         // what the temporary is used for will tell the type
         if at % 16 != 0 || sets[0].0 % 16 != 0 { return None; }

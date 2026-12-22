@@ -184,19 +184,7 @@ impl<'c, 'a> Ren<'c, 'a> {
         match e {
             E::Row { t: 0 | NO_TYPE, st, n } => {
                 if want != 0 && s.words(want) == *n { if let Some(r) = self.split_constants(want, st.clone()).and_then(|st| self.fields_value(want, &st, 0)) { return v(r, PRIM, want); } }
-                // a record with fields of just these widths
-                let mut names = vec![];
-                let mut f = vec![];
-                let mut vs = vec![];
-                for (i, (at, bits, val)) in st.iter().enumerate() {
-                    let (w, b) = (at / 16, at % 16);
-                    names.push(format!("{bits}"));
-                    let t = if *bits < 16 { nbits(*bits) } else { raw_type(bits / 16) };
-                    f.push(format!("f{i}({w}:{b}..{}): {t}", b + bits - 1));
-                    vs.push(if *bits < 16 { self.as_int(val, false, ANY).s } else { let x = self.val(val, 0); if *bits == 16 && (x.ty == 0 || s.assignable(T_UNSPEC, x.ty)) { x.s } else { format!("LOOPHOLE[{}, {t}]", x.s) } });
-                }
-                let t = self.type_op(&format!("Fields{}", names.join("x")), format!("MACHINE DEPENDENT RECORD [{}]", f.join(", ")));
-                let r = format!("{t}[{}]", vs.join(", "));
+                let (_, r) = self.widths(st);
                 if want != 0 && s.words(want) == *n && !s.is_unspec(want) { fit(format!("LOOPHOLE[{r}, {}]", s.type_text(want)), PRIM, want) } else if *n <= 2 { v(format!("LOOPHOLE[{r}, {}]", raw_type(*n)), PRIM, if *n == 1 { T_UNSPEC } else { 0 }) } else { v(r, PRIM, 0) }
             }
             E::Row { t, st, .. } => match self.fields_value(*t, st, 0) { Some(r) => v(r, PRIM, *t), None => { self.bad("a record's fields"); v("[]", PRIM, *t) } },
@@ -311,6 +299,24 @@ impl<'c, 'a> Ren<'c, 'a> {
             E::Set(d, x) => { let (t, ty) = self.dest(d); V { s: format!("{t} ← {}", self.expr(x, ty)), p: ANY, ty, addr: None, fits: false } }
             E::Inst { code, args, n } => self.inst(code, args, *n, want),
         }
+    }
+
+    /// A record with fields of just these widths: its type and the record.
+    fn widths(&self, st: &[(u32, u32, X)]) -> (String, String) {
+        let s = self.s;
+        let mut names = vec![];
+        let mut f = vec![];
+        let mut vs = vec![];
+        for (i, (at, bits, val)) in st.iter().enumerate() {
+            let (w, b) = (at / 16, at % 16);
+            names.push(format!("{bits}"));
+            let t = if *bits < 16 { nbits(*bits) } else { raw_type(bits / 16) };
+            f.push(format!("f{i}({w}:{b}..{}): {t}", b + bits - 1));
+            vs.push(if *bits < 16 { self.as_int(val, false, ANY).s } else { let x = self.val(val, 0); if *bits == 16 && (x.ty == 0 || s.assignable(T_UNSPEC, x.ty)) { x.s } else { format!("LOOPHOLE[{}, {t}]", x.s) } });
+        }
+        let t = self.type_op(&format!("Fields{}", names.join("x")), format!("MACHINE DEPENDENT RECORD [{}]", f.join(", ")));
+        let r = format!("{t}[{}]", vs.join(", "));
+        (t, r)
     }
 
     fn signal(&self, k: u32) -> Option<SEIndex> { self.cx.signals.get(&k).copied() }
@@ -1991,6 +1997,11 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
     fn simple(&self, st: &S) -> Vec<String> {
         match st {
             S::Set(d, x) => {
+                if let (E::Row { t: NO_TYPE, st, .. }, E::Mem { p, off, .. }) = (&**x, &**d) {
+                    let to = if *off == 0 { p.clone() } else { Rc::new(E::Bin { op: Op::Add, num: Num::Any, w: p.words(), a: p.clone(), b: Rc::new(if p.words() == 1 { E::K(*off as u16) } else { E::KK(*off) }) }) };
+                    let (t, r) = self.widths(st);
+                    return vec![format!("LOOPHOLE[{}, {}POINTER TO {t}]^ ← {r}", self.expr(&to, 0), if p.words() == 2 { "LONG " } else { "" })];
+                }
                 let (mut t, mut ty) = self.dest(d);
                 for f in ["BASE", "LENGTH"] { if let Some(q) = t.strip_prefix(f).and_then(|q| q.strip_prefix('[')).and_then(|q| q.strip_suffix(']')) { if q.chars().all(|c| c.is_alphanumeric() || c == '.') { t = format!("{q}.{f}"); } } }
                 let n = d.words();
