@@ -145,7 +145,7 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
             swap(&mut body, &A::Goto(h), &A::Next(h), true);
             enclose(b, &inside, &mut |b| A::Enable(k, vec![A::Catch(k, body.clone())].into_iter().chain(b).collect()));
         }) { continue; } }
-        enclose(&mut v, &inside, &mut |b| { if b.iter().any(|a| part(a) && !within(a) && calls(a, lo, hi)) { wide = true; if std::env::var_os("DECOMP_WIDE").is_some() { eprintln!("WIDE {k} {lo:x} {hi:x}"); show(&b, 1); } } A::Enable(k, vec![A::Catch(k, body.clone())].into_iter().chain(b).collect()) });
+        enclose(&mut v, &inside, &mut |b| { if b.iter().any(|a| part(a) && !within(a) && calls(a, lo, hi)) { wide = true; } A::Enable(k, vec![A::Catch(k, body.clone())].into_iter().chain(b).collect()) });
         if wide { extra.spill.set(true); }
     }
     turns(&mut v, &mut vec![], &c.header);

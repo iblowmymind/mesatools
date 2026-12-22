@@ -196,6 +196,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                     return v(format!("{f}[{}]", self.loose(x, 2)), PRIM, T_UNSPEC);
                 }
                 if *n == 1 { return v(format!("LOOPHOLE[{}, {}][{off}]", self.expr(x, 0), raw_type(w)), PRIM, T_UNSPEC); }
+                if matches!(&**x, E::Tmp { .. }) { return v(self.part_of(x, *off, &format!("{}]^", raw_type(*n))), PRIM, 0); }
                 self.bad(format!("{n} words at {off} of a value of {w}"));
                 v(format!("LOOPHOLE[{}]", self.expr(x, 0)), PRIM, 0)
             }

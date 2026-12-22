@@ -44,8 +44,43 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
     extracts(p);
     split(cx, p);
     while dead(p) | inline(p) {}
+    parts(cx, p);
     types(cx, p);
     Ok(())
+}
+
+/// The first and last fields of a word, which the code gets by shifting and
+/// masking the word.
+fn parts(cx: &Cx, p: &mut Proc) {
+    fn bits(cx: &Cx, e: &X, pos: u8, size: u8) -> Option<X> {
+        if !matches!(&**e, E::Loc { n: 1, .. } | E::Glo { n: 1, .. } | E::Mem { n: 1, .. }) { return None; }
+        let b = E::Bits { e: e.clone(), pos: pos as _, size: size as _ };
+        cx.place(&b, 0).filter(|p| p.ty != 0 && !p.sel.is_empty()).map(|_| x(b))
+    }
+    fn go(cx: &Cx, e: &X) -> X {
+        if let E::Bin { op, w: 1, a, b, .. } = &**e {
+            if let E::K(k) = &**b {
+                let (k, s) = (*k, *k as i16);
+                let part = match op {
+                    Op::Shift if (-15..0).contains(&s) => bits(cx, a, 0, (16 + s) as u8),
+                    Op::And if k != 0 && k != 0xFFFF && k & (k + 1) == 0 => {
+                        let m = k.trailing_ones() as u8;
+                        match &**a {
+                            E::Bin { op: Op::Shift, w: 1, a, b, .. } => match &**b { E::K(s) if (*s as i16) < 0 && -(*s as i16) + (m as i16) < 16 => bits(cx, a, 16 - m - (s.wrapping_neg() as u8), m), _ => None },
+                            _ => bits(cx, a, 16 - m, m),
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(x) = part { return x; }
+            }
+        }
+        x(e.map(&mut |k| go(cx, k)))
+    }
+    for b in p.b.iter_mut() {
+        for (_, s) in b.s.iter_mut() { *s = s.map(&mut |e| go(cx, e)); }
+        b.t = b.t.map(&mut |e| go(cx, e));
+    }
 }
 
 /// Signals of this module compiled with /o: the global frame's address and

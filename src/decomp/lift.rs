@@ -935,7 +935,15 @@ impl<'c, 'a> Lifter<'c, 'a> {
             "RLFS" | "WLFS" => {
                 let d = self.pop(1)?;
                 let p = self.pop(2)?;
-                let E::K(d) = &*d else { bail!("a computed field at {:#x}", i.pc) };
+                let E::K(d) = &*d else {
+                    let read = fam == "RLFS";
+                    let mut args = vec![p, d];
+                    if !read { args.insert(0, self.pop(1)?); }
+                    let e = x(E::Inst { code: vec![if read { 0o151 } else { 0o164 }], args, n: read as u32 });
+                    self.flush_live();
+                    if read { let t = self.cx.new_tmp(1, 0); self.emit(S::Set(t.clone(), e)); self.push(t); } else { self.emit(S::Do(e)); }
+                    return Ok(());
+                };
                 if fam == "RLFS" { let w = self.deref(p, (d >> 8) as u32, 1); self.push(x(self.field(w, *d as u8))); }
                 else { let v = self.pop(1)?; self.put(p, (d >> 8) as u32, v, Some(*d as u8), false); }
             }
@@ -1063,7 +1071,14 @@ impl<'c, 'a> Lifter<'c, 'a> {
             }
             0o32 => {
                 let d = self.pop(1)?; let p = self.pop(1)?;
-                let E::K(d) = &*d else { bail!("a computed field at {:#x}", i.pc) };
+                let E::K(d) = &*d else {
+                    let e = x(E::Inst { code: vec![0o370, 0o32], args: vec![p, d], n: 1 });
+                    self.flush_live();
+                    let t = self.cx.new_tmp(1, 0);
+                    self.emit(S::Set(t.clone(), e));
+                    self.push(t);
+                    return Ok(());
+                };
                 let w = code_at(&p, (d >> 8) as u32).ok_or_else(|| anyhow!("a computed code address at {:#x}", i.pc))?;
                 self.push(x(self.field(w, *d as u8)));
             }
