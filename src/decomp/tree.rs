@@ -478,6 +478,8 @@ pub fn no_returns(v: &mut [A], to: usize) -> bool {
 
 fn short(v: &[A]) -> bool { v.len() == 1 && matches!(v[0], A::Goto(_) | A::Exit(_) | A::Next(_) | A::Ret(..) | A::Never | A::Reject) }
 
+/// Jumps, which are where the test is.
+fn brief(v: &[A]) -> bool { short(v) && !matches!(&v[0], A::Ret(_, r) if !r.is_empty()) }
 fn size(v: &[A]) -> usize { v.iter().map(|a| 1 + match a { A::If(_, a, b) | A::Block(_, a, b) => size(a) + size(b), A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => size(b), A::Select(_, arms, d) => arms.iter().map(|a| size(&a.1)).sum::<usize>() + size(d), _ => 0 }).sum() }
 
 /// The next free label, and the pcs of each loop's code.
@@ -606,7 +608,7 @@ fn tidy(v: Vec<A>, fresh: &mut Seen) -> Vec<A> {
                 if jump(&a) || jump(&b) { out.push(A::If(c, a, b)); continue; }
                 // what the code has first and leaves goes first
                 if !a.is_empty() && !falls(&b) && b.len() > 0 && falls(&a) && before(&b, &a) { out.push(A::If(not(&c), b, vec![])); out.extend(a); continue; }
-                if !a.is_empty() && !b.is_empty() && !short(&a) && !short(&b) && (!falls(&a) || !falls(&b)) && extent(&a).is_some() && extent(&b).is_some() {
+                if !a.is_empty() && !b.is_empty() && !brief(&a) && !brief(&b) && (!falls(&a) || !falls(&b)) && extent(&a).is_some() && extent(&b).is_some() {
                     let (c, a, b) = if before(&b, &a) { (not(&c), b, a) } else { (c, a, b) };
                     if falls(&a) { out.push(A::If(c, a, b)); } else { out.push(A::If(c, a, vec![])); out.extend(b); }
                     continue;

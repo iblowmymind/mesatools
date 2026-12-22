@@ -521,7 +521,7 @@ impl<'c, 'a> Ren<'c, 'a> {
         };
         let ty = if *num == Num::Real { T_REAL } else if *w == 1 { if *num == Num::Signed { T_INT } else { T_CARD } } else { 0 };
         let _ = want;
-        Some(v(format!("{}[{}, {}]", if less == same { "MIN" } else { "MAX" }, one(p), one(q)), PRIM, ty))
+        Some(v(format!("{}[{}, {}]", if less == same { "MIN" } else { "MAX" }, one(a), one(b)), PRIM, ty))
     }
 
     /// A two word number.
@@ -1587,6 +1587,8 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
                 k += 1;
                 continue;
             }
+            let whole = if let E::Mem { p, off: 0, n } = &**d { if let E::LA { lvl: 0, wd, v } = &**p { x_loc(*wd, *n, *v) } else { None } } else { None };
+            let d = whole.as_ref().unwrap_or(d);
             let id = match &**d { E::Loc { lvl: 0, v, .. } if *v != 0 => *v, E::Glo { .. } => match self.cx.place(d, 0) { Some(Place { root: Root::Var(id), sel, .. }) if sel.is_empty() => id, _ => break }, _ => break };
             let Some(i) = fs.iter().position(|f| f.sei == id) else { break };
             if i < next || d.words() != s.words(fs[i].ty) { break; }
@@ -1595,6 +1597,14 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
             if let Some(t) = self.implied(fs[i].ty, x) { init.insert(id, if t { String::new() } else if let Some(n) = room(x) { format!(" ← [{n}]") } else { format!(" ← {}", self.given(x, fs[i].ty)) }); }
             next = i + 1;
             k += 1;
+            // the end of an array that a word's part closes
+            while init.get(&id).is_some_and(|t| t.is_empty()) && matches!(&**x, E::All(a, _) if matches!(&**a, E::K(0))) {
+                let Some(A::S(_, S::Set(q, z))) = b.get(k) else { break };
+                let E::Bits { e, .. } = &**q else { break };
+                let of = match &**e { E::Loc { lvl: 0, v, .. } => *v, E::Mem { p, .. } => if let E::LA { lvl: 0, v, .. } = &**p { *v } else { 0 }, _ => 0 };
+                if of != id || !matches!(&**z, E::K(0)) { break; }
+                k += 1;
+            }
         }
         (init, k, with)
     }
@@ -1942,6 +1952,7 @@ fn inst_name(code: &[u8]) -> String {
     for b in &i.operands { n += &format!("x{b:o}"); }
     format!("z{n}")
 }
+fn x_loc(wd: u32, n: u32, v: SEIndex) -> Option<X> { if v == 0 { None } else { Some(x(E::Loc { lvl: 0, wd, n, v })) } }
 fn num_text(k: u16) -> String { num(k) }
 
 fn has_word(l: &str, w: &str) -> bool {

@@ -509,17 +509,20 @@ impl<'c, 'a> Lifter<'c, 'a> {
     fn emit(&mut self, s: S) { let pc = self.pc; self.out.push((pc, s)); }
 
     /// Keep the values of slots that `hit` in temporaries.
-    fn flush(&mut self, hit: &dyn Fn(&E) -> bool) {
+    fn flush(&mut self, hit: &dyn Fn(&E) -> bool) -> Vec<(X, X)> {
         let mut i = 0;
+        let mut out = vec![];
         while i < self.st.len() {
             let e = self.st[i].e.clone();
             if !hit(&e) { i += 1; continue; }
             let t = self.cx.new_tmp(e.words(), self.cx.ty(&e));
             self.emit(S::Set(t.clone(), e.clone()));
             for s in self.st.iter_mut() { if s.e == e { s.e = t.clone(); } }
+            out.push((e, t));
         }
+        out
     }
-    fn flush_reads(&mut self) { self.flush(&|e| e.reads()) }
+    fn flush_reads(&mut self) { self.flush(&|e| e.reads()); }
 
     /// `d ← v`; `keep`: v is wanted again after it.
     fn store(&mut self, d: E, v: X) {
@@ -566,7 +569,8 @@ impl<'c, 'a> Lifter<'c, 'a> {
                 }))
             }
         };
-        self.flush(&*hit);
+        // the same value, kept for later too
+        let v = match self.flush(&*hit).into_iter().find(|k| k.0 == v) { Some(k) => k.1, None => v };
         if self.kept == Some((self.sp, self.sp + v.words() as usize)) { self.cx.chained.borrow_mut().insert(self.pc); }
         self.stored.0 = true;
         self.last = Some((dx.clone(), self.sp));
