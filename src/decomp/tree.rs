@@ -518,6 +518,18 @@ fn tidy(v: Vec<A>, fresh: &mut Seen) -> Vec<A> {
         let r = v[i].clone();
         if let A::Block(l, b, h) = &mut v[i - 1] { let w = A::Goto(*l); if h.is_empty() && count(b, &w) <= 3 && !thrown(b, &w) { swap(b, &w, &r, true); } }
     }
+    // `DO IF c THEN {... EXIT ...} ELSE {...; RETURN}; ENDLOOP; ...; RETURN`,
+    // where the code has the last part in the loop
+    for i in 0..v.len().saturating_sub(1) {
+        let (l, rest) = v.split_at_mut(i + 1);
+        let A::Loop(id, Head::Ever, body) = &mut l[i] else { continue };
+        let ex = A::Exit(*id);
+        if falls(rest) || count(body, &ex) != 1 || thrown(body, &ex) { continue; }
+        let [A::If(_, a, b)] = &mut body[..] else { continue };
+        let (a, b) = if falls(a) { (a, b) } else { (b, a) };
+        if b.is_empty() || falls(b) || count(a, &ex) != 1 || !before(rest, b) { continue; }
+        if splice(a, &ex, rest, false) { v.truncate(i + 1); break; }
+    }
     for a in v {
         if !out.is_empty() && !falls(&out) { break; }
         match a {
@@ -671,6 +683,16 @@ fn tidy(v: Vec<A>, fresh: &mut Seen) -> Vec<A> {
                         let found = turn(n.saturating_sub(2), false).or_else(|| turn(0, true)).or_else(|| turn(1, true));
                         if let Some((b2, a)) = found { body = b2; ends = a; }
                     }
+                }
+                // `DO IF c THEN {...} ELSE {...; RETURN}; ENDLOOP`, whose last part comes after the loop in the code
+                if let (Head::Ever, [A::If(c, a, b)], 0) = (&head, &body[..], count(&body, &A::Exit(id))) {
+                    let leaves = |v: &[A], w: &[A]| {
+                        let mut ls = BTreeMap::new();
+                        gotos(v, &mut ls, true);
+                        ls.is_empty() && !v.is_empty() && !falls(v) && falls(w) && count(v, &A::Next(id)) == 0 && before(w, v) && !among(v, w)
+                    };
+                    let (c, a, b) = if leaves(b, a) { (not(c), b.clone(), a.clone()) } else { (c.clone(), a.clone(), b.clone()) };
+                    if leaves(&a, &b) { body = vec![A::If(c, vec![A::Exit(id)], vec![])]; body.extend(b); ends = a; }
                 }
                 let mut after = None;
                 if matches!(head, Head::Ever) && count(&body, &A::Exit(id)) == 0 {
