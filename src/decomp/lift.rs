@@ -478,7 +478,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
 
     fn push(&mut self, e: X) {
         let n = e.words();
-        self.again = None;
+        if self.again.is_some_and(|a| self.sp <= a) { self.again = None; }
         if self.kept.is_some_and(|k| self.sp < k.1) { self.kept = None; }
         for k in 0..n {
             let s = Slot { e: e.clone(), k, n };

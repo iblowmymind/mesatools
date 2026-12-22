@@ -582,6 +582,14 @@ fn tidy(v: Vec<A>, fresh: &mut Seen) -> Vec<A> {
                 let (a, b) = (tidy(a, fresh), tidy(b, fresh));
                 if a.is_empty() && b.is_empty() { if c.acts() { out.push(A::If(c, a, b)); } continue; }
                 if a.is_empty() { out.push(A::If(not(&c), b, vec![])); continue; }
+                // one more arm for the SELECT before it
+                if let Some(A::Select(v, arms, d)) = out.last_mut() {
+                    if d.is_empty() && arms.iter().all(|a| !falls(&a.1)) {
+                        let mut more = None;
+                        for (c, a, b) in [(c.clone(), &a, &b), (not(&c), &b, &a)] { if let (true, Some((w, ks))) = (kept(&c), tests(&c)) { if w == *v { more = Some((ks, a.clone(), b.clone())); break; } } }
+                        if let Some((ks, a, b)) = more { arms.push((ks, a)); *d = b; continue; }
+                    }
+                }
                 // a chain of tests for equality
                 if !b.is_empty() && matches!(&*c, E::Bin { op: Op::Ne, .. }) && tests(&not(&c)).is_some() && b.len() == 1 && !matches!(a[0], A::If(..) | A::Select(..)) && false { out.push(A::If(not(&c), b, a)); continue; }
                 if a == b && !c.acts() { out.extend(a); continue; }
@@ -682,7 +690,8 @@ fn tidy(v: Vec<A>, fresh: &mut Seen) -> Vec<A> {
         let A::If(c, a, b) = &out[i] else { continue };
         if !b.is_empty() || falls(a) { continue; }
         let kept = matches!(&out[i + 1], A::If(c, ..) if kept(c));
-        if let (true, Some(s)) = (kept, select(c, a, &out[i + 1..])) { out.truncate(i); out.push(s); }
+        if !kept { continue; }
+        if let Some(s) = select(c, a, &out[i + 1..]) { out.truncate(i); out.push(s); } else if let Some(s) = select(c, a, &out[i + 1..i + 2]) { out.splice(i..i + 2, [s]); }
     }
     out
 }
