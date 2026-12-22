@@ -15,6 +15,7 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
     fills(p);
     locks(p);
     reachable(cx, p);
+    super::rows::run(cx, p);
     webs(cx, p)?;
     params(cx, p);
     let mut first = true;
@@ -792,6 +793,12 @@ fn zones(cx: &Cx, p: &mut Proc) -> bool {
                     } }
                 }
             } } }
+            // NEW of one variant sets the tag
+            if let (S::Set(t, c), Some((_, S::Set(q, n)))) = (&b.s[k].1, b.s.get(k + 1)) {
+                if let (E::Call(c), E::Bits { e, pos, size }, E::K(v)) = (&**c, &**q, &**n) { if let (Callee::Sys(SYS_NEW), 2, E::Mem { p, off, n: 1 }) = (&c.to, c.args.len(), &**e) {
+                    if p == t && variant_tag(cx, cx.ty(t), off * 16 + pos, *size, *v) { b.s.remove(k + 1); ch = true; continue; }
+                } }
+            }
             // v ← NEW[..n..]; v.length ← n
             if let (S::Set(t, c), Some((_, S::Set(q, n)))) = (&b.s[k].1, b.s.get(k + 1)) {
                 if let (E::Loc { .. } | E::Glo { .. }, E::Call(c), E::Mem { p, off, n: 1 }) = (&**t, &**c, &**q) {
@@ -814,7 +821,7 @@ fn zones(cx: &Cx, p: &mut Proc) -> bool {
                         while j < b.s.len() {
                             let S::Set(q, v) = &b.s[j].1 else { break };
                             let base = match &**q { E::Bits { e, .. } => e, _ => q };
-                            if !matches!(&**base, E::Mem { p, .. } if matches!(&**p, E::Tmp { id: i, .. } if *i == id)) || v.uses_tmp(id) > 0 || v.acts() { break; }
+                            if !matches!(&**base, E::Mem { p, .. } if matches!(&**p, E::Tmp { id: i, .. } if *i == id)) || v.uses_tmp(id) > 0 || v.acts() && !matches!(&**v, E::Row { .. }) { break; }
                             sets.push(x(E::Set(q.clone(), v.clone())));
                             j += 1;
                         }
@@ -834,6 +841,18 @@ fn zones(cx: &Cx, p: &mut Proc) -> bool {
         }
     }
     ch
+}
+/// Whether pointer type `t` is to one variant of a record, whose tag is the
+/// `size` bits at `at`, with the value `v`.
+fn variant_tag(cx: &Cx, t: Ty, at: u32, size: u32, v: u16) -> bool {
+    let Some(s) = cx.sym else { return false };
+    let Some((r, _)) = s.referent(t) else { return false };
+    let u = s.under(r);
+    if u == 0 || s.st.cons_tag(u) != crate::mesac::symtab::tc::RECORD || !s.st.rec_linked(u) { return false; }
+    let Some(un) = s.union_of(s.st.rec_link_type(u)) else { return false };
+    let tag = s.st.union_tag_sei(un);
+    let a = crate::mesac::symops::BitAddress::from_unspec(s.st.id_value(tag));
+    a.wd * 16 + a.bd == at && s.st.id_info(tag) == size && s.case_for(un, v as u32).is_some_and(|c| s.under(c) == u)
 }
 fn map_ptr(s: &X, id: u32) -> X {
     let E::Set(d, v) = &**s else { return s.clone() };

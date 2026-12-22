@@ -625,8 +625,18 @@ impl<'c, 'a> Lifter<'c, 'a> {
     }
     /// Store through a pointer.  `keep` pushes the pointer again.
     fn put(&mut self, p: X, off: u32, v: X, spec: Option<u8>, keep: bool) {
+        let mut p = p;
+        if keep && p.any(&mut |e| matches!(e, E::Glo { .. } | E::Mem { .. } | E::Call(_) | E::Bin { .. })) {
+            // the pointer once for all the stores
+            let t = self.cx.new_tmp(p.words(), self.cx.ty(&p));
+            self.emit(S::Set(t.clone(), p.clone()));
+            for s in self.st.iter_mut() { if s.e == p { s.e = t.clone(); } }
+            p = t;
+        }
         let mut d = self.deref(p.clone(), off, v.words());
         if let Some(f) = spec { d = self.field(d, f); }
+        let (pos, bits) = spec.map_or((0, v.words() * 16), |f| ((f >> 4) as u32, (f & 15) as u32 + 1));
+        self.cx.rows.borrow_mut().insert(self.pc, super::rows::Row { p: p.clone(), at: off * 16 + pos, bits, keep });
         if keep { self.push(p); let sp = self.sp; self.store_at(d, v); self.sp = sp; } else { self.store_at(d, v); }
     }
 

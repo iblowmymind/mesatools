@@ -177,6 +177,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             if self.cx.off(e) { return self.val(&self.cx.un(&Rc::new(e.clone())), want); }
         }
         match e {
+            E::Row { t, st, .. } => match self.fields_value(*t, st, 0) { Some(r) => v(r, PRIM, *t), None => { self.bad("a record's fields"); v("[]", PRIM, *t) } },
             E::All(a, n) => {
                 if let E::K(k) = &**a { if want != 0 && s.words(want) == *n { if let Some(t) = self.const_words(want, &vec![*k; *n as usize]) { return fit(t, PRIM, want); } } }
                 let u = s.under(want);
@@ -1109,11 +1110,69 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
         if let [(0, b, val)] = &st[..] { if *b == nb { return Some(self.expr(val, t)); } }
         self.fields_value(t, &st, 0)
     }
-    fn fields_value(&self, t: Ty, st: &[(u32, u32, X)], base: u32) -> Option<String> {
+    /// Constants that fill several fields, as one for each.
+    pub fn split_constants(&self, t: Ty, st: Vec<(u32, u32, X)>) -> Option<Vec<(u32, u32, X)>> {
+        let s = self.s;
+        // the fields, down to those that some store has
+        fn leaves(s: &Sym, t: Ty, base: u32, st: &[(u32, u32, X)], out: &mut Vec<(u32, u32)>) -> Option<()> {
+            let bits = s.bits(t);
+            if st.iter().any(|x| x.0 == base && (x.1 == bits || x.1 == s.words(t) * 16) && !matches!(&*x.2, E::K(_) | E::KK(_))) { out.push((base, bits)); return Some(()); }
+            { let u = s.under(t); if s.tag(t) == tc::RECORD && s.st.rec_linked(u) && s.st.rec_link_type(u) != t { return leaves(s, s.st.rec_link_type(u), base, st, out); } }
+            if s.tag(t) != tc::RECORD || s.is_string_body(t) || !s.complete(t) { out.push((base, bits)); return Some(()); }
+            for f in s.fields(t) {
+                if s.tag(f.ty) != tc::UNION { if s.tag(f.ty) == tc::RECORD && f.bits == s.bits(f.ty) { leaves(s, f.ty, base + f.bit, st, out)?; } else { out.push((base + f.bit, f.bits)); } continue; }
+                let un = s.under(f.ty);
+                if !s.st.union_controlled(un) { return None; }
+                let tag = s.st.union_tag_sei(un);
+                let a = crate::mesac::symops::BitAddress::from_unspec(s.st.id_value(tag));
+                let (tb, tn) = (base + a.wd * 16 + a.bd, s.st.id_info(tag));
+                out.push((tb, tn));
+                let k = st.iter().find_map(|x| part_of(x, tb, tn))?;
+                let c = s.case_for(un, k as u32)?;
+                if !s.complete(c) { return None; }
+                for g in s.vars(s.st.rec_field_ctx(s.under(c))) {
+                    if g.bits == 0 || base + g.bit == tb { continue; }
+                    if s.tag(g.ty) == tc::RECORD && g.bits == s.bits(g.ty) { leaves(s, g.ty, base + g.bit, st, out)?; } else if matches!(s.tag(g.ty), tc::UNION | tc::SEQUENCE) { return None; } else { out.push((base + g.bit, g.bits)); }
+                }
+            }
+            Some(())
+        }
+        // `n` bits at bit `at`, from a constant that has them
+        fn part_of(x: &(u32, u32, X), at: u32, n: u32) -> Option<u16> {
+            if at < x.0 || at + n > x.0 + x.1 || n > 16 { return None; }
+            let w = match &*x.2 { E::K(k) if x.1 <= 16 => (*k as u32, x.1), E::KK(k) if x.1 == 32 => { let hi = (at - x.0) / 16; if (at - x.0) % 16 + n > 16 { return None; } let k = if hi == 0 { *k & 0xFFFF } else { *k >> 16 }; return Some(((k >> (16 - (at - x.0) % 16 - n)) & ((1u32 << n) - 1)) as u16); } _ => return None };
+            Some(((w.0 >> (w.1 - (at - x.0) - n)) & ((1u32 << n) - 1)) as u16)
+        }
+        // values side by side go to a field each, unless one field has them all
+        let split = |k: &(u32, u32, X)| -> Vec<(u32, u32, X)> { if let E::Cat(v) = &*k.2 { let mut at = k.0; v.iter().map(|e| { let r = (at, e.words() * 16, e.clone()); at += r.1; r }).collect() } else { vec![k.clone()] } };
+        let mut fs = vec![];
+        leaves(s, t, 0, &st.iter().flat_map(split).collect::<Vec<_>>(), &mut fs)?;
+        let st: Vec<(u32, u32, X)> = st.iter().flat_map(|k| if fs.contains(&(k.0, k.1)) { vec![k.clone()] } else { split(k) }).collect();
+        let mut out = vec![];
+        for x0 in &st {
+            if !matches!(&*x0.2, E::K(_) | E::KK(_)) || fs.contains(&(x0.0, x0.1)) { out.push(x0.clone()); continue; }
+            let mut left = match &*x0.2 { E::K(k) => *k as u32, E::KK(k) => *k, _ => 0 };
+            for &(b, n) in &fs {
+                if b < x0.0 || b + n > x0.0 + x0.1 { continue; }
+                if n == 32 { if let E::KK(k) = &*x0.2 { out.push((b, n, x(E::KK(*k)))); left = 0; } continue; }
+                let k = part_of(x0, b, n)?;
+                out.push((b, n, x(E::K(k))));
+                let up = if x0.1 == 32 { ((b - x0.0) / 16) * 16 + 16 - (b - x0.0) % 16 - n } else { x0.1 - (b - x0.0) - n };
+                left &= !((k as u32) << up);
+            }
+            if left != 0 { return None; }
+        }
+        out.sort_by_key(|x| x.0);
+        Some(out)
+    }
+    pub fn fields_value(&self, t: Ty, st: &[(u32, u32, X)], base: u32) -> Option<String> {
         let s = self.s;
         if let [(b, n, val)] = st { if *b == base && (*n == s.bits(t) || *n == s.words(t) * 16) { return Some(self.given(val, t)); } }
         let u = s.under(t);
+        if u != 0 && s.st.cons_tag(u) == tc::ARRAY { return self.construct(t, &|off, n| st.iter().find(|x| x.0 <= base + off * 16 && base + (off + n) * 16 <= x.0 + x.1).map(|w| Rc::new(sub_e(w.2.clone(), off + base / 16 - w.0 / 16, n)))); }
         if u == 0 || s.st.cons_tag(u) != tc::RECORD || s.is_string_body(t) || !s.complete(t) { return None; }
+        // one variant: a record of the whole type, its tag among the values
+        if s.st.rec_linked(u) && s.st.rec_link_type(u) != t { return self.fields_value(s.st.rec_link_type(u), st, base); }
         let mut out: Vec<String> = vec![];
         let mut used = 0;
         for f in s.fields(t) {

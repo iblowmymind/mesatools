@@ -62,6 +62,8 @@ pub enum E {
     MulL(X, X),
     /// A two word dividend by a one word divisor.
     LDiv { rem: bool, a: X, b: X },
+    /// A record of `n` words from its fields: bit, bits and value of each.
+    Row { t: u32, st: Vec<(u32, u32, X)>, n: u32 },
     /// Values side by side.
     Cat(Vec<X>),
     /// `n` words of `e` from word `off`.
@@ -154,7 +156,7 @@ impl E {
             E::CodeAddr(_) | E::Str { .. } | E::Room(_) => 1,
             E::KK(_) | E::Lp(_) | E::Lint(_) | E::Link(_) | E::PDesc(_) | E::SDesc(_) | E::MulL(..) => 2,
             E::GA { long, .. } => if *long { 2 } else { 1 },
-            E::Loc { n, .. } | E::Glo { n, .. } | E::Mem { n, .. } | E::Code { n, .. } | E::Sub { n, .. } | E::Tmp { n, .. } | E::Cond { n, .. } | E::Inst { n, .. } | E::Case { n, .. } => *n,
+            E::Loc { n, .. } | E::Glo { n, .. } | E::Mem { n, .. } | E::Code { n, .. } | E::Sub { n, .. } | E::Tmp { n, .. } | E::Cond { n, .. } | E::Inst { n, .. } | E::Case { n, .. } | E::Row { n, .. } => *n,
             E::Neg(a) => a.words(),
             E::Bin { op, w, .. } => match op { Op::Eq | Op::Ne | Op::Lt | Op::Ge | Op::Gt | Op::Le => 1, _ => *w },
             E::LDiv { .. } => 1,
@@ -176,6 +178,7 @@ impl E {
             E::Lp(a) | E::Lint(a) | E::Neg(a) | E::Not(a) | E::Sem(a) | E::All(a, _) => vec![a],
             E::Bin { a, b, .. } | E::MulL(a, b) | E::LDiv { a, b, .. } | E::AndIf(a, b) | E::OrIf(a, b) => vec![a, b],
             E::Cat(v) => v.iter().collect(),
+            E::Row { st, .. } => st.iter().map(|f| &f.2).collect(),
             E::Call(c) => { let mut v: Vec<&X> = c.args.iter().collect(); if let Callee::Value(p) = &c.to { v.push(p); } v }
             E::Cond { c, a, b, .. } => vec![c, a, b],
             E::Inst { args, .. } => args.iter().collect(),
@@ -205,6 +208,7 @@ impl E {
             E::AndIf(a, b) => { let a = f(a); E::AndIf(a, f(b)) }
             E::OrIf(a, b) => { let a = f(a); E::OrIf(a, f(b)) }
             E::Cat(v) => cat_e(v.iter().map(f).collect()),
+            E::Row { t, st, n } => E::Row { t: *t, st: st.iter().map(|(a, b, v)| (*a, *b, f(v))).collect(), n: *n },
             E::Call(c) => {
                 let args = c.args.iter().map(&mut *f).collect();
                 let to = match &c.to { Callee::Value(p) => Callee::Value(f(p)), o => o.clone() };
@@ -358,7 +362,7 @@ impl S {
     pub fn exprs(&self) -> Vec<&X> {
         match self {
             // the value first when the destination is simple, else pointer then value
-            S::Set(d, v) => { let mut k = d.kids(); if d.acts() { k.push(v); } else { k.insert(0, v); } k }
+            S::Set(d, v) => { let mut k = d.kids(); if d.acts() || matches!(&**v, E::Row { .. }) { k.push(v); } else { k.insert(0, v); } k }
             S::Extract(ds, v) => { let mut k = vec![v]; for d in ds.iter().filter_map(|d| d.0.as_ref()) { k.extend(d.kids()); } k }
             S::Do(e) | S::Wait(e, _) | S::Notify(e, _) | S::Lock(e) | S::Unlock(e) => vec![e],
         }

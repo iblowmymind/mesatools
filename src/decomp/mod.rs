@@ -11,6 +11,7 @@ pub mod nosym;
 pub mod opt;
 pub mod place;
 pub mod render;
+pub mod rows;
 pub mod sym;
 pub mod tree;
 #[cfg(test)]

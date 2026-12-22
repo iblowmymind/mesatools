@@ -1,0 +1,102 @@
+//! `p^ ← [a, b, c]`: the compiler keeps the pointer on the stack and stores
+//! the fields one by one.  Such a run of stores is one store of a record.
+
+use super::ir::*;
+use super::lift::Proc;
+use super::place::Cx;
+use super::render::Ren;
+use crate::mesac::symtab::tc;
+
+/// What a store through a pointer left on the stack was.
+#[derive(Clone)]
+pub struct Row {
+    pub p: X,
+    /// Bits from the pointer, and how many.
+    pub at: u32,
+    pub bits: u32,
+    /// The pointer is pushed again.
+    pub keep: bool,
+}
+
+pub fn run(cx: &Cx, p: &mut Proc) {
+    let Some(s) = cx.sym else { return };
+    if cx.rows.borrow().is_empty() { return; }
+    for b in p.b.iter_mut() {
+        let mut i = 0;
+        while i < b.s.len() {
+            if let Some((k, sets, p, copies)) = row(cx, &b.s[i..]) {
+                // where the pointer just came from says more of its type
+                let e = match i.checked_sub(1).map(|j| &b.s[j].1) { Some(S::Set(t, e)) if *t == p && !e.acts() && matches!(&**t, E::Tmp { .. }) => Some(e.clone()), _ => None };
+                if let Some(st) = e.and_then(|e| whole(cx, s, &e, &sets)).or_else(|| whole(cx, s, &p, &sets)) {
+                    let pc = b.s[i + k - 1].0;
+                    let n = copies.len();
+                    b.s.splice(i..i + k, copies.into_iter().chain([(pc, st)]));
+                    i += n;
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
+/// How many statements are a run of stores through one pointer, what they
+/// store, the pointer, and copies of it made on the way.
+#[allow(clippy::type_complexity)]
+fn row(cx: &Cx, s: &[(usize, S)]) -> Option<(usize, Vec<(u32, u32, X)>, X, Vec<(usize, S)>)> {
+    let rows = cx.rows.borrow();
+    let mut out: Vec<(u32, u32, X)> = vec![];
+    let mut of: Option<X> = None;
+    let mut copies: Vec<(usize, S)> = vec![];
+    let mut k = 0;
+    while k < s.len() {
+        let Some(r) = rows.get(&s[k].0) else {
+            // a block of words goes through the pointer from a temporary
+            let (Some(p), S::Set(d, v)) = (&of, &s[k].1) else { break };
+            if matches!(&**d, E::Loc { lvl: 0, v: 0, .. } | E::Tmp { .. }) && v == p { copies.push(s[k].clone()); k += 1; continue; }
+            let E::Mem { p: q, off, n } = &**d else { break };
+            if !copies.iter().any(|c| matches!(&c.1, S::Set(t, _) if t == q)) || out.last().is_some_and(|l| l.0 + l.1 > off * 16) { break; }
+            out.push((off * 16, n * 16, v.clone()));
+            k += 1;
+            continue;
+        };
+        // a store that goes to several variables is several statements
+        let mut parts = vec![];
+        let mut j = k;
+        while j < s.len() && s[j].0 == s[k].0 { let S::Set(d, v) = &s[j].1 else { return None }; if matches!(&**d, E::Tmp { .. }) { break; } parts.push(v.clone()); j += 1; }
+        if parts.is_empty() || of.as_ref().is_some_and(|p| *p != r.p) { break; }
+        if out.last().is_some_and(|l| l.0 + l.1 > r.at) { break; }
+        let v = x(cat_e(parts));
+        if r.bits % 16 == 0 && v.words() * 16 != r.bits { return None; }
+        of = Some(r.p.clone());
+        out.push((r.at, r.bits, v));
+        k = j;
+        if !r.keep { break; }
+    }
+    if out.len() < 2 && !rows.get(&s[0].0).is_some_and(|r| r.keep) { return None; }
+    // (copies at the end are no part of it)
+    while k > 0 && copies.last().is_some_and(|c| *c == s[k - 1]) { copies.pop(); k -= 1; }
+    Some((k, out, of?, copies))
+}
+
+fn whole(cx: &Cx, s: &super::sym::Sym, p: &X, sets: &[(u32, u32, X)]) -> Option<S> {
+    let first = sets[0].0 / 16;
+    let end = sets.iter().map(|x| x.0 + x.1).max()?.div_ceil(16);
+    // what the pointer points to, or a part of it
+    for from in if first == 0 { vec![0] } else { vec![first, 0] } {
+        for n in end - from..end - from + 24 {
+            let d = x(mem(p.clone(), from, n));
+            let Some(pl) = cx.place(&d, 0) else { continue };
+            if pl.ty == 0 || !matches!(s.tag(pl.ty), tc::RECORD | tc::ARRAY) || s.words(pl.ty) != n { continue; }
+            let st: Vec<(u32, u32, X)> = sets.iter().map(|k| (k.0 - from * 16, k.1, k.2.clone())).collect();
+            let Some(st) = Ren::new(cx, s).split_constants(pl.ty, st) else { continue };
+            if Ren::new(cx, s).fields_value(pl.ty, &st, 0).is_none() { continue; }
+            return Some(S::Set(d, x(E::Row { t: pl.ty, st, n })));
+        }
+    }
+    // words side by side
+    let mut at = sets[0].0;
+    for k in sets { if k.0 != at || k.1 % 16 != 0 { return None; } at += k.1; }
+    let d = x(mem(p.clone(), first, end - first));
+    if sets.len() < 2 || !matches!(&*d, E::Loc { v: 0, .. }) { return None; }
+    Some(S::Set(d, x(cat_e(sets.iter().map(|k| k.2.clone()).collect()))))
+}
