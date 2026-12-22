@@ -770,6 +770,52 @@ pub fn case(e: &E) -> Option<E> {
     Some(E::Case { on: Some(on), arms, other: rest.clone(), n: *n })
 }
 
+/// Put the arms of SELECTs and IFs in the order that their strings have in the
+/// code, which is the order of the source: the jumps don't always tell.
+pub fn by_strings(v: &mut [A], seen: &mut Vec<u32>) {
+    /// The strings that come first in `v`.
+    fn strings(v: &[A], seen: &[u32]) -> Vec<u32> {
+        let mut r = vec![];
+        each(v, &mut |e| e.count(&mut |e| if let E::Str { wd, local: true } = e { if !r.contains(wd) && !seen.contains(wd) { r.push(*wd); } }));
+        r
+    }
+    /// Pairs in the wrong order, one of each side, when a stands before b.
+    fn wrong(a: &[u32], b: &[u32]) -> usize { b.iter().filter(|x| !a.contains(x)).map(|x| a.iter().filter(|y| *y > x).count()).sum() }
+    for a in v {
+        match a {
+            A::If(c, a, b) => {
+                seen.extend(strings(&[A::Ret(0, vec![c.clone()])], seen));
+                if !a.is_empty() && !b.is_empty() {
+                    let (p, q) = (strings(a, seen), strings(b, seen));
+                    if wrong(&p, &q) > wrong(&q, &p) { *c = not(c); std::mem::swap(a, b); }
+                }
+                by_strings(a, seen);
+                by_strings(b, seen);
+            }
+            A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) => by_strings(b, seen),
+            // (its strings can be its own)
+            A::Catch(_, b) => by_strings(b, &mut vec![]),
+            A::Block(_, a, b) => { by_strings(a, seen); by_strings(b, seen); }
+            A::Select(_, arms, d) => {
+                let mut s: Vec<Vec<u32>> = arms.iter().map(|a| strings(&a.1, seen)).collect();
+                for i in 1..arms.len() {
+                    // over arms without strings too
+                    let mut k = i;
+                    while let Some(j) = (0..k).rev().find(|&j| !s[j].is_empty()) {
+                        if s[k].is_empty() || wrong(&s[j], &s[k]) <= wrong(&s[k], &s[j]) { break; }
+                        arms[j..=k].rotate_right(1);
+                        s[j..=k].rotate_right(1);
+                        k = j;
+                    }
+                }
+                for a in arms.iter_mut() { by_strings(&mut a.1, seen); }
+                by_strings(d, seen);
+            }
+            a => { let n = strings(std::slice::from_ref(a), seen); seen.extend(n); }
+        }
+    }
+}
+
 /// `b ← x; a ← x` as `a ← b ← x`, where the code keeps x on the stack.
 pub fn chains(cx: &Cx, v: &mut Vec<A>) {
     fn has(v: &X, d: &X, e: &X) -> bool { if d == e || v == e { return true; } if let E::Set(d, v) = &**v { has(v, d, e) } else { false } }

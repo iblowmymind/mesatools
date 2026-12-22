@@ -1124,6 +1124,9 @@ fn diamonds(p: &mut Proc, all: bool) -> bool {
                     match at.iter().position(|&w| w == q) { Some(i) => arms[i].0.push(kx), None => { at.push(q); arms.push((vec![kx], v2)); } }
                 }
                 if !ok || v.acts() { continue; }
+                let mut arms: Vec<_> = arms.into_iter().zip(at).collect();
+                arms.sort_by_key(|a| p.b[a.1].pc);
+                let mut arms: Vec<_> = arms.into_iter().map(|a| a.0).collect();
                 let (v, low) = from_low(&v);
                 for a in &mut arms { for k in &mut a.0 { if let E::K(n) = **k { *k = x(E::K(low.wrapping_add(n))); } } }
                 let n = t.words();
