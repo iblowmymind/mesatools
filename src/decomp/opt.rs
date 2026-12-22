@@ -1139,13 +1139,8 @@ fn loops_back(b: &[Block], j: usize) -> bool {
 /// Whether `j` is the head of a loop: some way into it only comes from it.
 fn loop_head(b: &[Block], j: usize) -> bool {
     let mut seen = vec![false; b.len()];
-    if j != 0 {
-        seen[0] = true;
-        let mut st = vec![0];
-        while let Some(i) = st.pop() { for t in b[i].t.succs() { if t != j && !seen[t] { seen[t] = true; st.push(t); } } }
-        // (what a catch phrase goes to is reached in other ways)
-        for k in b.iter().flat_map(|b| b.x.iter().copied()) { if k != j && !seen[k] { seen[k] = true; st.push(k); while let Some(i) = st.pop() { for t in b[i].t.succs() { if t != j && !seen[t] { seen[t] = true; st.push(t); } } } } }
-    }
+    let mut st = vec![0];
+    while let Some(i) = st.pop() { if i == j || seen[i] { continue; } seen[i] = true; st.extend(b[i].t.succs()); st.extend(b[i].x.iter()); }
     let live = reach(b);
     b.iter().enumerate().any(|(q, b)| live[q] && !seen[q] && b.t.succs().contains(&j))
 }
