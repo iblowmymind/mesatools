@@ -1139,7 +1139,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
             0o24 => self.bin(Op::Or, Num::Any, 2)?,
             0o25 => self.bin(Op::Xor, Num::Any, 2)?,
             0o26 => self.bin(Op::Rotate, Num::Any, 1)?,
-            0o27 => { let b = self.pop(1)?; let a = self.pop(2)?; self.push(x(E::Bin { op: Op::Shift, num: Num::Any, w: 2, a, b })); }
+            0o27 => { let b = self.pop(1)?; let a = self.pop(2)?; self.push(bin(Op::Shift, Num::Any, 2, a, b)); }
             0o30 => { let e = self.pop(1)?; self.push(x(E::Lint(e))); }
             0o33 => {
                 // read a word of the code

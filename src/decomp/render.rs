@@ -1399,6 +1399,9 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
                         let t: Option<Vec<String>> = sets.iter().map(|x| match &**x { E::Set(d, y) => match &**d { E::Mem { off, .. } => Some(format!("{off}: {}", self.expr(y, 0))), _ => None }, _ => None }).collect();
                         if let Some(t) = t { return v(format!("{z}.NEW[{} ← [{}]{}]", words.map_or_else(|| format!("ARRAY [0..{}) OF UNSPECIFIED", self.expr(&c.args[1], 0)), raw_type), t.join(", "), catch), PRIM, 0); }
                     }
+                    if let (Some(n @ 1..=8), Some(vs)) = (words, sets.iter().enumerate().map(|(i, x)| match &**x { E::Set(d, y) if matches!(&**d, E::Mem { off, n: 1, .. } if *off == i as u32) => Some(self.loose(y, 1)), _ => None }).collect::<Option<Vec<String>>>()) {
+                        if n == vs.len() as u32 { return v(format!("{z}.NEW[{} ← [{}]{}]", raw_type(n.max(3)).replace("[0..3)", &format!("[0..{n})")), vs.join(", "), catch), PRIM, 0); }
+                    }
                     if !sets.is_empty() { self.bad(format!("a new object of unknown type {} {words:?} {}", s.type_text(want), s.words(r))); }
                     match words {
                         Some(n) => v(format!("{z}.NEW[{}{}]", raw_type(n), catch), PRIM, 0),

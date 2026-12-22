@@ -946,7 +946,8 @@ pub fn each(v: &[A], f: &mut dyn FnMut(&X)) {
 
 /// `v` stepped by one: (value, down).
 fn step(e: &X) -> Option<(X, bool)> {
-    match &**e { E::Bin { op: Op::Add, a, b, .. } if matches!(&**b, E::K(1)) => Some((a.clone(), false)), E::Bin { op: Op::Sub, a, b, .. } if matches!(&**b, E::K(1)) => Some((a.clone(), true)), _ => None }
+    let one = |e: &X| matches!(**e, E::K(1) | E::KK(1));
+    match &**e { E::Bin { op: Op::Add, a, b, .. } if one(b) => Some((a.clone(), false)), E::Bin { op: Op::Sub, a, b, .. } if one(b) => Some((a.clone(), true)), _ => None }
 }
 
 /// The FOR whose control value goes round on the stack.

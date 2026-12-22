@@ -891,6 +891,27 @@ fn zones(cx: &Cx, p: &mut Proc) -> bool {
                         b.s.drain(k + 1..k + 3);
                         ch = true;
                     }
+                    // p ← NEW[ARRAY ...]; p^ ← [a, b]: every word, one by one
+                    else if let (Callee::Sys(SYS_NEW), 2, E::K(w @ 2..=8), true) = (&c.to, c.args.len(), c.args.get(1).map_or(&E::MsgPtr, |a| &**a), cx.sym.is_none_or(|s| s.referent(cx.ty(t)).is_none_or(|r| s.is_unspec(r.0)))) {
+                        let mut seen = 0u32;
+                        let mut j = k + 1;
+                        let mut sets = vec![];
+                        while let Some((_, S::Set(q, v))) = b.s.get(j) {
+                            let E::Mem { p, off, n } = &**q else { break };
+                            let bit = ((1u32 << n) - 1) << off;
+                            if p != t || v.acts() || v.any(&mut |e| *e == **t || matches!(e, E::Mem { .. })) || *n != 1 || seen & bit != 0 || bit < seen { break; }
+                            seen |= bit;
+                            sets.push(x(E::Set(x(E::Mem { p: x(E::MsgPtr), off: *off, n: *n }), v.clone())));
+                            j += 1;
+                        }
+                        if seen == (1u32 << w) - 1 && sets.len() > 1 {
+                            let mut c = (**c).clone();
+                            c.args.extend(sets);
+                            b.s[k].1 = S::Set(t.clone(), x(E::Call(c.into())));
+                            b.s.drain(k + 1..j);
+                            ch = true;
+                        }
+                    }
                 }
             }
             // t ← NEW; t^... ← v; ...
@@ -1067,6 +1088,8 @@ fn diamonds(p: &mut Proc, all: bool) -> bool {
                 if a == b { continue; }
                 let one = |k: usize| pr[k].len() == 1;
                 if let (true, true, Some((t1, v1, j1)), Some((t2, v2, j2))) = (one(a), one(b), arm_value(p, &pr, a), arm_value(p, &pr, b)) {
+                    // RETURN in each way rather than assignments in its value
+                    if (p.b[a].s.len() > 1 || p.b[b].s.len() > 1) && p.b[j1].s.is_empty() && matches!(p.b[j1].t, T::Ret(_)) { continue; }
                     if t1 == t2 && j1 == j2 && (all || p.b[j1].pc > p.b[a].pc.max(p.b[b].pc)) {
                         let (pa, pb) = (p.b[a].pc, p.b[b].pc);
                         let v = if pb < pa { cond(&not(&c), v2, v1) } else { cond(&c, v1, v2) };
