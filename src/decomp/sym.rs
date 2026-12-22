@@ -679,7 +679,7 @@ impl<'a> Sym<'a> {
         let u = self.under(t);
         if u == 0 { return num32(v); }
         match self.st.cons_tag(u) {
-            tc::LONG if self.is_num(u) => if self.is_signed(u) && (v as i32) < 0 { format!("{}", v as i32) } else { num32(v) },
+            tc::LONG if self.is_num(u) => if self.is_signed(u) && v == 1 << 31 { "FIRST[LONG INTEGER]".into() } else if self.is_signed(u) && (v as i32) < 0 { format!("{}", v as i32) } else { num32(v) },
             tc::LONG | tc::ARRAYDESC | tc::ZONE | tc::TRANSFER if v == 0 => "NIL".into(),
             tc::REAL => real_text(v),
             _ => format!("LOOPHOLE[{}, {}]", long_num(v), self.type_text(t)),
@@ -700,7 +700,7 @@ pub const T_REAL: Ty = 34;
 pub const T_STRING: Ty = 49;
 pub const T_STRINGBODY: Ty = 54;
 
-pub fn signed_dec(v: u16, signed: bool) -> String { if signed && (v as i16) < 0 { (v as i16).to_string() } else { num(v) } }
+pub fn signed_dec(v: u16, signed: bool) -> String { if signed && v == 0x8000 { "FIRST[INTEGER]".into() } else if signed && (v as i16) < 0 { (v as i16).to_string() } else { num(v) } }
 pub fn num(v: u16) -> String { if v < 1024 { v.to_string() } else { format!("{v:o}B") } }
 pub fn num32(v: u32) -> String { if v < 100000 { v.to_string() } else { format!("{v:o}B") } }
 /// A constant that is a LONG CARDINAL whatever its value.

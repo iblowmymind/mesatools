@@ -804,6 +804,8 @@ impl<'c, 'a> Ren<'c, 'a> {
                     else {
                         // seen as the variant through a pointer
                         let ct = s.type_text(*c);
+                        // a variant of a record that has no name
+                        let ct = match ct.find(" RECORD [") { Some(_) => { let (n, r) = ct.split_once(' ').unwrap_or(("", &ct)); format!("{n} {}", self.type_op(&format!("Overlay{c}"), r.to_string())) } None => ct };
 if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None; }
                         let global = |id: SEIndex| self.cx.u.long_globals && s.st.ctx_level(s.st.id_ctx(id)) == 1;
                         let long = ptr_long == Some(true) || match p.root { Root::Rel(..) | Root::Desc(_) => true, Root::Var(id) => global(id), _ => false };
@@ -1437,7 +1439,13 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
             }
             A::Never => vec![],
             A::Reject => if last { vec![] } else { one("REJECT".into()) },
-            A::Resume(v) => { let t: Vec<String> = v.iter().enumerate().map(|(i, x)| { let w = self.results.borrow().get(i).map_or(0, |f| f.ty); let t = self.at(x, w, 1); if w == 0 && t.starts_with("LONG[") { format!("LOOPHOLE[{t}]") } else { t } }).collect(); one(if t.is_empty() { "RESUME".into() } else { format!("RESUME[{}]", t.join(", ")) }) }
+            A::Resume(v) => {
+                let rs = self.results.borrow().clone();
+                let all = Rc::new(cat_e(v.clone()));
+                let mut at = 0;
+                // several results may be together in one value
+                let v: Vec<X> = if rs.len() != v.len() && !v.is_empty() && rs.iter().map(|f| self.s.words(f.ty)).sum::<u32>() == all.words() { rs.iter().map(|f| { let w = self.s.words(f.ty); at += w; Rc::new(sub_e(all.clone(), at - w, w)) }).collect() } else { v.clone() };
+                let t: Vec<String> = v.iter().enumerate().map(|(i, x)| { let w = self.results.borrow().get(i).map_or(0, |f| f.ty); let t = self.at(x, w, 1); if w == 0 && t.starts_with("LONG[") { format!("LOOPHOLE[{t}]") } else { t } }).collect(); one(if t.is_empty() { "RESUME".into() } else { format!("RESUME[{}]", t.join(", ")) }) }
             A::Continue => one("CONTINUE".into()),
             A::Retry => one("RETRY".into()),
             A::Leave(pc, l) => { self.bad(format!("a jump to {pc:#x} {l} levels out")); one("ERROR".into()) }
@@ -1612,6 +1620,7 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
         match st {
             S::Set(d, x) => {
                 let (mut t, mut ty) = self.dest(d);
+                for f in ["BASE", "LENGTH"] { if let Some(q) = t.strip_prefix(f).and_then(|q| q.strip_prefix('[')).and_then(|q| q.strip_suffix(']')) { if q.chars().all(|c| c.is_alphanumeric() || c == '.') { t = format!("{q}.{f}"); } } }
                 let n = d.words();
                 // raw words take the type of the value
                 if ty == 0 || self.s.is_unspec(ty) && t.starts_with("LOOPHOLE[") { let w = self.cx.ty(x); if w != 0 && self.s.words(w) == n && !self.transient(w) && matches!(&**d, E::Mem { .. }) { let y = self.storage(d, w); if y.ty != 0 { t = y.s; ty = y.ty; } } }
