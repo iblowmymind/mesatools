@@ -750,7 +750,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             let r = is_uint(r).unwrap_or(r);
             if s.is_rel(self.cx.ty(r)) && !matches!(&**r, E::K(_)) {
                 if let Some((t, _)) = s.referent(s.range_root(s.st.rel_offset_type(s.range_root(self.cx.ty(r))))) {
-                    return V { s: format!("@{}[{}]", self.at(b, 0, PRIM), self.expr(r, 0)), p: UNARY, ty: 0, addr: Some((t, long)), fits: false };
+                    return V { s: format!("@{}[{}]", paren(&self.base(b, r), PRIM), self.expr(r, 0)), p: UNARY, ty: 0, addr: Some((t, long)), fits: false };
                 }
             }
         }
@@ -861,6 +861,14 @@ impl<'c, 'a> Ren<'c, 'a> {
         }
     }
 
+    /// The base of a relative pointer.
+    fn base(&self, b: &X, r: &X) -> V {
+        let bt = self.val(b, 0);
+        if self.s.is_base(bt.ty) && !matches!(**b, E::Bin { .. }) || self.cx.ty(b) == 0 && bt.ty == 0 && !matches!(**b, E::Bin { .. }) { return bt; }
+        let t = self.s.st.rel_base_type(self.s.range_root(self.cx.ty(r)));
+        let t = if self.s.words(t) == b.words() { self.s.type_text(t) } else { format!("{}BASE POINTER", if b.words() == 2 { "LONG " } else { "" }) };
+        v(format!("LOOPHOLE[{}, {t}]", bt.s), PRIM, 0)
+    }
     /// A place as text; None when a step can't be written.
     fn place_text(&self, p: &Place) -> Option<String> {
         let s = self.s;
@@ -875,8 +883,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 (paren(&q, PRIM), r)
             }
             Root::Rel(b, r) => {
-                let bt = self.val(b, 0);
-                let bt = if s.is_base(bt.ty) || self.cx.ty(b) == 0 && bt.ty == 0 { bt } else { v(format!("LOOPHOLE[{}, {}BASE POINTER]", bt.s, if b.words() == 2 { "LONG " } else { "" }), PRIM, 0) };
+                let bt = self.base(b, r);
                 let rt = self.cx.ty(r);
                 let rr = s.referent(s.range_root(s.st.rel_offset_type(s.range_root(rt))))?;
                 fresh = false;
@@ -1159,7 +1166,28 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
         }
         let nb = s.words(t) * 16;
         if let [(0, b, val)] = &st[..] { if *b == nb { return Some(self.expr(val, t)); } }
-        self.fields_value(t, &st, 0)
+        if self.all_defaults(t, &st) { return Some(String::new()); }
+        self.fields_value(t, &st, 0).or_else(|| self.split_constants(t, st).and_then(|st| self.fields_value(t, &st, 0)))
+    }
+    /// Whether these are just the values a record's type gives its fields.
+    fn all_defaults(&self, t: Ty, st: &[(u32, u32, X)]) -> bool {
+        let s = self.s;
+        if s.tag(t) != tc::RECORD || !st.iter().all(|x| matches!(&*x.2, E::K(_) | E::KK(_) | E::Code { i: None, .. } | E::All(..))) { return false; }
+        let has = |a: u32, b: u32| st.iter().any(|x| x.0 < b && a < x.0 + x.1);
+        let mut n = 0;
+        for f in s.fields(t) {
+            let d = s.default_known(f.sei);
+            if s.tag(f.ty) == tc::UNION { return false; }
+            let set = has(f.bit, f.bit + f.bits);
+            if [T_LOCK, T_CONDITION].iter().any(|&t| s.under(f.ty) == s.under(t)) { continue; }
+            // (what the fields' types say isn't compared)
+            if d.is_empty() || d.starts_with(" ← NULL") { if set && s.type_default_known(f.ty).is_empty() { return false; } continue; }
+            if !set { return false; }
+            n += 1;
+            // the values that can be compared
+            if let Some(x) = st.iter().find(|x| x.0 == f.bit && x.1 == f.bits) { let v = self.given(&x.2, f.ty); if !v.contains('[') && !d.contains('[') && !same_default(&v, &d) && v.chars().all(|c| c.is_ascii_digit()) == d[" ← ".len()..].chars().all(|c| c.is_ascii_digit()) { return false; } }
+        }
+        n > 3
     }
     /// Constants that fill several fields, as one for each.
     pub fn split_constants(&self, t: Ty, st: Vec<(u32, u32, X)>) -> Option<Vec<(u32, u32, X)>> {
@@ -1337,11 +1365,11 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
                                 // the tag is stored for it
                                 let ta = crate::mesac::symops::BitAddress::from_unspec(s.st.id_value(tag));
                                 let rest: Vec<X> = sets.iter().filter(|x| !matches!(&***x, E::Set(d, _) if matches!(&**d, E::Mem { off, n: 1, .. } if s.st.seq_controlled(q) && *off == ta.wd))).cloned().collect();
-                                let init = if rest.is_empty() { String::new() } else { match self.new_value(r, &rest) { Some(t) => format!(" ← {t}"), None => { self.bad("a sequence's first values"); String::new() } } };
+                                let init = if rest.is_empty() { String::new() } else { match self.new_value(r, &rest) { Some(t) if t.is_empty() => t, Some(t) => format!(" ← {t}"), None => { self.bad("a sequence's first values"); String::new() } } };
                                 return v(format!("{z}.NEW[{}[{n}]{init}{}]", s.type_text(r), catch), PRIM, want);
                             }
                         } else if words == Some(whole) {
-                            let init = if sets.is_empty() { String::new() } else { match self.new_value(r, sets) { Some(t) => format!(" ← {t}"), None => { self.bad("a new object's first values"); String::new() } } };
+                            let init = if sets.is_empty() { String::new() } else { match self.new_value(r, sets) { Some(t) if t.is_empty() => t, Some(t) => format!(" ← {t}"), None => { self.bad("a new object's first values"); String::new() } } };
                             return v(format!("{z}.NEW[{}{init}{}]", s.type_text(r), catch), PRIM, want);
                         }
                     }

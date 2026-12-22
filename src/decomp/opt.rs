@@ -45,6 +45,7 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
         if let (E::K(_), E::K(_), E::Loc { v: 1.., .. }) = (&**a, &**z, &**d) { if a == v { *c = x(E::Bin { op: *op, num: *num, w: 1, a: d.clone(), b: z.clone() }); } }
     }
     names(p);
+    resumes(cx, p);
     extracts(p);
     split(cx, p);
     while dead(p) | inline(p) {}
@@ -53,6 +54,25 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
     super::rows::settle(cx, p);
     while dead(p) | inline(p) {}
     Ok(())
+}
+
+/// A nested procedure's results that a catch phrase resumes with: what the
+/// call leaves on the stack wasn't known when it was read.
+fn resumes(cx: &Cx, p: &mut Proc) {
+    let Some(sy) = cx.sym else { return };
+    for b in p.b.iter_mut() {
+        let T::Resume(v) = &b.t else { continue };
+        if !v.is_empty() { continue; }
+        let Some((_, S::Do(e))) = b.s.last() else { continue };
+        let E::Call(c) = &**e else { continue };
+        if c.n > 0 || matches!(c.to, Callee::Sys(_)) { continue; }
+        let n: u32 = sy.args(cx.callee_type(&c.to), true).unwrap_or_default().iter().map(|f| sy.words(f.ty)).sum();
+        if n == 0 { continue; }
+        let mut c = (**c).clone();
+        c.n = n;
+        b.s.pop();
+        b.t = T::Resume(vec![x(E::Call(Rc::new(c)))]);
+    }
 }
 
 /// Descriptors whose two words have come together only now.
@@ -843,7 +863,9 @@ fn zones(cx: &Cx, p: &mut Proc) -> bool {
             // t ← NEW; t^... ← v; ...
             if let S::Set(t, c) = &b.s[k].1 {
                 if let (E::Tmp { id, .. }, E::Call(c)) = (&**t, &**c) {
-                    if c.to == Callee::Sys(SYS_NEW) && d.get(id) == Some(&1) {
+                    // (values after it in one array are statements of their own)
+                    let record = || c.args.len() > 2 && cx.ty(t) == 0 || cx.sym.is_some_and(|s| s.referent(cx.ty(t)).is_some_and(|(r, _)| s.tag(r) == crate::mesac::symtab::tc::RECORD));
+                    if c.to == Callee::Sys(SYS_NEW) && (d.get(id) == Some(&1) || record()) {
                         let id = *id;
                         let mut sets = vec![];
                         let mut j = k + 1;
