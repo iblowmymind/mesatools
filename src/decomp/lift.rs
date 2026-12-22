@@ -54,6 +54,10 @@ pub struct Lifter<'c, 'a> {
     has_link: bool,
     st: Vec<Slot>,
     sp: usize,
+    /// The slot whose value the block found on the stack.
+    again: Option<usize>,
+    /// Where the block starts.
+    start: usize,
     out: Vec<(usize, S)>,
     pc: usize,
     taken: BTreeSet<(u32, u32)>,
@@ -293,7 +297,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
         for n in tries {
             let mark = cx.next_tmp.get();
             let param = cx.new_tmp(n.max(1), 0);
-            let mut l = Lifter { cx, kind, scope: sc.clone(), has_link: matches!(kind, Kind::Catch(_)), st: vec![], sp: 0, out: vec![], pc: start, taken: BTreeSet::new(), param, nparams: n, entry: start, results: nr };
+            let mut l = Lifter { cx, kind, scope: sc.clone(), has_link: matches!(kind, Kind::Catch(_)), st: vec![], sp: 0, again: None, start, out: vec![], pc: start, taken: BTreeSet::new(), param, nparams: n, entry: start, results: nr };
             match l.run(start, body, extra) {
                 Ok(p) => return Ok(p),
                 Err(e) => { cx.next_tmp.set(mark); err = e; if !err.to_string().contains("underflow") { break; } }
@@ -468,6 +472,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
 
     fn push(&mut self, e: X) {
         let n = e.words();
+        self.again = None;
         for k in 0..n {
             let s = Slot { e: e.clone(), k, n };
             if self.sp < self.st.len() { self.st[self.sp] = s; } else { self.st.push(s); }
@@ -481,6 +486,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
     }
     fn recover(&mut self, n: usize) -> Result<()> {
         if self.sp + n > self.st.len() { bail!("nothing to recover at {:#x}", self.pc) }
+        self.again = (n == 1 && self.pc == self.start).then_some(self.sp);
         self.sp += n;
         Ok(())
     }
@@ -601,6 +607,8 @@ impl<'c, 'a> Lifter<'c, 'a> {
 
     fn block(&mut self, f: &Flow, start: usize, last: usize, index: &HashMap<usize, usize>) -> Result<T> {
         let mut pc = start;
+        self.again = None;
+        self.start = start;
         loop {
             let i = &f.insts[&pc];
             let next = pc + i.len;
@@ -639,6 +647,15 @@ impl<'c, 'a> Lifter<'c, 'a> {
     }
 
     fn cond(&mut self, i: &Inst) -> Result<X> {
+        let again = self.again;
+        let c = self.test(i)?;
+        Ok(match &*c {
+            E::Bin { op: op @ (Op::Eq | Op::Ne), num: Num::Any, w: 1, a, b } if again == Some(self.sp) => x(E::Bin { op: *op, num: Num::Again, w: 1, a: a.clone(), b: b.clone() }),
+            _ => c,
+        })
+    }
+
+    fn test(&mut self, i: &Inst) -> Result<X> {
         let n = i.name.as_str();
         let k = |v: u16| x(E::K(v));
         if n == "JDEB" || n == "JDNEB" {
@@ -981,7 +998,8 @@ impl<'c, 'a> Lifter<'c, 'a> {
                 self.push_cmp(x(E::Bin { op: Op::Sub, num: if fam == "DCMP" { Num::Signed } else { Num::Unsigned }, w: CMP, a, b }));
             }
             "SHIFT" => self.bin(Op::Shift, Num::Any, 1)?,
-            "SHIFTSB" => { let l = self.pop(1)?; self.push(x(E::Bin { op: Op::Shift, num: Num::Any, w: 1, a: l, b: x(E::K(a as i8 as i16 as u16)) })); }
+            // the compiler's own: a multiplication or division by a power of two
+            "SHIFTSB" => { let l = self.pop(1)?; self.push(x(E::Bin { op: Op::Shift, num: Num::Unsigned, w: 1, a: l, b: x(E::K(a as i8 as i16 as u16)) })); }
             "LID" => self.push(x(E::KK(0))),
             "LP" => { let p = self.pop(1)?; self.push(x(E::Lp(p))); }
             "BNDCK" => { self.pop(1)?; }

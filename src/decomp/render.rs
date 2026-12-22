@@ -247,8 +247,8 @@ impl<'c, 'a> Ren<'c, 'a> {
             E::MsgPtr => { self.bad("the message pointer"); v("message", PRIM, 0) }
             E::Neg(a) => { let x = if e.words() == 1 { self.as_int(a, true, UNARY) } else { let x = self.val(a, self.long_int(want)); V { s: paren(&x, UNARY), ..x } }; let ty = if x.ty != 0 { x.ty } else { want }; V { s: format!("-{}", x.s), p: UNARY, ty, addr: None, fits: x.fits && s.is_num(want) } }
             E::Not(a) => fit(format!("NOT {}", self.at(a, T_BOOL, NOT)), NOT, T_BOOL),
-            E::AndIf(a, b) => { if let Some(t) = self.range(a, b) { return t; } fit(format!("{} AND {}", self.at(a, T_BOOL, AND), self.at(b, T_BOOL, AND + 1)), AND, T_BOOL) }
-            E::OrIf(a, b) => fit(format!("{} OR {}", self.at(a, T_BOOL, OR), self.at(b, T_BOOL, OR + 1)), OR, T_BOOL),
+            E::AndIf(..) => self.both(e, true),
+            E::OrIf(..) => self.both(e, false),
             E::Bin { op, num, w, a, b } => if op.is_rel() { self.relation(*op, *num, *w, a, b) } else { self.arith(e, *op, *num, *w, a, b, want) },
             E::MulL(a, b) => {
                 let f = self.inline("LongMult", "CARDINAL, CARDINAL", "LONG CARDINAL", &[&[0o274], &[0o242]]);
@@ -440,8 +440,13 @@ impl<'c, 'a> Ren<'c, 'a> {
             Op::Shift => {
                 if let (1, E::K(k)) = (w, &**b) {
                     let k = *k as i16;
-                    if s.is_num(ta) && k > 0 && k < 15 { return v(format!("{} * {}", self.at(a, 0, MUL), num_text(1 << k)), MUL, ta); }
-                    if s.is_num(ta) && !s.is_signed(ta) && k < 0 && k > -15 { return v(format!("{} / {}", self.at(a, 0, MUL), num_text(1 << -k)), MUL, T_CARD); }
+                    if num == Num::Unsigned {
+                        let l = if s.is_num(ta) && (k > 0 || !s.is_signed(ta)) { self.at(a, 0, MUL) } else { self.as_int(a, false, MUL).s };
+                        let t = if k > 0 && s.is_num(ta) { ta } else { T_CARD };
+                        if k > 0 && k < 15 { return v(format!("{l} * {}", num_text(1 << k)), MUL, t); }
+                        if k < 0 && k > -15 { return v(format!("{l} / {}", num_text(1 << -k)), MUL, t); }
+                    }
+
                 }
                 if let (2, E::K(k)) = (w, &**b) {
                     let k = *k as i16;
@@ -520,6 +525,31 @@ impl<'c, 'a> Ren<'c, 'a> {
         if x.ty == 0 && x.fits || x.ty != 0 && s.is_num(x.ty) { return paren(&x, p); }
         if x.ty == 0 && matches!(&**e, E::Bin { .. } | E::MulL(..) | E::Neg(_)) { return paren(&x, p); }
         format!("LOOPHOLE[{}, LONG CARDINAL]", x.s)
+    }
+
+    /// AND or OR of conditions, with two that are the ends of a range as one.
+    fn both(&self, e: &E, and: bool) -> V {
+        fn list<'a>(e: &'a E, and: bool, out: &mut Vec<&'a X>) {
+            let (E::AndIf(a, b) | E::OrIf(a, b)) = e else { return };
+            for k in [a, b] { match &**k { E::AndIf(..) if and => list(k, and, out), E::OrIf(..) if !and => list(k, and, out), _ => out.push(k) } }
+        }
+        let mut l = vec![];
+        list(e, and, &mut l);
+        let p = if and { AND } else { OR };
+        let mut parts: Vec<V> = vec![];
+        let mut i = 0;
+        while i < l.len() {
+            let r = l.get(i + 1).and_then(|b| if and { self.range(l[i], b) } else {
+                let x = self.range(&not(l[i]), &not(b))?;
+                Some(fit(x.s.replacen(" IN [", " NOT IN [", 1), REL, T_BOOL))
+            });
+            i += if r.is_some() { 2 } else { 1 };
+            let q = p + !parts.is_empty() as u8;
+            parts.push(r.unwrap_or_else(|| fit(self.at(l[i - 1], T_BOOL, q), PRIM, T_BOOL)));
+        }
+        if parts.len() == 1 { return parts.remove(0); }
+        let t: Vec<String> = parts.iter().enumerate().map(|(k, v)| paren(v, p + (k > 0) as u8)).collect();
+        fit(t.join(if and { " AND " } else { " OR " }), p, T_BOOL)
     }
 
     /// `x IN [a..b]`

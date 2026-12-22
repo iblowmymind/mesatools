@@ -526,6 +526,11 @@ fn tidy(v: Vec<A>, fresh: &mut usize) -> Vec<A> {
                 if jump(&a) || jump(&b) { out.push(A::If(c, a, b)); continue; }
                 // what the code has first and leaves goes first
                 if !a.is_empty() && !falls(&b) && b.len() > 0 && falls(&a) && before(&b, &a) { out.push(A::If(not(&c), b, vec![])); out.extend(a); continue; }
+                if !a.is_empty() && !b.is_empty() && !short(&a) && !short(&b) && (!falls(&a) || !falls(&b)) && extent(&a).is_some() && extent(&b).is_some() {
+                    let (c, a, b) = if before(&b, &a) { (not(&c), b, a) } else { (c, a, b) };
+                    if falls(&a) { out.push(A::If(c, a, b)); } else { out.push(A::If(c, a, vec![])); out.extend(b); }
+                    continue;
+                }
                 if !b.is_empty() && !falls(&a) && (short(&a) && !short(&b) || falls(&b) && size(&a) <= 4) { out.push(A::If(c, a, vec![])); out.extend(b); continue; }
                 if !b.is_empty() && !falls(&b) && (short(&b) || falls(&a) && size(&b) <= 4) { out.push(A::If(not(&c), b, vec![])); out.extend(a); continue; }
                 out.push(A::If(c, a, b));
@@ -568,8 +573,17 @@ fn tidy(v: Vec<A>, fresh: &mut usize) -> Vec<A> {
             a => out.push(a),
         }
     }
+    // `IF x = 1 THEN {...; RETURN}; IF x = 2 ...` that tests one value on the stack
+    for i in (0..out.len().saturating_sub(1)).rev() {
+        let A::If(c, a, b) = &out[i] else { continue };
+        if !b.is_empty() || falls(a) { continue; }
+        let kept = matches!(&out[i + 1], A::If(c, ..) if kept(c));
+        if let (true, Some(s)) = (kept, select(c, a, &out[i + 1..])) { out.truncate(i); out.push(s); }
+    }
     out
 }
+
+fn kept(c: &X) -> bool { match &**c { E::Bin { num: Num::Again, .. } => true, E::AndIf(p, _) | E::OrIf(p, _) => kept(p), _ => false } }
 
 /// The tested value and the constants of `x = 1 OR x = 2`, `x IN [1..3]`.
 fn tests(c: &X) -> Option<(X, Vec<X>)> {
@@ -586,14 +600,26 @@ fn tests(c: &X) -> Option<(X, Vec<X>)> {
     }
 }
 
+/// Whether a condition tests what the one before it left on the stack.
+fn again(c: &X) -> bool {
+    match &**c {
+        E::Bin { op: Op::Eq | Op::Ne, num, w: 1, .. } => *num == Num::Again,
+        E::AndIf(p, _) | E::OrIf(p, _) => again(p),
+        _ => true,
+    }
+}
+
 /// A chain of tests of one value.
 fn select(c: &X, a: &[A], b: &[A]) -> Option<A> {
     let (v, ks) = tests(c)?;
     match b {
-        [A::If(c2, a2, b2)] => {
-            let (v2, k2) = tests(c2)?;
+        [A::If(c2, a2, b2), rest @ ..] if rest.is_empty() || b2.is_empty() && !falls(a2) => {
+            if !again(c2) && !matches!(&*v, E::Tmp { .. }) { return None; }
+            let other = if rest.is_empty() { &b2[..] } else { rest };
+            if let Some((v2, k2)) = tests(c2) { if v2 == v { return Some(A::Select(v, vec![(ks, a.to_vec()), (k2, a2.clone())], other.to_vec())); } }
+            let (v2, k2) = tests(&not(c2))?;
             if v2 != v { return None; }
-            Some(A::Select(v, vec![(ks, a.to_vec()), (k2, a2.clone())], b2.clone()))
+            Some(A::Select(v, vec![(ks, a.to_vec()), (k2, other.to_vec())], a2.clone()))
         }
         [A::Select(v2, arms, d)] if *v2 == v => {
             let mut arms = arms.clone();

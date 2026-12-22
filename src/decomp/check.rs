@@ -151,7 +151,9 @@ fn one(index: &Index, path: &Path, work: &Path, show: bool) -> Report {
             let _ = std::fs::write(Path::new(&d).join(format!("{name}.{p}.1")), t(theirs.names.get(p).and_then(|e| out.texts.get(e))));
             let _ = std::fs::write(Path::new(&d).join(format!("{name}.{p}.2")), t(ours.names.get(p).and_then(|e| twice.as_ref()?.texts.get(e))));
         }
-        let k = a.iter().zip(&b).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));
+        // a jump over code of another length says less than that code does
+        let jump = |x: &str, y: &str| x.starts_with('J') && x.split(' ').next() == y.split(' ').next();
+        let k = a.iter().zip(&b).position(|(x, y)| x != y && !jump(x, y)).unwrap_or(a.len().min(b.len()));
         let part = |v: &[String]| v[k.min(v.len())..(k + 6).min(v.len())].join("; ");
         r.lines.push(format!("DIFFERS{} {p} at {k} of {}/{}: theirs {} / ours {}", if again { " (same statements)" } else { "" }, a.len(), b.len(), part(&a), part(&b)));
     }

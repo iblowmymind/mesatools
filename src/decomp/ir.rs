@@ -10,7 +10,12 @@ pub enum Op { Add, Sub, Mul, Div, Mod, And, Or, Xor, Shift, Rotate, Eq, Ne, Lt, 
 
 /// How the operands of an operator are taken.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-pub enum Num { Signed, Unsigned, Real, Any }
+pub enum Num {
+    Signed, Unsigned, Real, Any,
+    /// For = and #: the value tested was already on the stack, from the test
+    /// before: the next arm of a SELECT.
+    Again,
+}
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum E {
