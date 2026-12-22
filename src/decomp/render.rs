@@ -1338,7 +1338,9 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
         if out.len() == fs.len() || !fs.is_empty() {
             let named = fs.iter().take(out.len()).all(|f| !f.name.is_empty());
             let consts = args.iter().take(out.len()).filter(|a| matches!(&***a, E::K(_) | E::KK(_))).count();
-            if named && out.len() > 2 && consts > 1 { out = out.iter().zip(&fs).map(|(o, f)| format!("{}: {o}", f.name)).collect(); }
+// with names those in the middle can go too
+            let usual: Vec<bool> = out.iter().zip(&fs).map(|(o, f)| { let d = s.default_known(f.sei); fs.len() == args.len() && !d.is_empty() && same_default(o, &d) }).collect();
+            if named && (out.len() > 2 && consts > 1 || usual.contains(&true)) { out = out.iter().zip(&fs).zip(&usual).filter(|x| !x.1).map(|((o, f), _)| format!("{}: {o}", f.name)).collect(); }
         }
         out.join(", ")
     }
