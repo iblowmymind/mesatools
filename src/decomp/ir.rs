@@ -146,6 +146,9 @@ pub fn shared(wd: u32, n: u32) -> bool { SHARED.with(|s| s.borrow().as_ref().is_
 /// An instruction that only computes.
 pub fn pure_inst(code: &[u8]) -> bool { code.len() > 1 && code[0] == 0o370 && matches!(code[1], 0o22..=0o27 | 0o30 | 0o34 | 0o35 | 0o50 | 0o51 | 0o60..=0o63 | 0o100..=0o107 | 0o110 | 0o112..=0o117) }
 
+/// The type of a record of which only the fields' places are known.
+pub const NO_TYPE: u32 = u32::MAX;
+
 pub fn x(e: E) -> X { Rc::new(e) }
 
 impl E {

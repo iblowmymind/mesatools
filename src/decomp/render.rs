@@ -177,6 +177,23 @@ impl<'c, 'a> Ren<'c, 'a> {
             if self.cx.off(e) { return self.val(&self.cx.un(&Rc::new(e.clone())), want); }
         }
         match e {
+            E::Row { t: 0 | NO_TYPE, st, n } => {
+                if want != 0 && s.words(want) == *n { if let Some(r) = self.split_constants(want, st.clone()).and_then(|st| self.fields_value(want, &st, 0)) { return v(r, PRIM, want); } }
+                // a record with fields of just these widths
+                let mut names = vec![];
+                let mut f = vec![];
+                let mut vs = vec![];
+                for (i, (at, bits, val)) in st.iter().enumerate() {
+                    let (w, b) = (at / 16, at % 16);
+                    names.push(format!("{bits}"));
+                    let t = if *bits < 16 { nbits(*bits) } else { raw_type(bits / 16) };
+                    f.push(format!("f{i}({w}:{b}..{}): {t}", b + bits - 1));
+                    vs.push(if *bits < 16 { self.as_int(val, false, ANY).s } else { let x = self.val(val, 0); if *bits == 16 && (x.ty == 0 || s.assignable(T_UNSPEC, x.ty)) { x.s } else { format!("LOOPHOLE[{}, {t}]", x.s) } });
+                }
+                let t = self.type_op(&format!("Fields{}", names.join("x")), format!("MACHINE DEPENDENT RECORD [{}]", f.join(", ")));
+                let r = format!("{t}[{}]", vs.join(", "));
+                if want != 0 && s.words(want) == *n && !s.is_unspec(want) { fit(format!("LOOPHOLE[{r}, {}]", s.type_text(want)), PRIM, want) } else if *n <= 2 { v(format!("LOOPHOLE[{r}, {}]", raw_type(*n)), PRIM, if *n == 1 { T_UNSPEC } else { 0 }) } else { v(r, PRIM, 0) }
+            }
             E::Row { t, st, .. } => match self.fields_value(*t, st, 0) { Some(r) => v(r, PRIM, *t), None => { self.bad("a record's fields"); v("[]", PRIM, *t) } },
             E::All(a, n) => {
                 if let E::K(k) = &**a { if want != 0 && s.words(want) == *n { if let Some(t) = self.const_words(want, &vec![*k; *n as usize]) { return fit(t, PRIM, want); } } }
@@ -1007,6 +1024,11 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
             let bt = { let x = self.val(&b, 0); if x.ty == 0 && x.addr.is_none() { format!("LOOPHOLE[{}, {}POINTER]", x.s, if long { "LONG " } else { "" }) } else { x.s } };
             return fit(format!("DESCRIPTOR[{bt}, {}]", self.as_int(&n, false, ANY).s), PRIM, want);
         }
+        if want != 0 && s.words(want) == e.words() && parts.iter().any(|p| matches!(&**p, E::Row { t: 0 | NO_TYPE, .. })) {
+            let (mut at, mut st) = (0, vec![]);
+            for p in parts { if let E::Row { t: 0 | NO_TYPE, st: q, .. } = &**p { st.extend(q.iter().map(|k| (at + k.0, k.1, k.2.clone()))); } else { st.push((at, p.words() * 16, p.clone())); } at += p.words() * 16; }
+            if let Some(t) = self.split_constants(want, st).and_then(|st| self.fields_value(want, &st, 0)) { return fit(t, PRIM, want); }
+        }
         if want != 0 && s.words(want) == e.words() {
             if let Some(t) = self.construct(want, &|off, n| Some(Rc::new(sub_e(Rc::new(e.clone()), off, n)))) { return fit(t, PRIM, want); }
         }
@@ -1165,6 +1187,11 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
         out.sort_by_key(|x| x.0);
         Some(out)
     }
+    /// The value of a field, which can have another width than its type.
+    fn field_value(&self, t: Ty, st: &[(u32, u32, X)], lo: u32, bits: u32) -> Option<String> {
+        if let [(b, n, val)] = st { if *b == lo && *n == bits { return Some(self.given(val, t)); } }
+        self.fields_value(t, st, lo)
+    }
     pub fn fields_value(&self, t: Ty, st: &[(u32, u32, X)], base: u32) -> Option<String> {
         let s = self.s;
         if let [(b, n, val)] = st { if *b == base && (*n == s.bits(t) || *n == s.words(t) * 16 || (s.bits(t)..=16).contains(n)) { return Some(self.given(val, t)); } }
@@ -1196,7 +1223,9 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
                     let part: Vec<_> = here.iter().filter(|x| x.0 >= base + g.bit && x.0 + x.1 <= base + g.bit + g.bits && x.0 != tb).cloned().collect();
                     if part.is_empty() { if s.default_known(g.sei).is_empty() && s.type_default_known(g.ty).is_empty() && g.bit != a.wd * 16 + a.bd { fv.push(format!("{}: NULL", g.name)); } continue; }
                     used += part.len();
-                    fv.push(format!("{}: {}", g.name, self.fields_value(g.ty, &part, base + g.bit)?));
+                    // bits left over
+                    if g.name.is_empty() && part.iter().all(|p| matches!(&*p.2, E::K(0))) { continue; }
+                    fv.push(format!("{}: {}", g.name, self.field_value(g.ty, &part, base + g.bit, g.bits)?));
                 }
                 let val = format!("{}[{}]", s.id(c), fv.join(", "));
                 out.push(if f.name.is_empty() { val } else { format!("{}: {val}", f.name) });
@@ -1206,7 +1235,7 @@ if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None;
             if part.is_empty() { if s.default_known(f.sei).is_empty() && s.type_default_known(f.ty).is_empty() && !f.name.is_empty() { out.push(format!("{}: NULL", f.name)); } continue; }
             used += part.len();
             if [T_LOCK, T_CONDITION].iter().any(|&t| s.under(f.ty) == s.under(t)) && part.iter().all(|p| matches!(&*p.2, E::K(_) | E::KK(_))) { continue; }
-            let val = self.fields_value(f.ty, &part, lo)?;
+            let val = self.field_value(f.ty, &part, lo, f.bits)?;
             if f.name.is_empty() { return None; }
             out.push(format!("{}: {val}", f.name));
         }

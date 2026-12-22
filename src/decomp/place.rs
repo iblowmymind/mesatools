@@ -121,7 +121,7 @@ impl<'a> Cx<'a> {
             E::Loc { .. } | E::Glo { .. } | E::Mem { .. } | E::Bits { .. } | E::Byte { .. } => self.place(e, 0).map_or(0, |p| p.ty),
             E::Lp(a) if matches!(&**a, E::Str { .. } | E::Room(_)) => s.long_string,
             E::LA { .. } | E::GA { .. } | E::Lp(_) => 0,
-            E::Row { t, .. } => *t,
+            E::Row { t, .. } => if *t == NO_TYPE { 0 } else { *t },
             E::Lint(_) => 0,
             E::Str { .. } | E::Room(_) => T_STRING,
             E::Link(n) => s.link_id(*n as usize).map_or(0, |i| s.st.id_type(i)),

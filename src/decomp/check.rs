@@ -249,7 +249,7 @@ fn meaning(s: &Side, p: (usize, usize), slots: bool) -> Vec<String> {
         let mut put = |t: String| new.push((pc, t));
         let global = |n: u32| s.globals.iter().find(|g| g.0 <= n && n < g.0 + g.1.max(1)).map_or(format!("?{n}"), |g| format!("{}+{}", g.2, n - g.0));
         let link = |n: u32| s.links.get(&n).cloned().unwrap_or_else(|| format!("?{n}"));
-        if let Some(c) = lift::konst(&i) { last.push((first, c as u32)); v.push((pc, match s.entries.get(&(c as usize)) { Some(e) if c > 255 => format!("LI or DESC {e}"), _ => format!("LI {c:x}") })); pc += len; continue; }
+        if let Some(c) = lift::konst(&i) { last.push((first, c as u32)); v.push((pc, match s.entries.get(&(c as usize)) { Some(e) if c > 255 && v.last().is_some_and(|l| l.1.starts_with("GA ")) => format!("LI or DESC {e}"), _ => format!("LI {c:x}") })); pc += len; continue; }
         if let Some(t) = lift::jump_target(&i) {
             targets.push((first + usize::from(matches!(base, "JEP" | "JNEP" | "JEBB" | "JNEBB")), t));
             match base {

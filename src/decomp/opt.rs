@@ -47,6 +47,8 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
     while dead(p) | inline(p) {}
     parts(cx, p);
     types(cx, p);
+    super::rows::settle(cx, p);
+    while dead(p) | inline(p) {}
     Ok(())
 }
 
@@ -690,6 +692,7 @@ fn inline(p: &mut Proc) -> bool {
             i -= 1;
             let S::Set(t, v) = &b.s[i].1 else { continue };
             let E::Tmp { id, .. } = &**t else { continue };
+            if matches!(&**v, E::Row { t: 0, .. }) { continue; }
             if u.get(id) != Some(&1) || d.get(id) != Some(&1) {
                 // constants and addresses can be repeated
                 if !(d.get(id) == Some(&1) && matches!(&**v, E::K(_) | E::KK(_) | E::LA { .. } | E::GA { .. } | E::Link(_))) { continue; }
@@ -916,6 +919,7 @@ fn shorts(p: &mut Proc) -> bool {
 fn sets_tmp(b: &Block) -> Option<(X, X, usize)> {
     if b.s.len() != 1 || !b.x.is_empty() { return None; }
     let (S::Set(t, v), T::Jump(j)) = (&b.s[0].1, &b.t) else { return None };
+    if matches!(&**v, E::Row { t: 0, .. }) { return None; }
     matches!(&**t, E::Tmp { .. }).then(|| (t.clone(), v.clone(), *j))
 }
 

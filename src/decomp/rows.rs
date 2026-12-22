@@ -49,6 +49,10 @@ fn row(cx: &Cx, s: &[(usize, S)]) -> Option<(usize, Vec<(u32, u32, X)>, X, Vec<(
     let mut copies: Vec<(usize, S)> = vec![];
     let mut k = 0;
     while k < s.len() {
+        // values worked out on the way
+        if let (S::Set(d, v), true) = (&s[k].1, !out.is_empty()) {
+            if matches!(&**d, E::Tmp { .. }) && Some(v) != of.as_ref() && !v.any(&mut |e| matches!(e, E::Mem { .. } | E::Loc { lvl: 0, v: 0, .. })) { copies.push(s[k].clone()); k += 1; continue; }
+        }
         let Some(r) = rows.get(&s[k].0) else {
             // a block of words goes through the pointer from a temporary
             let (Some(p), S::Set(d, v)) = (&of, &s[k].1) else { break };
@@ -70,7 +74,8 @@ fn row(cx: &Cx, s: &[(usize, S)]) -> Option<(usize, Vec<(u32, u32, X)>, X, Vec<(
         of = Some(r.p.clone());
         out.push((r.at, r.bits, v));
         k = j;
-        if !r.keep { break; }
+        // (the address of a temporary is loaded again when a call comes between)
+        if !r.keep && !matches!(&*r.p, E::LA { lvl: 0, v: 0, .. }) { break; }
     }
     if out.len() < 2 && !rows.get(&s[0].0).is_some_and(|r| r.keep) { return None; }
     // (copies at the end are no part of it)
@@ -95,8 +100,31 @@ fn whole(cx: &Cx, s: &super::sym::Sym, p: &X, sets: &[(u32, u32, X)]) -> Option<
     }
     // words side by side
     let mut at = sets[0].0;
-    for k in sets { if k.0 != at || k.1 % 16 != 0 { return None; } at += k.1; }
+    for k in sets { if k.0 != at { return None; } at += k.1; }
     let d = x(mem(p.clone(), first, end - first));
     if sets.len() < 2 || !matches!(&*d, E::Loc { v: 0, .. }) { return None; }
+    if sets.iter().any(|k| k.1 % 16 != 0) {
+        // what the temporary is used for will tell the type
+        if at % 16 != 0 || sets[0].0 % 16 != 0 { return None; }
+        return Some(S::Set(d, x(E::Row { t: 0, st: sets.iter().map(|k| (k.0 - first * 16, k.1, k.2.clone())).collect(), n: end - first })));
+    }
     Some(S::Set(d, x(cat_e(sets.iter().map(|k| k.2.clone()).collect()))))
+}
+
+/// Records built in temporaries, once the temporaries have their types.
+pub fn settle(cx: &Cx, p: &mut Proc) {
+    let Some(s) = cx.sym else { return };
+    for b in p.b.iter_mut() {
+        let mut i = 0;
+        while i < b.s.len() {
+            if let S::Set(d, v) = &b.s[i].1 { if let E::Row { t: 0, st, n } = &**v {
+                let t = cx.ty(d);
+                let r = Ren::new(cx, s);
+                let fit = if t != 0 && s.words(t) == *n { r.split_constants(t, st.clone()).filter(|st| r.fields_value(t, st, 0).is_some()) } else { None };
+                let (t, st) = match fit { Some(st) => (t, st), None => (NO_TYPE, st.clone()) };
+                b.s[i].1 = S::Set(d.clone(), x(E::Row { t, st, n: *n }));
+            } }
+            i += 1;
+        }
+    }
 }
