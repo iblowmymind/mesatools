@@ -1,0 +1,14 @@
+//! `decompile`: Mesa source from a module's PrincOps code.
+
+pub mod big;
+pub mod check;
+pub mod emit;
+pub mod input;
+pub mod ir;
+pub mod lift;
+pub mod nosym;
+pub mod opt;
+pub mod place;
+pub mod render;
+pub mod sym;
+pub mod tree;

@@ -456,3 +456,14 @@ impl<'a> Debug<'a> {
         self.new_line(); self.new_line();
     }
 }
+
+/// The contexts and bodies of a symbol table read from a symbol segment
+/// (for `decompile --dump-symbols`).
+pub fn dump_symtab(st: &SymTab) -> String {
+    let mut d = Debug { syms: st, out: String::new(), definitions_only: false };
+    let limit = st.a.top[super::super::alloc::CTX];
+    let mut ctx = SIZE_CTX_NIL;
+    while ctx < limit { d.print_context(ctx); d.new_line(); d.new_line(); ctx += st.ctx_size(ctx); }
+    for bti in st.bodies(ROOT_BTI) { d.print_body(bti) }
+    d.out
+}

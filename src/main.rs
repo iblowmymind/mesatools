@@ -9,6 +9,7 @@ mod bootparm;
 mod compile;
 mod mesac;
 mod config;
+mod decomp;
 mod disasm;
 mod harness;
 mod info;
@@ -73,6 +74,27 @@ enum Cmd {
         /// Hidden: the default
         #[arg(long, hide = true, conflicts_with = "code_only")]
         full: bool,
+    },
+    /// Decompile a BCD, or a listing written by `disassemble`, into Mesa source
+    #[command(visible_alias = "dec")]
+    Decompile {
+        /// The .bcd (a module, or a bound configuration with its code) or the .dis listing
+        input: PathBuf,
+        /// Output source (default: standard output)
+        output: Option<PathBuf>,
+        /// Symbols for names and types: a .symbols file, or a module .bcd that carries its own
+        /// symbol segment (repeatable)
+        #[arg(short, long)]
+        symbols: Vec<PathBuf>,
+        /// Only this module (by name)
+        #[arg(short, long)]
+        module: Option<String>,
+        /// Hidden: print the symbol table instead
+        #[arg(long, hide = true)]
+        dump_symbols: bool,
+        /// Hidden: decompile the archive's BCDs, compile the result and compare the code
+        #[arg(long, hide = true)]
+        archive_test: bool,
     },
     /// Split a bound configuration BCD into its module BCDs plus the C/Mesa .config that binds them
     Unbind {
@@ -551,6 +573,14 @@ fn not_yet(what: &str, why: &str) -> Result<()> {
     bail!("{what} is not implemented yet.\n{why}")
 }
 
+/// A file given with --symbols.
+fn read_symbols(p: &Path) -> Result<disasm::SymSource> {
+    let bytes = std::fs::read(p).with_context(|| format!("reading {}", p.display()))?;
+    let words = words::to_words(&bytes);
+    let bcd = bcd::Bcd::parse(&words).ok();
+    Ok(disasm::SymSource { name: p.display().to_string(), words, bcd })
+}
+
 fn run(cmd: Cmd) -> Result<()> {
     match cmd {
         Cmd::Info { bcd, verbose } => {
@@ -562,10 +592,7 @@ fn run(cmd: Cmd) -> Result<()> {
             let b = bcd::Bcd::read(&bcd)?;
             let mut syms = Vec::new();
             for s in &symbols {
-                let bytes = std::fs::read(s).with_context(|| format!("reading {}", s.display()))?;
-                let words = words::to_words(&bytes);
-                let bcd = bcd::Bcd::parse(&words).ok();
-                syms.push(disasm::SymSource { name: s.display().to_string(), words, bcd });
+                syms.push(read_symbols(s)?);
             }
             let opts = disasm::Options { octal, module };
             let mut text = disasm::disassemble(&b, &syms, &opts)?;
@@ -574,6 +601,24 @@ fn run(cmd: Cmd) -> Result<()> {
                     Ok(rest) => text.push_str(&rest),
                     Err(e) => eprintln!("warning: the listing holds the code only, and needs the BCD to assemble: {e}"),
                 }
+            }
+            write_out(&output, &text)
+        }
+        Cmd::Decompile { input, output, symbols, module, dump_symbols, archive_test } => {
+            if archive_test { print!("{}", decomp::check::run(&input)?); return Ok(()); }
+            let mut syms = Vec::new();
+            for s in &symbols { syms.push(read_symbols(s)?); }
+            let bytes = std::fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
+            let name = input.display().to_string();
+            let units = match bcd::Bcd::parse(&words::to_words(&bytes)) {
+                Ok(b) => decomp::input::from_bcd(&b, &name, &syms, module.as_deref()),
+                Err(e) if input.extension().is_some_and(|x| x.eq_ignore_ascii_case("bcd")) => return Err(e),
+                Err(_) => decomp::input::from_listing(&String::from_utf8_lossy(&bytes), &name, &syms, module.as_deref(), false)?,
+            };
+            let mut text = String::new();
+            for (_, u) in units { let u = u?;
+                if dump_symbols { if let Some(s) = &u.syms { text += &mesac::log::debug::dump_symtab(s); } }
+                else { text += &decomp::emit::module(&u).text; }
             }
             write_out(&output, &text)
         }

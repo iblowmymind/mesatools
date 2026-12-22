@@ -1,0 +1,167 @@
+//! `decompile --archive-test`: decompile the archive's modules, compile the
+//! result with the interfaces and switches of the original, and compare the
+//! code of each procedure.
+
+use super::{emit, input, lift};
+use crate::bcd::Bcd;
+use crate::disasm::{decode, full_len};
+use crate::harness::{self, Index};
+use crate::mesac::symtab::*;
+use crate::words::to_words;
+use anyhow::Result;
+use std::collections::BTreeMap;
+use std::fmt::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+#[derive(Default, Clone)]
+struct Tally { modules: usize, whole: usize, compiled: usize, same_module: usize, procs: usize, written: usize, same: usize, shape: usize }
+
+/// What the test says of one module.
+struct Report { t: Tally, lines: Vec<String>, name: String }
+
+struct Side { code: Vec<u8>, procs: BTreeMap<String, (usize, usize)>, entries: BTreeMap<usize, String> }
+
+fn side(bytes: &[u8]) -> Option<Side> {
+    let b = Bcd::parse(&to_words(bytes)).ok()?;
+    let (_, u) = input::from_bcd(&b, "", &[], None).into_iter().next()?;
+    let u = u.ok()?;
+    let st = u.syms.as_ref()?;
+    let s = super::sym::Sym::new(st);
+    let (mut procs, mut entries) = (BTreeMap::new(), BTreeMap::new());
+    for k in lift::bodies(&s) {
+        if st.bb_kind(k) != body::CALLABLE || st.bb_inline(k) || st.bb_nesting(k) == body::CATCH { continue; }
+        let e = st.bb_entry_index(k);
+        let start = *u.entries.get(e as usize)?;
+        let mut n = s.id(st.bb_id(k));
+        if e == 0 { n = "(main body)".into(); }
+        while procs.contains_key(&n) { n.push('\''); }
+        entries.insert(start, n.clone());
+        procs.insert(n, (start, start + st.bb_bytes(k) as usize));
+    }
+    Some(Side { code: u.code, procs, entries })
+}
+
+/// The instructions of a procedure, free of where the procedure is: its jumps
+/// are relative, calls name what they call, and constants are what they hold.
+fn listing(s: &Side, p: (usize, usize)) -> Vec<String> {
+    let mut v = vec![format!("fsi {}", s.code.get(p.0).copied().unwrap_or(0))];
+    let mut pc = p.0 + 1;
+    while pc < p.1.min(s.code.len()) {
+        let i = decode(&s.code, pc);
+        let ops = &i.operands;
+        let w = if ops.len() == 2 { (ops[0] as usize) << 8 | ops[1] as usize } else { 0 };
+        let t = match i.name.as_str() {
+            "LFC" => format!("LFC {}", s.entries.get(&w).cloned().unwrap_or_else(|| "?".into())),
+            "DESC" if s.entries.contains_key(&w) => format!("DESC {}", s.entries[&w]),
+            "RCFS" | "BLTC" | "BLTCL" | "CAW" | "JIB" | "JIW" => i.name.clone(),
+            "LIW" => match s.entries.get(&w) { _ => format!("LIW {w:x}") },
+            _ => format!("{} {}", i.name, ops.iter().map(|b| format!("{b:x}")).collect::<Vec<_>>().join(" ")),
+        };
+        v.push(t);
+        pc += full_len(&s.code, pc).max(1);
+    }
+    v
+}
+
+fn one(index: &Index, path: &Path, work: &Path, show: bool) -> Report {
+    let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+    let mut r = Report { t: Tally::default(), lines: vec![], name: name.clone() };
+    let Ok(bytes) = std::fs::read(path) else { return r };
+    let Some(theirs) = side(&bytes) else { return r };
+    let Ok(n) = harness::needs(&bytes) else { return r };
+    let _ = std::fs::remove_dir_all(work);
+    let missing = harness::search_dir(index, &n.files, work).unwrap_or_else(|e| vec![e.to_string()]);
+    if !missing.is_empty() { let _ = std::fs::remove_dir_all(work); return r; }
+    let Ok(b) = Bcd::parse(&to_words(&bytes)) else { return r };
+    let Some((_, Ok(u))) = input::from_bcd(&b, &path.display().to_string(), &[], None).into_iter().next() else { return r };
+    r.t.modules = 1;
+    let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| emit::module(&u))) { Ok(o) => o, Err(p) => { r.lines.push(format!("PANIC decompiling: {}", harness::panic_text(&*p))); r.t.procs = theirs.procs.len(); return r; } };
+    if let Some(d) = std::env::var_os("DECOMP_KEEP") { let _ = std::fs::write(Path::new(&d).join(format!("{name}.mesa")), &out.text); }
+    r.t.procs = theirs.procs.len();
+    r.t.written = r.t.procs - out.failed.len().min(r.t.procs);
+    if out.failed.is_empty() { r.t.whole = 1; }
+    for (p, w) in &out.failed { r.lines.push(format!("NOT WRITTEN {p}: {w}")); }
+    let opts = crate::mesac::Options {
+        switches: n.switches.clone(), search: vec![work.to_path_buf()], source_name: n.source.0.clone(),
+        object_name: n.object_name.clone(), source_version: n.source.1, object_version: n.object, compiler: n.compiler, ..Default::default()
+    };
+    let text = source_bytes(&out.text);
+    let c = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::mesac::compile(&text, &opts)));
+    let _ = std::fs::remove_dir_all(work);
+    let obj = match c {
+        Ok(Ok(o)) => match o.object { Some(b) => b, None => {
+            let l: Vec<&str> = o.log.lines().filter(|l| !l.trim().is_empty()).collect();
+            r.lines.push(format!("ERRORS {}", o.errors));
+            for x in l.iter().take(if show { 400 } else { 60 }) { r.lines.push(format!("| {x}")); }
+            return r;
+        } },
+        Ok(Err(e)) => { r.lines.push(format!("ERRORS {e:#}")); return r; }
+        Err(p) => { r.lines.push(format!("PANIC compiling: {}", harness::panic_text(&*p))); return r; }
+    };
+    r.t.compiled = 1;
+    let Some(ours) = side(&obj) else { r.lines.push("our object is unreadable".into()); return r };
+    let failed: Vec<&String> = out.failed.iter().map(|f| &f.0).collect();
+    for (p, &at) in &theirs.procs {
+        if failed.iter().any(|f| *f == p) || p == "(main body)" && failed.iter().any(|f| f.eq_ignore_ascii_case(&u.name)) { continue; }
+        let Some(&us) = ours.procs.get(p) else { r.lines.push(format!("MISSING {p}")); continue };
+        let (a, b) = (listing(&theirs, at), listing(&ours, us));
+        if a == b { r.t.same += 1; r.t.shape += 1; continue; }
+        let ops = |v: &[String]| v.iter().skip(1).map(|s| s.split(' ').next().unwrap().trim_end_matches(|c: char| c.is_ascii_digit()).to_string()).collect::<Vec<_>>();
+        if ops(&a) == ops(&b) { r.t.shape += 1; }
+        let k = a.iter().zip(&b).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));
+        let part = |v: &[String]| v[k.min(v.len())..(k + 6).min(v.len())].join("; ");
+        r.lines.push(format!("DIFFERS {p} at {k} of {}/{}: theirs {} / ours {}", a.len(), b.len(), part(&a), part(&b)));
+    }
+    if r.t.same == r.t.procs && theirs.code == ours.code { r.t.same_module = 1; }
+    r
+}
+
+/// The text as the compiler reads it: CR line ends and `_` for the arrow.
+pub fn source_bytes(t: &str) -> Vec<u8> { t.replace('←', "_").replace('\n', "\r").into_bytes() }
+
+/// Test the BCDs under `target`, or those a file lists.
+pub fn run(target: &Path) -> Result<String> {
+    let root = std::env::var_os("MESA_ARCHIVE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(harness::ARCHIVE));
+    let index = Index::build(&root);
+    let mut files: Vec<PathBuf> = if target.extension().is_some_and(|e| e == "txt") {
+        std::fs::read_to_string(target)?.lines().map(|l| root.join(l.trim())).collect()
+    } else if target.is_dir() { harness::sources(target).into_iter().filter_map(|s| s.1).collect() } else { vec![target.to_path_buf()] };
+    files.dedup();
+    let show = files.len() == 1;
+    let next = AtomicUsize::new(0);
+    let all: Mutex<Vec<(usize, Report)>> = Mutex::new(vec![]);
+    let hook = std::panic::take_hook();
+    if std::env::var_os("MESAC_PANICS").is_none() { std::panic::set_hook(Box::new(|_| {})); }
+    let n = std::thread::available_parallelism().map_or(2, |n| n.get()).min(files.len().max(1));
+    std::thread::scope(|sc| {
+        for k in 0..n {
+            let (next, all, files, index) = (&next, &all, &files, &index);
+            let _ = std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(sc, move || {
+                let work = std::env::temp_dir().join(format!("decomp-check-{}-{k}", std::process::id()));
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(f) = files.get(i) else { break };
+                    let r = one(index, f, &work, show);
+                    all.lock().unwrap().push((i, r));
+                }
+            });
+        }
+    });
+    std::panic::set_hook(hook);
+    let mut all = all.into_inner().unwrap();
+    all.sort_by_key(|a| a.0);
+    let mut o = String::new();
+    let mut t = Tally::default();
+    for (i, r) in &all {
+        let a = &r.t;
+        t.modules += a.modules; t.whole += a.whole; t.compiled += a.compiled; t.same_module += a.same_module; t.procs += a.procs; t.written += a.written; t.same += a.same; t.shape += a.shape;
+        if a.modules == 0 { continue; }
+        writeln!(o, "{} ({}): {}/{} procedures the same{}", r.name, files[*i].strip_prefix(&root).unwrap_or(&files[*i]).display(), a.same, a.procs, if a.same_module == 1 { ", code identical" } else if a.compiled == 0 { ", NOT COMPILED" } else { "" })?;
+        for l in &r.lines { writeln!(o, "  {l}")?; }
+    }
+    writeln!(o, "{} modules: {} written whole, {} compile, {} with identical code; {} procedures: {} written, {} compile to the same instructions, {} more to the same but for operands",
+        t.modules, t.whole, t.compiled, t.same_module, t.procs, t.written, t.same, t.shape - t.same)?;
+    Ok(o)
+}

@@ -1,0 +1,206 @@
+//! What the decompiler works from: one module's code, entry vector, links
+//! and (when there are any) symbols, read from a BCD or from a listing that
+//! `disassemble` wrote.
+
+use crate::asm;
+use crate::bcd::{Bcd, Module, FT_NULL, FT_SELF};
+use crate::disasm::{module_code, SymSource};
+use crate::info::link_name;
+use crate::mesac::copier::symtab_from_segment;
+use crate::mesac::symtab::SymTab;
+use crate::symbols::{SymbolTable, KNOWN_VERSIONS};
+use crate::words::*;
+use anyhow::{bail, Result};
+use std::collections::BTreeMap;
+
+/// A control link as the code names it: `EFCn` uses link n.
+#[derive(Clone, Debug, Default)]
+pub struct LinkRef {
+    /// The interface or module it goes to ("Heap"), and the item in it.
+    pub module: String,
+    pub item: Option<u32>,
+    /// proc, signal, var or type
+    pub kind: String,
+}
+
+/// An interface the module exports: its name, and for each item the entry
+/// of this module that implements it.
+#[derive(Clone, Debug, Default)]
+pub struct ExportRef { pub name: String }
+
+pub struct Unit {
+    pub name: String,
+    /// The module's code from its code base on.
+    pub code: Vec<u8>,
+    /// Byte pcs of the procedures, by entry index.
+    pub entries: Vec<usize>,
+    /// Procedure names by entry index, where they are known without symbols.
+    pub names: BTreeMap<usize, String>,
+    pub links: Vec<LinkRef>,
+    pub imports: Vec<String>,
+    pub exports: Vec<ExportRef>,
+    pub syms: Option<SymTab>,
+    /// Where the code and the symbols came from, for the heading.
+    pub source: String,
+    pub sym_source: String,
+    pub source_file: String,
+}
+
+impl Unit {
+    /// The characters of the StringBody at word `wd` of the code.
+    pub fn string(&self, wd: usize) -> Option<Vec<u8>> {
+        let w = |k: usize| Some((*self.code.get(k * 2)? as usize) << 8 | *self.code.get(k * 2 + 1)? as usize);
+        let (len, max) = (w(wd)?, w(wd + 1)?);
+        if len != max && (len + 1) & !1 != max { return None; }
+        Some(self.code.get(wd * 2 + 4..wd * 2 + 4 + len)?.to_vec())
+    }
+}
+
+/// `Heap[3] (proc)`, `Module.4 (proc)`, `NIL`: what `info::link_name` prints.
+pub fn parse_link(s: &str) -> LinkRef {
+    let s = s.trim();
+    let (body, kind) = match s.rsplit_once(" (") { Some((b, k)) => (b.trim(), k.trim_end_matches(')').to_string()), None => (s, String::new()) };
+    if let Some((m, i)) = body.strip_suffix(']').and_then(|b| b.split_once('[')) {
+        return LinkRef { module: m.to_string(), item: i.trim().parse().ok(), kind };
+    }
+    if let Some((m, i)) = body.rsplit_once('.') {
+        if let Ok(i) = i.parse() { return LinkRef { module: m.to_string(), item: Some(i), kind }; }
+    }
+    LinkRef { module: body.to_string(), item: None, kind }
+}
+
+/// The words of module `m`'s symbol segment: its own, one of the same
+/// version in the file, or one from the --symbols files.
+fn symbols_for(b: &Bcd, m: &Module, syms: &[SymSource]) -> Option<(SymTab, String)> {
+    let stamp = if m.file == FT_SELF || m.file == FT_NULL { Some(b.version()) } else { b.file(m.file).map(|f| f.version) };
+    let own = || -> Option<&[u16]> {
+        let sg = b.segment(m.sseg)?;
+        b.segment_words(&sg)?;
+        b.file.get((sg.base as usize).checked_sub(1)? * WORDS_PER_PAGE..)
+    };
+    if let Some(w) = own() {
+        if let Some(st) = open(w) { return Some((st, "its own symbols".into())); }
+    }
+    if let Some(stamp) = stamp {
+        if let Some(st) = crate::sword::syms::find_segment(&b.file, stamp).and_then(|p| open(&b.file[p..])) {
+            return Some((st, "symbols in the same file".into()));
+        }
+        for s in syms {
+            if let Some(st) = crate::sword::syms::find_segment(&s.words, stamp).and_then(|p| open(&s.words[p..])) {
+                return Some((st, format!("symbols from {}", base_name(&s.name))));
+            }
+        }
+    }
+    symbols_by_name(&b.name(m.name), syms)
+}
+
+/// The symbols of a module called `name` in the --symbols files, whatever its version.
+fn symbols_by_name(name: &str, syms: &[SymSource]) -> Option<(SymTab, String)> {
+    for s in syms {
+        let Some(sb) = &s.bcd else { continue };
+        for sm in sb.modules() {
+            if !sb.name(sm.name).eq_ignore_ascii_case(name) { continue; }
+            let Some(sg) = sb.segment(sm.sseg) else { continue };
+            if sb.segment_words(&sg).is_none() { continue; }
+            if let Some(st) = sb.file.get((sg.base as usize - 1) * WORDS_PER_PAGE..).and_then(open) {
+                return Some((st, format!("symbols from {}", base_name(&s.name))));
+            }
+        }
+    }
+    None
+}
+
+fn base_name(p: &str) -> String { p.rsplit(['/', '\\']).next().unwrap_or(p).to_string() }
+
+/// Read a symbol segment, if it is one and its tables hold together.
+fn open(seg: &[u16]) -> Option<SymTab> {
+    if !KNOWN_VERSIONS.contains(seg.first()?) { return None; }
+    SymbolTable::parse(seg).ok()?;
+    Some(symtab_from_segment(seg))
+}
+
+/// The modules of a BCD (those named `want`, if given).  A module whose
+/// code can't be read comes back as the reason.
+pub fn from_bcd(b: &Bcd, file: &str, syms: &[SymSource], want: Option<&str>) -> Vec<(String, Result<Unit>)> {
+    let mut v = Vec::new();
+    for m in b.modules() {
+        let name = b.name(m.name);
+        if want.is_some_and(|w| !w.eq_ignore_ascii_case(&name)) { continue; }
+        v.push((name.clone(), module_unit(b, &m, file, syms)));
+    }
+    v
+}
+
+fn module_unit(b: &Bcd, m: &Module, file: &str, syms: &[SymSource]) -> Result<Unit> {
+    let name = b.name(m.name);
+    let (syms, sym_source) = match symbols_for(b, m, syms) { Some((s, n)) => (Some(s), n), None => (None, "no symbols".into()) };
+    if b.definitions() { bail!("{name} is a DEFINITIONS module: it has no code to decompile") }
+    let mc = module_code(b, m)?;
+    let nbytes = (mc.seg.len() - mc.base.min(mc.seg.len())) * 2;
+    let len = if mc.length == 0 || mc.length > nbytes { nbytes } else { mc.length };
+    let code = bytes_from(mc.seg, mc.base * 2, len);
+    let raw = b.links(m.links);
+    let links = raw.iter().rev().map(|l| parse_link(&link_name(b, *l))).collect();
+    let gfi = b.module_gfi(m.off);
+    let mut exports: Vec<ExportRef> = Vec::new();
+    for e in b.exports() {
+        if b.n_modules() > 1 && !e.links.iter().any(|l| l.gfi() == gfi && !l.is_null()) { continue; }
+        exports.push(ExportRef { name: b.name(e.name) });
+    }
+    let source_file = b.file(b.source_file()).map(|f| b.name(f.name)).unwrap_or_default();
+    Ok(Unit {
+        name, code, links, syms, sym_source, exports,
+        entries: b.entries(m.entries).iter().map(|&p| p as usize).collect(),
+        names: BTreeMap::new(),
+        imports: b.imports().iter().map(|i| b.name(i.name)).collect(),
+        source: base_name(file),
+        source_file,
+    })
+}
+
+/// The modules of a `disassemble` listing.  It holds the code, the links
+/// and the procedure names, but no types or variable names; `syms` can add them.
+pub fn from_listing(text: &str, file: &str, syms: &[SymSource], want: Option<&str>, octal: bool) -> Result<Vec<(String, Result<Unit>)>> {
+    let mods = asm::parse_listing(text, file, octal)?;
+    if mods.is_empty() { bail!("{file} has no module code: it is not a BCD, nor a listing written by `disassemble`") }
+    let lines: Vec<&str> = text.lines().collect();
+    let mut v = Vec::new();
+    for (i, m) in mods.iter().enumerate() {
+        if want.is_some_and(|w| !w.eq_ignore_ascii_case(&m.name)) { continue; }
+        let end = mods.get(i + 1).map_or(lines.len(), |n| n.lineno.saturating_sub(2));
+        let mut code = vec![0u8; m.length.unwrap_or(0)];
+        for l in &m.lines {
+            if code.len() < l.pc + l.bytes.len() { code.resize(l.pc + l.bytes.len(), 0); }
+            code[l.pc..l.pc + l.bytes.len()].copy_from_slice(&l.bytes);
+        }
+        let (mut entries, mut names, mut links) = (BTreeMap::new(), BTreeMap::new(), Vec::new());
+        let mut in_links = false;
+        for l in &lines[m.lineno.min(lines.len())..end.max(m.lineno).min(lines.len())] {
+            let t = l.trim();
+            if t.starts_with("-- links") { in_links = true; continue; }
+            if in_links {
+                let link = t.strip_prefix("--").and_then(|r| r.split_once(':')).filter(|(k, _)| k.trim().parse::<usize>().is_ok());
+                match link { Some((_, n)) => { links.push(parse_link(n)); continue }, None => in_links = false }
+            }
+            // entry 2: Insert   (fsi 1)   (pc 0xe)
+            let Some((k, rest)) = t.strip_prefix("entry ").and_then(|r| r.split_once(": ")) else { continue };
+            let Ok(k) = k.parse::<usize>() else { continue };
+            let name = rest.split_whitespace().next().unwrap_or("").to_string();
+            let pc = rest.rsplit_once("(pc 0x").and_then(|(_, p)| usize::from_str_radix(p.trim_end_matches(')'), 16).ok());
+            if let Some(pc) = pc { entries.insert(k, pc); names.insert(k, name); }
+        }
+        let n = entries.keys().next_back().map_or(0, |k| k + 1);
+        let mut imports: Vec<String> = Vec::new();
+        for l in &links { if l.item.is_some() && !imports.contains(&l.module) { imports.push(l.module.clone()); } }
+        let (st, sym_source) = match symbols_by_name(&m.name, syms) { Some((s, n)) => (Some(s), n), None => (None, "no symbols".into()) };
+        v.push((m.name.clone(), Ok(Unit {
+            name: m.name.clone(), code, links, imports, syms: st, sym_source,
+            entries: (0..n).map(|k| entries.get(&k).copied().unwrap_or(0)).collect(),
+            names,
+            exports: Vec::new(),
+            source: base_name(file),
+            source_file: String::new(),
+        })));
+    }
+    Ok(v)
+}

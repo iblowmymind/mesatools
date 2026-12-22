@@ -1,0 +1,1197 @@
+//! Stack code to expressions: every basic block is run with expressions on
+//! the evaluation stack, giving statements and a jump.
+//!
+//! Values above the stack pointer are kept too, because REC and REC2 push
+//! the last popped words again.  Where paths with different stacks meet, a
+//! temporary is set at the end of each.
+
+use super::ir::*;
+use super::place::*;
+use super::sym::*;
+use crate::disasm::{decode, full_len, Inst};
+use crate::mesac::symops::BitAddress;
+use crate::mesac::symtab::*;
+use anyhow::{anyhow, bail, Result};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind { Proc(u32), Catch(u32) }
+
+/// The variables a pc can see.
+#[derive(Clone, Debug, Default)]
+pub struct Scope {
+    /// For each level: variables with the pcs they are visible at.
+    pub levels: Vec<Vec<(usize, usize, Field)>>,
+    /// Blocks with declarations of their own: pcs and variables.
+    pub blocks: Vec<(usize, usize, Vec<Field>)>,
+}
+
+/// A procedure or catch phrase as blocks.
+#[derive(Clone, Debug)]
+pub struct Proc {
+    pub kind: Kind,
+    pub b: Vec<Block>,
+    pub body: u32,
+    pub scope: Scope,
+    pub params: u32,
+    pub param_tmp: u32,
+    pub results: u32,
+    pub entry_lock: Option<X>,
+    /// Loc words of string literals: (word in the frame, word in the code).
+    pub strings: Vec<(u32, u32, u32)>,
+    pub start: usize,
+    pub end: usize,
+}
+
+pub const NO_BODY: u32 = BT_NULL;
+
+#[derive(Clone, Debug)]
+struct Slot { e: X, k: u32, n: u32 }
+
+pub struct Lifter<'c, 'a> {
+    cx: &'c Cx<'a>,
+    kind: Kind,
+    scope: Scope,
+    has_link: bool,
+    st: Vec<Slot>,
+    sp: usize,
+    out: Vec<(usize, S)>,
+    pc: usize,
+    taken: BTreeSet<(u32, u32)>,
+    param: X,
+    nparams: u32,
+    entry: usize,
+    results: Option<u32>,
+}
+
+/// The bodies of the module in the symbol table.
+pub fn bodies(s: &Sym) -> Vec<u32> { crate::sword::syms::bodies(s.st) }
+
+pub fn body_of(s: &Sym, k: Kind) -> u32 {
+    bodies(s).into_iter().find(|&b| s.st.bb_kind(b) == body::CALLABLE && !s.st.bb_inline(b) && match k {
+        Kind::Proc(e) => s.st.bb_nesting(b) != body::CATCH && s.st.bb_entry_index(b) == e,
+        Kind::Catch(c) => s.st.bb_nesting(b) == body::CATCH && s.st.bb_catch_index(b) == c,
+    }).unwrap_or(NO_BODY)
+}
+
+fn parent(s: &Sym, mut b: u32) -> u32 {
+    for _ in 0..100000 { if s.st.bb_link_which(b) == body::PARENT { return s.st.bb_link_index(b); } b = s.st.bb_link_index(b); if b == BT_NULL { break; } }
+    BT_NULL
+}
+fn sons(s: &Sym, b: u32) -> Vec<u32> {
+    let mut v = vec![];
+    let mut c = s.st.bb_first_son(b);
+    while c != BT_NULL && v.len() < 20000 { v.push(c); if s.st.bb_link_which(c) == body::PARENT { break; } c = s.st.bb_link_index(c); }
+    v
+}
+
+/// The enclosing procedure or catch phrase of a body.
+pub fn outer(s: &Sym, b: u32) -> u32 {
+    let mut p = parent(s, b);
+    while p != BT_NULL && s.st.bb_kind(p) == body::OTHER { p = parent(s, p); }
+    p
+}
+
+/// Whether a body has procedures inside it.
+pub fn has_inner(s: &Sym, b: u32) -> bool {
+    sons(s, b).into_iter().any(|c| if s.st.bb_kind(c) == body::CALLABLE && s.st.bb_nesting(c) != body::CATCH { !s.st.bb_inline(c) } else { has_inner(s, c) })
+}
+
+fn arg_vars(s: &Sym, b: u32) -> Vec<Field> {
+    let t = s.st.bb_io_type(b);
+    let u = s.under(t);
+    if u == 0 || s.st.cons_tag(u) != tc::TRANSFER { return vec![]; }
+    let mut v = vec![];
+    for r in [s.st.xfer_type_in(u), s.st.xfer_type_out(u)] {
+        let r = s.under(r);
+        if r != 0 && s.st.cons_tag(r) == tc::RECORD { v.extend(s.vars(s.st.rec_field_ctx(r))); }
+    }
+    v
+}
+
+pub fn scope(s: &Sym, b: u32, start: usize) -> Scope {
+    let mut sc = scope_all(s, b, start);
+    // nothing in the text can name these
+    for l in sc.levels.iter_mut() { l.retain(|f| !f.2.name.is_empty()); }
+    for b in sc.blocks.iter_mut() { b.2.retain(|f| !f.name.is_empty()); }
+    sc
+}
+fn scope_all(s: &Sym, b: u32, start: usize) -> Scope {
+    let mut sc = Scope::default();
+    if b == NO_BODY { return sc; }
+    let whole = |v: Vec<Field>| -> Vec<(usize, usize, Field)> { v.into_iter().map(|f| (0, usize::MAX, f)).collect() };
+    // its own frame
+    let mut own = vec![];
+    if s.st.bb_nesting(b) != body::CATCH { own.extend(whole(arg_vars(s, b))); }
+    if b != ROOT_BTI { own.extend(whole(s.vars(s.st.bb_local_ctx(b)))); }
+    let mut stack = sons(s, b);
+    while let Some(c) = stack.pop() {
+        if s.st.bb_kind(c) != body::OTHER { continue; }
+        stack.extend(sons(s, c));
+        let v = s.vars(s.st.bb_local_ctx(c));
+        if v.is_empty() || s.st.bb_info_mark(c) != body::EXTERNAL { continue; }
+        let lo = start + s.st.bb_rel_offset(c) as usize;
+        let hi = lo + s.st.bb_bytes(c) as usize;
+        for f in &v { own.push((lo, hi, f.clone())); }
+        sc.blocks.push((lo, hi, v));
+    }
+    sc.levels.push(own);
+    // the frames around it
+    let mut b = b;
+    while b != ROOT_BTI && s.st.bb_nesting(b) != body::OUTER {
+        let mut v = vec![];
+        let mut p = parent(s, b);
+        while p != BT_NULL && s.st.bb_kind(p) == body::OTHER { v.extend(whole(s.vars(s.st.bb_local_ctx(p)))); p = parent(s, p); }
+        if p == BT_NULL { break; }
+        if p != ROOT_BTI { v.extend(whole(s.vars(s.st.bb_local_ctx(p)))); }
+        if s.st.bb_nesting(p) != body::CATCH { v.extend(whole(arg_vars(s, p))); }
+        sc.levels.push(v);
+        b = p;
+    }
+    sc
+}
+
+impl Scope {
+    /// The variable at word `wd` of level `lvl`, the innermost at `pc`.
+    pub fn var(&self, lvl: u32, wd: u32, pc: usize) -> Option<&Field> {
+        let bit = wd * 16;
+        self.levels.get(lvl as usize)?.iter()
+            .filter(|(lo, hi, f)| *lo <= pc && pc <= *hi && f.bit < bit + 16 && bit < f.bit + f.bits.max(1))
+            .min_by_key(|(lo, hi, _)| hi - lo).map(|v| &v.2)
+    }
+}
+
+/// `LL5` as ("LL", 5).
+fn split(name: &str) -> (&str, Option<u32>) {
+    let i = name.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    (&name[..i], name[i..].parse().ok())
+}
+
+struct Flow { leaders: BTreeSet<usize>, insts: BTreeMap<usize, Inst> }
+
+fn jump_target(i: &Inst) -> Option<usize> {
+    let rel = |d: i32| Some((i.pc as i64 + d as i64) as usize);
+    let sb = |b: u8| b as i8 as i32;
+    match (i.name.as_str(), i.operands.as_slice()) {
+        ("JZ3" | "JNZ3", _) => rel(3),
+        ("JZ4" | "JNZ4", _) => rel(4),
+        ("JEP" | "JNEP", [b]) => rel((b & 15) as i32 + 4),
+        ("JEBB" | "JNEBB", [_, d]) => rel(sb(*d)),
+        ("JW", [h, l]) => rel(i16::from_be_bytes([*h, *l]) as i32),
+        ("JB" | "JEB" | "JNEB" | "JLB" | "JGEB" | "JGB" | "JLEB" | "JULB" | "JUGEB" | "JUGB" | "JULEB" | "JZB" | "JNZB" | "JDEB" | "JDNEB", [d]) => rel(sb(*d)),
+        (n, _) => match split(n) { ("J", Some(k)) => rel(k as i32), _ => None },
+    }
+}
+
+fn is_goto(n: &str) -> bool { n == "JB" || n == "JW" || matches!(split(n), ("J", Some(_))) }
+fn never_returns(i: &Inst) -> bool { i.name == "KFCB" && (0o42..=0o47).contains(&i.operands[0]) }
+
+pub fn word(code: &[u8], wd: usize) -> Option<u16> { Some((*code.get(wd * 2)? as u16) << 8 | *code.get(wd * 2 + 1)? as u16) }
+
+fn table(code: &[u8], i: &Inst, n: usize) -> Result<Vec<usize>> {
+    let wd = (i.operands[0] as usize) << 8 | i.operands[1] as usize;
+    (0..n).map(|k| {
+        let d = if i.name == "JIB" { code.get(wd * 2 + k).map(|&b| b as i8 as i64) } else { word(code, wd + k).map(|w| w as i16 as i64) };
+        let t = i.pc as i64 + d.ok_or_else(|| anyhow!("jump table past the code"))?;
+        if t < 0 || t as usize >= code.len() { bail!("jump table entry out of the code") }
+        Ok(t as usize)
+    }).collect()
+}
+
+/// Every instruction reachable from `start`, and where blocks begin.
+fn flow(code: &[u8], start: usize, extra: &[usize]) -> Result<Flow> {
+    let mut f = Flow { leaders: BTreeSet::new(), insts: BTreeMap::new() };
+    let mut work = vec![start];
+    work.extend(extra);
+    f.leaders.extend(work.iter());
+    while let Some(mut pc) = work.pop() {
+        loop {
+            if f.insts.contains_key(&pc) { break; }
+            if pc >= code.len() { bail!("the code runs off its end") }
+            let i = decode(code, pc);
+            let len = full_len(code, pc);
+            if pc + len > code.len() || i.name.starts_with('?') || i.name.starts_with("ESC") { bail!("undefined instruction at {pc:#x}") }
+            let next = pc + len;
+            let mut stop = is_goto(&i.name) || i.name == "RET" || i.name == "JS";
+            if let Some(t) = jump_target(&i) {
+                if t >= code.len() { bail!("a jump out of the code at {pc:#x}") }
+                f.leaders.insert(t);
+                work.push(t);
+                if !stop { f.leaders.insert(next); }
+            }
+            if i.name == "JIB" || i.name == "JIW" {
+                // the limit was just loaded
+                let lim = f.insts.range(..pc).next_back().map(|(_, l)| konst(l)).unwrap_or(None).ok_or_else(|| anyhow!("jump table without a limit"))?;
+                for t in table(code, &i, lim as usize)? { f.leaders.insert(t); work.push(t); }
+                f.leaders.insert(next);
+            }
+            if never_returns(&i) { stop = true; }
+            f.insts.insert(pc, i);
+            if stop { break; }
+            pc = next;
+        }
+    }
+    Ok(f)
+}
+
+fn konst(i: &Inst) -> Option<u16> {
+    Some(match (i.name.as_str(), i.operands.as_slice()) {
+        ("LIN1", _) => 0xFFFF,
+        ("LINI", _) => 0x8000,
+        ("LIB", [b]) => *b as u16,
+        ("LIW", [h, l]) => (*h as u16) << 8 | *l as u16,
+        ("LINB", [b]) => 0xFF00 | *b as u16,
+        ("LIHB", [b]) => (*b as u16) << 8,
+        (n, _) => match split(n) { ("LI", Some(k)) => k as u16, _ => return None },
+    })
+}
+
+/// Words popped and pushed by ESC instructions lifted as they are: operand
+/// widths, result words.
+fn esc_shape(a: u8) -> Option<(&'static [u32], u32)> {
+    Some(match a {
+        0o6 => (&[2, 2, 2], 0), 0o7 => (&[1], 0), 0o10 => (&[1, 1], 0), 0o11 => (&[1, 1], 3),
+        0o12 => (&[1], 1), 0o13 => (&[1], 0), 0o17 => (&[1], 0), 0o20 | 0o21 => (&[], 0),
+        0o47 => (&[2, 1, 2], 0), 0o50 => (&[2, 1, 2], 1), 0o51 => (&[1, 1, 2], 1),
+        0o52 => (&[1, 1, 2], 1), 0o53 => (&[1], 0), 0o54 => (&[1, 1, 2, 1, 1, 1, 1], 1), 0o55 | 0o56 => (&[2, 1, 1, 2, 1], 0), 0o57 => (&[], 2),
+        0o100..=0o103 | 0o112 => (&[2, 2], 2), 0o104 => (&[2, 2], 1), 0o105 | 0o106 | 0o113 | 0o116 => (&[2], 2), 0o107 | 0o110 | 0o114 | 0o115 => (&[2], 1), 0o111 => (&[1], 1), 0o117 => (&[2, 1], 2),
+        0o165 => (&[2], 0), 0o175 => (&[], 2), 0o160..=0o163 | 0o167 => (&[1], 0), 0o164 => (&[1], 0), 0o166 => (&[1], 0), 0o170..=0o173 | 0o177 => (&[], 1), 0o174 | 0o176 => (&[], 1),
+        0o200 => (&[1], 1), 0o201 => (&[1, 1], 0), 0o213 => (&[], 0),
+        _ => return None,
+    })
+}
+
+impl<'c, 'a> Lifter<'c, 'a> {
+    /// Lift a procedure or a catch phrase.
+    pub fn lift(cx: &'c Cx<'a>, kind: Kind, start: usize, body: u32, extra: &[usize]) -> Result<Proc> {
+        let sc = cx.sym.map(|s| scope(s, body, start)).unwrap_or_default();
+        *cx.frame.borrow_mut() = sc.levels.iter().map(|l| l.iter().map(|v| v.2.clone()).collect()).collect();
+        let (mut np, mut nr) = (None, None);
+        if let (Some(s), Kind::Proc(e)) = (cx.sym, kind) {
+            let t = if e == 0 && body != NO_BODY { s.st.bb_io_type(body) } else { cx.procs.get(&e).map_or(if body != NO_BODY { s.st.bb_io_type(body) } else { 0 }, |&i| s.st.id_type(i)) };
+            if let Some(a) = s.args(t, false) { np = Some(a.iter().map(|f| s.words(f.ty)).sum::<u32>()); }
+            if let Some(a) = s.args(t, true) { nr = Some(a.iter().map(|f| s.words(f.ty)).sum::<u32>()); }
+        }
+        if matches!(kind, Kind::Catch(_)) { np = Some(0); }
+        // a larger record comes as a pointer to it (see `big`)
+        if np.is_some_and(|n| n > 12) { np = Some(1); }
+        if nr.is_some_and(|n| n > 12) { nr = Some(1); }
+        let tries = match np { Some(n) => n..=n, None => 0..=12 };
+        let mut err = anyhow!("?");
+        for n in tries {
+            let mark = cx.next_tmp.get();
+            let param = cx.new_tmp(n.max(1), 0);
+            let mut l = Lifter { cx, kind, scope: sc.clone(), has_link: matches!(kind, Kind::Catch(_)), st: vec![], sp: 0, out: vec![], pc: start, taken: BTreeSet::new(), param, nparams: n, entry: start, results: nr };
+            match l.run(start, body, extra) {
+                Ok(p) => return Ok(p),
+                Err(e) => { cx.next_tmp.set(mark); err = e; if !err.to_string().contains("underflow") { break; } }
+            }
+        }
+        Err(err)
+    }
+
+    fn run(&mut self, start: usize, body: u32, extra: &[usize]) -> Result<Proc> {
+        let code = &self.cx.u.code;
+        // the byte at a procedure's entry pc is its frame size index
+        let first = if matches!(self.kind, Kind::Proc(_)) { start + 1 } else { start };
+        self.entry = first;
+        let f = flow(code, first, extra)?;
+        for i in f.insts.values() {
+            let (n, k) = split(&i.name);
+            let wd = match (n, k, i.operands.as_slice()) { ("LA", Some(k), _) => k, ("LAB" | "AL0IB", None, [b]) => *b as u32, ("LAW", None, [h, l]) => (*h as u32) << 8 | *l as u32, _ => continue };
+            self.taken.insert((0, wd));
+            if let Some(v) = self.scope.var(0, wd, i.pc) { for w in v.bit / 16..(v.bit + v.bits).div_ceil(16) { self.taken.insert((0, w)); } }
+        }
+        let leaders: Vec<usize> = f.leaders.iter().copied().filter(|p| f.insts.contains_key(p)).collect();
+        let index: HashMap<usize, usize> = leaders.iter().enumerate().map(|(i, &p)| (p, i)).collect();
+        let n = leaders.len();
+        // successors, for an order that sees the jumps into a block first
+        let mut succ: Vec<Vec<usize>> = vec![vec![]; n];
+        let mut last: Vec<usize> = vec![0; n];
+        for (i, &p) in leaders.iter().enumerate() {
+            let mut pc = p;
+            loop {
+                let ins = &f.insts[&pc];
+                let next = pc + ins.len;
+                last[i] = pc;
+                let t = jump_target(ins).map(|t| index[&t]);
+                if ins.name == "RET" || never_returns(ins) || ins.name == "JS" { break; }
+                if is_goto(&ins.name) { succ[i].extend(t); break; }
+                if ins.name == "JIB" || ins.name == "JIW" {
+                    let lim = f.insts.range(..pc).next_back().and_then(|(_, l)| konst(l)).unwrap_or(0);
+                    for t in table(code, ins, lim as usize)? { succ[i].push(index[&t]); }
+                    succ[i].push(index[&next]);
+                    break;
+                }
+                if let Some(t) = t { succ[i].push(t); succ[i].push(index[&next]); break; }
+                if let Some(&t) = index.get(&next) { succ[i].push(t); break; }
+                pc = next;
+            }
+        }
+        let e0 = index[&first];
+        let mut roots = vec![e0];
+        roots.extend(extra.iter().filter_map(|p| index.get(p).copied()));
+        let order = rpo(&succ, &roots);
+        let pos: HashMap<usize, usize> = order.iter().enumerate().map(|(k, &b)| (b, k)).collect();
+        let mut preds: Vec<Vec<usize>> = vec![vec![]; n];
+        for &b in &order { for &t in &succ[b] { if !preds[t].contains(&b) { preds[t].push(b); } } }
+        // words above the stack pointer each block pushes again first
+        let need: Vec<usize> = leaders.iter().zip(&last).map(|(&p, &l)| stale_need(&f, p, l)).collect();
+
+        let mut blocks: Vec<Option<Block>> = vec![None; n];
+        let mut exits: Vec<Option<(Vec<Slot>, usize)>> = vec![None; n];
+        // the temporaries that stand for a block's entry stack
+        let mut phis: HashMap<usize, (usize, Vec<X>)> = HashMap::new();
+        for &b in &order {
+            let done: Vec<usize> = preds[b].iter().copied().filter(|p| exits[*p].is_some()).collect();
+            let later = done.len() < preds[b].len();
+            if b == e0 {
+                self.st = (0..self.nparams).map(|k| Slot { e: self.param.clone(), k, n: self.nparams }).collect();
+                self.sp = self.nparams as usize;
+            } else if done.is_empty() { self.st = vec![]; self.sp = 0; }
+            else {
+                let sp = exits[done[0]].as_ref().unwrap().1;
+                if std::env::var_os("DECOMP_DEBUG").is_some() { for p in &done { eprintln!("at {:#x} from {:#x}: {} {:?}", leaders[b], leaders[*p], exits[*p].as_ref().unwrap().1, exits[*p].as_ref().unwrap().0); } }
+                for p in &done { if exits[*p].as_ref().unwrap().1 != sp { bail!("stack depths differ at {:#x}", leaders[b]) } }
+                let want = sp + need[b];
+                let mut got: Vec<Vec<Slot>> = vec![];
+                for p in &done {
+                    let s = &exits[*p].as_ref().unwrap().0;
+                    if s.len() < want { bail!("nothing to recover at {:#x}", leaders[b]) }
+                    got.push(s[..want].to_vec());
+                }
+                let same = !later && got.iter().all(|g| g.iter().zip(&got[0]).all(|(a, b)| a.k == b.k && a.n == b.n && a.e == b.e));
+                if same { self.st = exits[done[0]].as_ref().unwrap().0.clone(); if done.len() > 1 { self.st.truncate(want.max(sp)); } self.sp = sp; }
+                else if want == 0 { self.st = vec![]; self.sp = 0; }
+                else {
+                    // cut the slots where every way in has whole values
+                    let mut cuts = vec![0];
+                    for i in 1..=want { 
+                        // a constant can be cut where another value starts
+                        let fixed = |s: &Slot| matches!(&*s.e, E::K(_) | E::KK(_) | E::Code { i: None, .. });
+                        let starts = |g: &Vec<Slot>| g[i].k == 0 || g[i].e != g[i - 1].e;
+                        if i == want || got.iter().all(|g| starts(g) || fixed(&g[i])) && got.iter().any(|g| starts(g) && (!fixed(&g[i]) || got.iter().all(starts))) { cuts.push(i); }
+                     }
+                    let mut ts = vec![];
+                    self.st = vec![];
+                    for w in cuts.windows(2) {
+                        let nw = (w[1] - w[0]) as u32;
+                        let ty = got.iter().map(|g| self.cx.ty(&join(&g[w[0]..w[1]]))).find(|&t| t != 0).unwrap_or(0);
+                        let t = self.cx.new_tmp(nw, ty);
+                        for k in 0..nw { self.st.push(Slot { e: t.clone(), k, n: nw }); }
+                        ts.push(t);
+                    }
+                    self.sp = sp;
+                    phis.insert(b, (want, ts));
+                }
+            }
+            self.out = vec![];
+            let bpc = leaders[b];
+            let t = self.block(&f, bpc, last[b], &index)?;
+            blocks[b] = Some(Block { pc: bpc, s: std::mem::take(&mut self.out), t, x: vec![] });
+            exits[b] = Some((self.st.clone(), self.sp));
+        }
+        let mut b: Vec<Block> = blocks.into_iter().enumerate().map(|(i, b)| b.unwrap_or(Block { pc: leaders[i], s: vec![], t: T::Never, x: vec![] })).collect();
+        // set the temporaries on the way into each join
+        for &j in &order {
+            let Some((want, ts)) = phis.get(&j) else { continue };
+            for &p in &preds[j] {
+                let (st, sp) = exits[p].as_ref().unwrap();
+                if st.len() < *want || *sp + need[j] != *want { bail!("stack depths differ at {:#x}", leaders[j]) }
+                let mut sets = vec![];
+                let mut at = 0;
+                for t in ts {
+                    let w = t.words() as usize;
+                    let v = join(&st[at..at + w]);
+                    at += w;
+                    if v != *t { sets.push((t.clone(), v)); }
+                }
+                if sets.is_empty() { continue; }
+                // values that read a temporary set before them
+                if (1..sets.len()).any(|i| sets[..i].iter().any(|(t, _)| if let E::Tmp { id, .. } = &**t { sets[i].1.uses_tmp(*id) > 0 } else { false })) {
+                    let mut first = vec![];
+                    for s in sets.iter_mut() { let t = self.cx.new_tmp(s.1.words(), self.cx.ty(&s.1)); first.push((t.clone(), s.1.clone())); s.1 = t; }
+                    first.extend(sets);
+                    sets = first;
+                }
+                let pc = last[p];
+                let sets: Vec<(usize, S)> = sets.into_iter().map(|(t, v)| (pc, S::Set(t, v))).collect();
+                if matches!(b[p].t, T::Jump(_)) { b[p].s.extend(sets); }
+                else {
+                    let nb = b.len();
+                    b.push(Block { pc, s: sets, t: T::Jump(j), x: vec![] });
+                    b[p].t.retarget(&mut |t| if t == j { nb } else { t });
+                }
+            }
+        }
+        // the entry block first
+        if e0 != 0 {
+            b.swap(0, e0);
+            for k in b.iter_mut() { k.t.retarget(&mut |t| if t == 0 { e0 } else if t == e0 { 0 } else { t }); }
+        }
+        let _ = pos;
+        let end = f.insts.iter().next_back().map_or(first, |(p, i)| p + i.len);
+        let E::Tmp { id, .. } = &*self.param else { unreachable!() };
+        Ok(Proc { kind: self.kind, b, body, scope: self.scope.clone(), params: self.nparams, param_tmp: *id, results: self.results.unwrap_or(0), entry_lock: None, strings: vec![], start, end })
+    }
+
+    // ------------------------------------------------------ the stack
+
+    fn push(&mut self, e: X) {
+        let n = e.words();
+        for k in 0..n {
+            let s = Slot { e: e.clone(), k, n };
+            if self.sp < self.st.len() { self.st[self.sp] = s; } else { self.st.push(s); }
+            self.sp += 1;
+        }
+    }
+    fn pop(&mut self, n: u32) -> Result<X> {
+        if self.sp < n as usize { bail!("stack underflow at {:#x}", self.pc) }
+        self.sp -= n as usize;
+        Ok(desc(self.cx.u, join(&self.st[self.sp..self.sp + n as usize])))
+    }
+    fn recover(&mut self, n: usize) -> Result<()> {
+        if self.sp + n > self.st.len() { bail!("nothing to recover at {:#x}", self.pc) }
+        self.sp += n;
+        Ok(())
+    }
+    fn emit(&mut self, s: S) { let pc = self.pc; self.out.push((pc, s)); }
+
+    /// Keep the values of slots that `hit` in temporaries.
+    fn flush(&mut self, hit: &dyn Fn(&E) -> bool) {
+        let mut i = 0;
+        while i < self.st.len() {
+            let e = self.st[i].e.clone();
+            if !hit(&e) { i += 1; continue; }
+            let t = self.cx.new_tmp(e.words(), self.cx.ty(&e));
+            self.emit(S::Set(t.clone(), e.clone()));
+            for s in self.st.iter_mut() { if s.e == e { s.e = t.clone(); } }
+        }
+    }
+    fn flush_reads(&mut self) { self.flush(&|e| e.reads()) }
+
+    /// `d ← v`; `keep`: v is wanted again after it.
+    fn store(&mut self, d: E, v: X) {
+        let dx = x(d);
+        // the variable's old value
+        if v != dx { let me = dx.clone(); self.flush(&move |e| *e == *me); }
+        // the value on the stack is now also the variable's
+        let whole = !matches!(&*dx, E::Bits { .. } | E::Byte { .. });
+        if whole && !matches!(&*v, E::K(_) | E::KK(_) | E::Tmp { .. }) {
+            let clash = dx.any(&mut |e| matches!(e, E::Call(_)));
+            if !clash {
+                for s in self.st.iter_mut() { if s.e == v { s.e = dx.clone(); } }
+                // the words of a double stored one at a time
+                let (sv, n) = (v.clone(), v.words());
+                if n == 1 { for s in self.st.iter_mut() { if s.n > 1 && x(sub_e(s.e.clone(), s.k, 1)) == sv { *s = Slot { e: dx.clone(), k: 0, n: 1 }; } } }
+            }
+        }
+        let taken = &self.taken;
+        let hit: Box<dyn Fn(&E) -> bool> = match &*dx {
+            E::Loc { lvl, wd, n, .. } => {
+                let (l, w, n) = (*lvl, *wd, *n);
+                let far = l > 0 || (w..w + n).any(|k| taken.contains(&(0, k)));
+                let me = dx.clone();
+                Box::new(move |e: &E| *e != *me && e.any(&mut |k| match k { E::Loc { lvl, wd, n: m, .. } => *lvl == l && *wd < w + n && w < wd + m, E::Mem { .. } | E::Byte { .. } => far, _ => false }))
+            }
+            E::Bits { e, .. } if matches!(&**e, E::Loc { .. }) => {
+                let E::Loc { lvl, wd, .. } = &**e else { unreachable!() };
+                let (l, w) = (*lvl, *wd);
+                Box::new(move |e: &E| e.any(&mut |k| match k { E::Loc { lvl, wd, n: m, .. } => *lvl == l && *wd <= w && w < wd + m, E::Mem { .. } | E::Byte { .. } => true, _ => false }))
+            }
+            E::Glo { wd, n } => {
+                let (w, n) = (*wd, *n);
+                let me = dx.clone();
+                Box::new(move |e: &E| *e != *me && e.any(&mut |k| match k { E::Glo { wd, n: m } => *wd < w + n && w < wd + m, E::Mem { .. } | E::Byte { .. } => true, _ => false }))
+            }
+            _ => {
+                let me = dx.clone();
+                let taken = taken.clone();
+                Box::new(move |e: &E| *e != *me && e.any(&mut |k| match k {
+                    E::Mem { p, off, n } => match &*me { E::Mem { p: q, off: o, n: m } if p == q => *off < o + m && *o < off + n, _ => true },
+                    E::Glo { .. } | E::Byte { .. } => true,
+                    E::Loc { lvl, wd, n, .. } => *lvl > 0 || (*wd..wd + n).any(|w| taken.contains(&(0, w))),
+                    _ => false,
+                }))
+            }
+        };
+        self.flush(&*hit);
+        self.emit(S::Set(dx, v));
+    }
+
+    // ------------------------------------------------------ storage
+
+    /// Name the variables of frame references, which split where the
+    /// variables do.
+    fn name(&self, e: E) -> E {
+        match e {
+            E::Loc { lvl, wd, n, v: 0 } => {
+                if self.cx.sym.is_none() { return E::Loc { lvl, wd, n, v: 0 }; }
+                let mut parts: Vec<(u32, u32, u32)> = vec![];
+                for w in wd..wd + n {
+                    let v = self.scope.var(lvl, w, self.pc).map_or(0, |f| f.sei);
+                    match parts.last_mut() { Some(p) if p.2 == v => p.1 += 1, _ => parts.push((w, 1, v)) }
+                }
+                cat_e(parts.into_iter().map(|(w, n, v)| x(E::Loc { lvl, wd: w, n, v })).collect())
+            }
+            E::LA { lvl, wd, v: 0 } => { let v = self.scope.var(lvl, wd, self.pc).map_or(0, |f| f.sei); E::LA { lvl, wd, v } }
+            e => e,
+        }
+    }
+    fn loc(&self, wd: u32, n: u32) -> E {
+        if self.has_link && wd == 0 && n == 1 { return self.name(E::LA { lvl: 1, wd: 0, v: 0 }); }
+        if matches!(self.kind, Kind::Catch(_)) && wd == 3 && n == 1 { return E::MsgPtr; }
+        self.name(E::Loc { lvl: 0, wd, n, v: 0 })
+    }
+    fn deref(&self, p: X, off: u32, n: u32) -> E {
+        // a frame's word 0 is the link to the frame around it
+        if let E::LA { lvl, wd: 0, .. } = &*p {
+            if *lvl > 0 && off == 0 && n == 1 && self.scope.levels.len() > *lvl as usize + 1 { return self.name(E::LA { lvl: lvl + 1, wd: 0, v: 0 }); }
+        }
+        match mem(p, off, n) { E::Loc { lvl, wd, n, .. } => self.name(E::Loc { lvl, wd, n, v: 0 }), e => e }
+    }
+    /// The parts of a destination, each with its part of the value.
+    fn store_at(&mut self, d: E, v: X) {
+        match d {
+            E::Cat(ps) => { let mut at = 0; for p in ps { let n = p.words(); self.store((*p).clone(), x(sub_e(v.clone(), at, n))); at += n; } }
+            d => self.store(d, v),
+        }
+    }
+    fn field(&self, w: E, spec: u8) -> E {
+        let (pos, size) = ((spec >> 4) as u32, (spec & 15) as u32 + 1);
+        if size == 16 { w } else { E::Bits { e: x(w), pos, size } }
+    }
+    /// Store through a pointer.  `keep` pushes the pointer again.
+    fn put(&mut self, p: X, off: u32, v: X, spec: Option<u8>, keep: bool) {
+        let mut d = self.deref(p.clone(), off, v.words());
+        if let Some(f) = spec { d = self.field(d, f); }
+        if keep { self.push(p); let sp = self.sp; self.store_at(d, v); self.sp = sp; } else { self.store_at(d, v); }
+    }
+
+    // ------------------------------------------------------ blocks
+
+    fn block(&mut self, f: &Flow, start: usize, last: usize, index: &HashMap<usize, usize>) -> Result<T> {
+        let mut pc = start;
+        loop {
+            let i = &f.insts[&pc];
+            let next = pc + i.len;
+            self.pc = pc;
+            // a jump to the start with the parameters on the stack calls it again
+            if let (Some(t), Kind::Proc(e)) = (jump_target(i), self.kind) {
+                if is_goto(&i.name) && t == self.entry && self.nparams > 0 && self.sp == self.nparams as usize && pc != start || is_goto(&i.name) && t == self.entry && self.nparams > 0 {
+                    let c = self.call(Callee::Entry(e), pc, None)?;
+                    return Ok(T::Ret(c));
+                }
+            }
+            if pc == last {
+                let t = jump_target(i).map(|t| index[&t]);
+                let fall = index.get(&next).copied();
+                if is_goto(&i.name) { return Ok(T::Jump(t.unwrap())); }
+                if let Some(t) = t { let c = self.cond(i)?; return Ok(T::If(c, t, fall.ok_or_else(|| anyhow!("no fall through"))?)); }
+                match i.name.as_str() {
+                    "RET" => return self.ret(),
+                    "JIB" | "JIW" => {
+                        let lim = self.pop(1)?;
+                        let v = self.pop(1)?;
+                        let E::K(lim) = &*lim else { bail!("jump table without a limit") };
+                        let ts = table(&self.cx.u.code, i, *lim as usize)?.iter().map(|t| index[t]).collect();
+                        return Ok(T::Switch(v, ts, fall.unwrap()));
+                    }
+                    "JS" => bail!("a computed jump at {pc:#x}"),
+                    _ => {}
+                }
+                self.inst(i, f)?;
+                if never_returns(i) { return Ok(T::Never); }
+                return Ok(T::Jump(fall.ok_or_else(|| anyhow!("no fall through"))?));
+            }
+            self.inst(i, f)?;
+            pc = next;
+        }
+    }
+
+    fn cond(&mut self, i: &Inst) -> Result<X> {
+        let n = i.name.as_str();
+        let k = |v: u16| x(E::K(v));
+        if n == "JDEB" || n == "JDNEB" {
+            let b = self.pop(2)?;
+            let a = self.pop(2)?;
+            return Ok(rel(if n == "JDEB" { Op::Eq } else { Op::Ne }, Num::Any, 2, a, b));
+        }
+        if n.starts_with("JZ") || n.starts_with("JNZ") {
+            let a = self.pop(1)?;
+            return Ok(rel(if n.starts_with("JZ") { Op::Eq } else { Op::Ne }, Num::Any, 1, a, k(0)));
+        }
+        if let ("JEP" | "JNEP" | "JEBB" | "JNEBB", [b, ..]) = (n, i.operands.as_slice()) {
+            let a = self.pop(1)?;
+            let v = if n.ends_with("EP") { (*b >> 4) as u16 } else { *b as u16 };
+            return Ok(rel(if n.starts_with("JE") { Op::Eq } else { Op::Ne }, Num::Any, 1, a, k(v)));
+        }
+        let b = self.pop(1)?;
+        let a = self.pop(1)?;
+        let (op, num) = match n {
+            "JEB" => (Op::Eq, Num::Any), "JNEB" => (Op::Ne, Num::Any),
+            "JLB" => (Op::Lt, Num::Signed), "JGEB" => (Op::Ge, Num::Signed), "JGB" => (Op::Gt, Num::Signed), "JLEB" => (Op::Le, Num::Signed),
+            "JULB" => (Op::Lt, Num::Unsigned), "JUGEB" => (Op::Ge, Num::Unsigned), "JUGB" => (Op::Gt, Num::Unsigned), "JULEB" => (Op::Le, Num::Unsigned),
+            _ => bail!("jump {n}"),
+        };
+        Ok(rel(op, num, 1, a, b))
+    }
+
+    /// The whole live stack as values, cut where the values are.
+    fn all(&mut self, widths: Option<Vec<u32>>) -> Result<Vec<X>> {
+        let v = match widths {
+            Some(w) if w.iter().sum::<u32>() as usize <= self.sp => {
+                let mut at = self.sp - w.iter().sum::<u32>() as usize;
+                let base = at;
+                let v = w.iter().map(|&n| { let e = desc(self.cx.u, join(&self.st[at..at + n as usize])); at += n as usize; e }).collect();
+                self.sp = base;
+                v
+            }
+            Some(w) => bail!("stack underflow: {} words where {} are wanted at {:#x}", self.sp, w.iter().sum::<u32>(), self.pc),
+            None => {
+                let mut v = vec![];
+                let mut i = 0;
+                while i < self.sp {
+                    let mut j = i + 1;
+                    while j < self.sp && self.st[j].k == self.st[j - 1].k + 1 && self.st[j].e == self.st[i].e { j += 1; }
+                    v.push(desc(self.cx.u, join(&self.st[i..j])));
+                    i = j;
+                }
+                self.sp = 0;
+                v
+            }
+        };
+        Ok(v)
+    }
+
+    fn ret(&mut self) -> Result<T> {
+        if matches!(self.kind, Kind::Catch(_)) {
+            let c = self.pop(1)?;
+            return Ok(match &*c {
+                E::K(0) => T::Reject,
+                E::K(1) => T::Resume(self.all(None)?),
+                E::K(2) => { self.pop(1)?; T::Reject }
+                E::K(3) => {
+                    let pc = self.pop(1)?;
+                    let fr = self.pop(1)?;
+                    let (E::K(pc), E::LA { lvl, .. }) = (&*pc, &*fr) else { bail!("a catch phrase goes to {pc:?} {fr:?}") };
+                    T::Leave { pc: *pc as usize, lvl: *lvl }
+                }
+                e => bail!("a catch phrase ends with {e:?}"),
+            });
+        }
+        let widths = match (self.cx.sym, self.kind) {
+            (Some(s), Kind::Proc(e)) => {
+                let b = body_of(s, Kind::Proc(e));
+                let t = self.cx.procs.get(&e).map_or(if b != NO_BODY { s.st.bb_io_type(b) } else { 0 }, |&i| s.st.id_type(i));
+                s.args(t, true).map(|v| large(v.iter().map(|f| s.words(f.ty)).collect(), 12))
+            }
+            _ => None,
+        };
+        let v = self.all(widths)?;
+        if self.cx.sym.is_none() {
+            let n: u32 = v.iter().map(|e| e.words()).sum();
+            if let Kind::Proc(e) = self.kind { let mut sh = self.cx.shapes.borrow_mut(); let s = sh.entry(e).or_insert((self.nparams, n)); *s = (self.nparams, s.1.max(n)); }
+        }
+        Ok(T::Ret(v))
+    }
+
+    // ------------------------------------------------------ calls
+
+    /// Result words of a call without a type, from what the code after it uses.
+    fn guess(&self, f: &Flow, pc: usize) -> u32 {
+        let (mut d, mut low) = (0i32, 0i32);
+        let mut pc = pc;
+        for _ in 0..200 {
+            let Some(i) = f.insts.get(&pc) else { break };
+            if f.leaders.contains(&pc) && d <= 0 && low == 0 && jump_target(i).is_none() && f.insts.range(..pc).next_back().is_some_and(|(_, p)| is_goto(&p.name)) { break; }
+            if i.name == "RET" { break; }
+            if i.name.starts_with("EFC") || i.name == "LFC" || i.name == "KFCB" || i.name == "SFC" {
+                if i.name == "SFC" { low = low.min(d - 2); }
+                break;
+            }
+            let (pop, push) = effect(i);
+            d -= pop as i32;
+            low = low.min(d);
+            d += push as i32;
+            if is_goto(&i.name) { pc = jump_target(i).unwrap(); if low < 0 { break; } continue; }
+            pc += i.len;
+        }
+        (-low) as u32
+    }
+
+    fn call(&mut self, to: Callee, pc: usize, f: Option<&Flow>) -> Result<Vec<X>> {
+        let t = self.cx.callee_type(&to);
+        let sizes = |out: bool| -> Option<Vec<u32>> { let s = self.cx.sym?; Some(large(s.args(t, out)?.iter().map(|f| s.words(f.ty)).collect(), 12)) };
+        let mut args_w = sizes(false);
+        let res_w = sizes(true);
+        if args_w.is_none() { if let Callee::Entry(e) = &to { if let Some((n, _)) = self.cx.shapes.borrow().get(e) { if *n as usize <= self.sp { let mut v = vec![]; let mut at = self.sp - *n as usize; while at < self.sp { let k = if self.st[at].k == 0 && at + 1 < self.sp && self.st[at].n == 2 { 2 } else { 1 }; v.push(k as u32); at += k; } args_w = Some(v); } } } }
+        let args = self.all(args_w)?;
+        let n = match &res_w {
+            Some(w) => w.iter().sum(),
+            None => {
+                let g = f.map_or(0, |f| self.guess(f, pc));
+                match &to { Callee::Entry(e) => self.cx.shapes.borrow().get(e).map_or(g, |s| s.1.max(g)), _ => g }
+            }
+        };
+        self.finish(to, args, n, 0, f)
+    }
+    /// Emit a call and push its results.
+    fn finish(&mut self, to: Callee, args: Vec<X>, n: u32, ty: Ty, f: Option<&Flow>) -> Result<Vec<X>> {
+        self.flush_live();
+        let next = f.and_then(|f| f.insts.range(self.pc + 1..).next());
+        let catch = next.filter(|(_, i)| i.name == "CATCH").map(|(_, i)| i.operands[0] as u32);
+        let c = Call { to, args, n, catch, pc: self.pc as u32 };
+        let ty = if ty != 0 { ty } else { self.cx.result_ty(&c) };
+        let c = x(E::Call(c.into()));
+        self.st.truncate(self.sp);
+        if n == 0 { self.emit(S::Do(c)); return Ok(vec![]); }
+        let t = self.cx.new_tmp(n, ty);
+        self.emit(S::Set(t.clone(), c));
+        self.push(t.clone());
+        Ok(vec![t])
+    }
+    /// A call can change what the values left on the stack read.
+    fn flush_live(&mut self) { let sp = self.sp; self.st.truncate(sp); self.flush_reads(); }
+
+    fn sfc(&mut self, f: &Flow) -> Result<()> {
+        let d = self.pop(2)?;
+        // zone.NEW and zone.FREE call through the zone's object
+        if let E::Mem { p, off, n: 2 } = &*d {
+            if let E::Mem { p: z, off: 0, n } = &**p {
+                let zt = self.cx.ty(z);
+                let is_zone = self.cx.sym.map_or(true, |s| zt == 0 || s.tag(zt) == tc::ZONE);
+                if is_zone && *n == z.words() && (*off == 0 || *off == 2) {
+                    let new = *off == 0;
+                    let args = self.all(Some(vec![*n, if new { 1 } else { *n }]))?;
+                    if args[0] == *z || matches!(&*args[0], E::Tmp { .. }) || matches!(&**z, E::Tmp { .. }) {
+                        let r = if new { *n } else { 0 };
+                        self.finish(Callee::Sys(if new { SYS_NEW } else { SYS_FREE }), args, r, 0, Some(f))?;
+                        return Ok(());
+                    }
+                    for a in args { self.push(a); }
+                }
+            }
+        }
+        // JOIN gives the process's results link
+        self.call(Callee::Value(d), self.pc + 1, Some(f))?;
+        Ok(())
+    }
+
+    fn sys(&mut self, k: u8, f: &Flow) -> Result<()> {
+        let s = self.cx.sym;
+        let k32 = k as u32;
+        match k {
+            0o41 | 0o43 | 0o45 | 0o40 | 0o42 | 0o44 => {
+                let d = self.pop(2)?;
+                let t = self.cx.ty(&d);
+                let widths = |o: bool| -> Option<Vec<u32>> { Some(large(s?.args(t, o)?.iter().map(|f| s.unwrap().words(f.ty)).collect(), 11)) };
+                let mut args = self.all(widths(false).filter(|_| t != 0))?;
+                args.push(d);
+                let n = if k > 0o41 { 0 } else { widths(true).map_or_else(|| self.guess(f, self.pc + 2), |w| w.iter().sum()) };
+                self.finish(Callee::Sys(k32), args, n, 0, Some(f))?;
+            }
+            0o46 | 0o47 => { self.finish(Callee::Sys(k32), vec![], 0, 0, Some(f))?; }
+            0o52 => {
+                let d = self.pop(2)?;
+                let t = self.cx.ty(&d);
+                let widths = s.and_then(|s| Some(large(s.args(t, false)?.iter().map(|f| s.words(f.ty)).collect(), 11)));
+                let mut args = self.all(widths)?;
+                args.push(d);
+                self.finish(Callee::Sys(k32), args, 1, 0, Some(f))?;
+            }
+            0o53 => {
+                let p = self.pop(1)?;
+                self.finish(Callee::Sys(k32), vec![p], 2, 0, Some(f))?;
+            }
+            0o54 => { let p = self.pop(2)?; self.finish(Callee::Sys(k32), vec![p], 2, 0, Some(f))?; }
+            0o55 => { let p = self.pop(2)?; self.finish(Callee::Sys(k32), vec![p], 0, 0, Some(f))?; }
+            0o56 | 0o57 => {
+                let p = self.pop(2)?;
+                let mut args = self.all(None)?;
+                args.push(p);
+                self.finish(Callee::Sys(k32), args, 0, 0, Some(f))?;
+            }
+            _ => bail!("system call {k:o}B at {:#x}", self.pc),
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------ instructions
+
+    fn bin(&mut self, op: Op, num: Num, w: u32) -> Result<()> {
+        let b = self.pop(w)?;
+        let a = self.pop(w)?;
+        self.push(bin(op, num, w, a, b));
+        Ok(())
+    }
+
+    fn inst(&mut self, i: &Inst, f: &Flow) -> Result<()> {
+        if let Some(k) = konst(i) { self.push(x(E::K(k))); return Ok(()); }
+        let ops = i.operands.as_slice();
+        let a = ops.first().copied().unwrap_or(0);
+        let b = ops.get(1).copied().unwrap_or(0);
+        let (hi, lo) = ((a >> 4) as u32, (a & 15) as u32);
+        let w16 = (a as u32) << 8 | b as u32;
+        let (base, k) = split(&i.name);
+        // families with the operand in the opcode, in a byte, or in a word
+        let (fam, n) = match k {
+            Some(k) => (base, k),
+            None if ops.len() == 1 && base.ends_with('B') && !matches!(base, "ADDSB" | "SHIFTSB" | "AL0IB" | "KFCB") => (&base[..base.len() - 1], a as u32),
+            None if ops.len() == 2 && matches!(base, "LAW" | "GAW" | "LGAW") => (&base[..base.len() - 1], w16),
+            None => (base, 0),
+        };
+        match fam {
+            "NOOP" | "CATCH" => {}
+            "LL" => { let e = self.loc(n, 1); self.push(x(e)); }
+            "LLD" => { let e = self.loc(n, 2); self.push(x(e)); }
+            "SL" => { let v = self.pop(1)?; let d = self.loc(n, 1); self.store_at(d, v); }
+            "SLD" => { let v = self.pop(2)?; let d = self.loc(n, 2); self.store_at(d, v); }
+            "PL" => { let v = self.pop(1)?; let d = self.loc(n, 1); self.store_at(d, v); self.recover(1)?; }
+            "PLD" => { let v = self.pop(2)?; let d = self.loc(n, 2); self.store_at(d, v); self.recover(2)?; }
+            "LG" => self.push(x(E::Glo { wd: n, n: 1 })),
+            "LGD" => self.push(x(self.glo(n, 2))),
+            "SG" => { let v = self.pop(1)?; self.store(E::Glo { wd: n, n: 1 }, v); }
+            "SGD" => { let v = self.pop(2)?; let d = self.glo(n, 2); self.store_at(d, v); }
+            "LA" => { let e = self.name(E::LA { lvl: 0, wd: n, v: 0 }); self.push(x(e)); }
+            "AL0IB" => { let p = self.loc(0, 1); let e = match p { E::LA { lvl, wd, .. } => self.name(E::LA { lvl, wd: wd + a as u32, v: 0 }), p => (*bin(Op::Add, Num::Any, 1, x(p), x(E::K(a as u16)))).clone() }; self.push(x(e)); }
+            "GA" => self.push(x(E::GA { wd: n, long: false })),
+            "LGA" => self.push(x(E::GA { wd: n, long: true })),
+            "CAW" => self.push(x(E::CodeAddr(w16))),
+            "LLK" => self.push(x(E::Link(n))),
+            "RKI" => { let e = self.deref(x(E::Link(n)), 0, 1); self.push(x(e)); }
+            "RKDI" => { let e = self.deref(x(E::Link(n)), 0, 2); self.push(x(e)); }
+            // the caller's frame, recovered from above the parameters
+            "LK" => self.has_link = true,
+            "DESC" => {
+                // a signal's descriptor has its number, a procedure's its pc
+                let e = self.cx.u.entries.iter().position(|&p| p == w16 as usize && p != 0);
+                self.push(x(match e { Some(e) if w16 >= 8 => E::PDesc(e as u32), _ => E::SDesc(w16) }));
+            }
+            "R" | "RL" => { let p = self.pop(if fam == "R" { 1 } else { 2 })?; let e = self.deref(p, n, 1); self.push(x(e)); }
+            "RD" | "RDL" => { let p = self.pop(if fam == "RD" { 1 } else { 2 })?; let e = self.deref(p, n, 2); self.push(x(e)); }
+            "W" | "WD" => { let p = self.pop(1)?; let v = self.pop(if fam == "W" { 1 } else { 2 })?; self.put(p, n, v, None, false); }
+            "WL" | "WDL" => { let p = self.pop(2)?; let v = self.pop(if fam == "WL" { 1 } else { 2 })?; self.put(p, n, v, None, false); }
+            "PS" | "PSD" => { let v = self.pop(if fam == "PS" { 1 } else { 2 })?; let p = self.pop(1)?; self.put(p, n, v, None, true); }
+            "PSL" | "PSDL" => { let v = self.pop(if fam == "PSL" { 1 } else { 2 })?; let p = self.pop(2)?; self.put(p, n, v, None, true); }
+            "RLI" | "RLDI" if i.name.len() >= 5 && ops.is_empty() => { let e = self.indirect(n / 10, 1, false, n % 10, if fam == "RLI" { 1 } else { 2 }); self.push(x(e)); }
+            "RLIP" => { let e = self.indirect(hi, 1, false, lo, 1); self.push(x(e)); }
+            "RLILP" => { let e = self.indirect(hi, 2, false, lo, 1); self.push(x(e)); }
+            "RLDIP" => { let e = self.indirect(hi, 1, false, lo, 2); self.push(x(e)); }
+            "RLDILP" => { let e = self.indirect(hi, 2, false, lo, 2); self.push(x(e)); }
+            "RGIP" => { let e = self.indirect(hi, 1, true, lo, 1); self.push(x(e)); }
+            "RGILP" => { let e = self.indirect(hi, 2, true, lo, 1); self.push(x(e)); }
+            "WLIP" => { let v = self.pop(1)?; let d = self.indirect(hi, 1, false, lo, 1); self.store_at(d, v); }
+            "WLILP" => { let v = self.pop(1)?; let d = self.indirect(hi, 2, false, lo, 1); self.store_at(d, v); }
+            "WLDILP" => { let v = self.pop(2)?; let d = self.indirect(hi, 2, false, lo, 2); self.store_at(d, v); }
+            "RLIPF" => { let w = self.indirect(hi, 1, false, lo, 1); self.push(x(self.field(w, b))); }
+            "RLILPF" => { let w = self.indirect(hi, 2, false, lo, 1); self.push(x(self.field(w, b))); }
+            "RS" | "RLS" => { let ix = self.pop(1)?; let p = self.pop(if fam == "RS" { 1 } else { 2 })?; self.push(x(E::Byte { p, i: ix, off: a as u32 })); }
+            "WS" | "WLS" => { let ix = self.pop(1)?; let p = self.pop(if fam == "WS" { 1 } else { 2 })?; let v = self.pop(1)?; self.store(E::Byte { p, i: ix, off: a as u32 }, v); }
+            _ if fam.ends_with('F') && matches!(i.name.as_str(), "R0F" | "RF" | "RL0F" | "RLF") => {
+                let (off, spec) = if ops.len() == 1 { (0, a) } else { (a as u32, b) };
+                let p = self.pop(if i.name.contains('L') { 2 } else { 1 })?;
+                let w = self.deref(p, off, 1);
+                self.push(x(self.field(w, spec)));
+            }
+            _ if matches!(i.name.as_str(), "W0F" | "WF" | "WL0F" | "WLF" | "WS0F" | "PS0F" | "PSF" | "PSLF") => {
+                let (off, spec) = if ops.len() == 1 { (0, a) } else { (a as u32, b) };
+                let long = matches!(i.name.as_str(), "WL0F" | "WLF" | "PSLF");
+                let under = i.name.starts_with("PS") || i.name == "WS0F";
+                let pw = if long { 2 } else { 1 };
+                let (p, v) = if under { let v = self.pop(1)?; (self.pop(pw)?, v) } else { let p = self.pop(pw)?; (p, self.pop(1)?) };
+                self.put(p, off, v, Some(spec), i.name.starts_with("PS"));
+            }
+            "RLFS" | "WLFS" => {
+                let d = self.pop(1)?;
+                let p = self.pop(2)?;
+                let E::K(d) = &*d else { bail!("a computed field at {:#x}", i.pc) };
+                if fam == "RLFS" { let w = self.deref(p, (d >> 8) as u32, 1); self.push(x(self.field(w, *d as u8))); }
+                else { let v = self.pop(1)?; self.put(p, (d >> 8) as u32, v, Some(*d as u8), false); }
+            }
+            "REC" => self.recover(if k == Some(2) { 2 } else { 1 })?,
+            "DIS" => { self.pop(if k == Some(2) { 2 } else { 1 })?; }
+            "EXCH" => { let b = self.pop(1)?; let a = self.pop(1)?; self.push(b); self.push(a); }
+            "DEXCH" => { let b = self.pop(2)?; let a = self.pop(2)?; self.push(b); self.push(a); }
+            "DUP" => { self.pop(1)?; let s = self.st[self.sp].clone(); self.sp += 1; if self.sp < self.st.len() { self.st[self.sp] = s; } else { self.st.push(s); } self.sp += 1; }
+            "DDUP" => { let a = self.pop(2)?; self.push(a.clone()); self.push(a); }
+            "EXDIS" => { let b = self.pop(1)?; self.pop(1)?; self.push(b); }
+            "NEG" => { let a = self.pop(1)?; self.push(x(E::Neg(a))); }
+            "INC" => { let a = self.pop(1)?; self.push(x(E::Bin { op: Op::Add, num: Num::Any, w: 1, a, b: x(E::K(1)) })); }
+            "DEC" => { let a = self.pop(1)?; self.push(x(E::Bin { op: Op::Sub, num: Num::Any, w: 1, a, b: x(E::K(1)) })); }
+            "DINC" => { let a = self.pop(2)?; self.push(x(E::Bin { op: Op::Add, num: Num::Any, w: 2, a, b: x(E::K(1)) })); }
+            "DBL" => { let a = self.pop(1)?; self.push(x(E::Bin { op: Op::Mul, num: Num::Any, w: 1, a, b: x(E::K(2)) })); }
+            "DDBL" => { let a = self.pop(2)?; self.push(x(E::Bin { op: Op::Mul, num: Num::Any, w: 2, a, b: x(E::K(2)) })); }
+            "TRPL" => { let a = self.pop(1)?; self.push(x(E::Bin { op: Op::Mul, num: Num::Any, w: 1, a, b: x(E::K(3)) })); }
+            "AND" => self.bin(Op::And, Num::Any, 1)?,
+            "IOR" => self.bin(Op::Or, Num::Any, 1)?,
+            "ADDSB" => {
+                let l = self.pop(1)?;
+                let v = a as i8 as i16;
+                self.push(if v < 0 { x(E::Bin { op: Op::Sub, num: Num::Any, w: 1, a: l, b: x(E::K((-v) as u16)) }) } else { bin(Op::Add, Num::Any, 1, l, x(E::K(v as u16))) });
+            }
+            "ADD" => self.bin(Op::Add, Num::Any, 1)?,
+            "SUB" => self.bin(Op::Sub, Num::Any, 1)?,
+            "DADD" => self.bin(Op::Add, Num::Any, 2)?,
+            "DSUB" => self.bin(Op::Sub, Num::Any, 2)?,
+            "ADC" => { let b = self.pop(1)?; let a = self.pop(2)?; self.push(bin(Op::Add, Num::Any, 2, a, b)); }
+            "ACD" => { let b = self.pop(2)?; let a = self.pop(1)?; self.push(bin(Op::Add, Num::Any, 2, a, b)); }
+            "MUL" => { let b = self.pop(1)?; let a = self.pop(1)?; self.push(x(E::MulL(a, b))); self.sp -= 1; }
+            "DCMP" | "UDCMP" => {
+                let b = self.pop(2)?;
+                let a = self.pop(2)?;
+                self.push_cmp(x(E::Bin { op: Op::Sub, num: if fam == "DCMP" { Num::Signed } else { Num::Unsigned }, w: CMP, a, b }));
+            }
+            "SHIFT" => self.bin(Op::Shift, Num::Any, 1)?,
+            "SHIFTSB" => { let l = self.pop(1)?; self.push(x(E::Bin { op: Op::Shift, num: Num::Any, w: 1, a: l, b: x(E::K(a as i8 as i16 as u16)) })); }
+            "LID" => self.push(x(E::KK(0))),
+            "LP" => { let p = self.pop(1)?; self.push(x(E::Lp(p))); }
+            "BNDCK" => { self.pop(1)?; }
+            "EFC" => { self.call(Callee::Link(n), i.pc + i.len, Some(f))?; }
+            "LFC" => {
+                let e = self.cx.u.entries.iter().position(|&p| p == w16 as usize).ok_or_else(|| anyhow!("a call to {w16:#x}, which is no entry"))?;
+                self.call(Callee::Entry(e as u32), i.pc + i.len, Some(f))?;
+            }
+            "SFC" => self.sfc(f)?,
+            "KFCB" => self.sys(a, f)?,
+            "ME" => { let l = self.pop(2)?; self.push(x(E::Inst { code: vec![0o361], args: vec![l], n: 1 })); }
+            "MX" => { let l = self.pop(2)?; self.flush_reads(); self.emit(S::Unlock(l)); }
+            "BLT" | "BLTL" => {
+                let w = if fam == "BLT" { 1 } else { 2 };
+                let d = self.pop(w)?; let c = self.pop(1)?; let s = self.pop(w)?;
+                self.blt(d, c, BltFrom::Ptr(s), vec![if w == 1 { 0o363 } else { 0o364 }]);
+            }
+            "BLTC" | "BLTCL" => {
+                let w = if fam == "BLTC" { 1 } else { 2 };
+                let d = self.pop(w)?; let c = self.pop(1)?; let s = self.pop(1)?;
+                self.blt(d, c, BltFrom::Code(s), vec![if w == 1 { 0o365 } else { 0o366 }]);
+            }
+            _ => return self.esc(i, f),
+        }
+        Ok(())
+    }
+
+    fn push_cmp(&mut self, e: X) {
+        let s = Slot { e, k: 0, n: 1 };
+        if self.sp < self.st.len() { self.st[self.sp] = s; } else { self.st.push(s); }
+        self.sp += 1;
+    }
+    fn glo(&self, wd: u32, n: u32) -> E {
+        // a double load of two variables is two loads
+        let of = |w: u32| self.cx.globals.iter().position(|g| g.bit < w * 16 + 16 && w * 16 < g.bit + g.bits.max(1));
+        if n == 2 && of(wd) != of(wd + 1) { return E::Cat(vec![x(E::Glo { wd, n: 1 }), x(E::Glo { wd: wd + 1, n: 1 })]); }
+        E::Glo { wd, n }
+    }
+    fn indirect(&self, v: u32, vw: u32, global: bool, off: u32, n: u32) -> E {
+        let p = if global { self.glo(v, vw) } else { self.loc(v, vw) };
+        self.deref(x(p), off, n)
+    }
+
+    fn blt(&mut self, d: X, c: X, s: BltFrom, code: Vec<u8>) {
+        if let E::K(n) = &*c {
+            let n = *n as u32;
+            let v = match &s { BltFrom::Ptr(s) => Some(self.deref(s.clone(), 0, n)), BltFrom::Code(s) => match &**s { E::K(w) => Some(E::Code { wd: *w as u32, i: None, n }), _ => None } };
+            if let (Some(v), true) = (v, n > 0) {
+                let d = self.deref(d.clone(), 0, n);
+                // a copy from and to the same storage fills it
+                self.flush_reads();
+                self.emit(S::Set(x(d), x(v)));
+                return;
+            }
+        }
+        let s = match s { BltFrom::Ptr(s) | BltFrom::Code(s) => s };
+        self.flush_reads();
+        self.emit(S::Do(x(E::Inst { code, args: vec![s, c, d], n: 0 })));
+    }
+
+    fn esc(&mut self, i: &Inst, f: &Flow) -> Result<()> {
+        let code = &self.cx.u.code;
+        if code[i.pc] != 0o370 && code[i.pc] != 0o371 { bail!("{} at {:#x}", i.name, i.pc) }
+        let a = code[i.pc + 1];
+        let op = i.operands.first().copied().unwrap_or(0);
+        match a {
+            0o2 => { let t = self.pop(1)?; let c = self.pop(2)?; let l = self.pop(2)?; self.flush_reads(); self.emit(S::Do(x(E::Inst { code: vec![0o370, 2], args: vec![l, c, t], n: 0 }))); }
+            0o3 => {
+                let c = self.pop(2)?; let l = self.pop(2)?;
+                let catch = f.insts.range(self.pc + 1..).next().filter(|(_, i)| i.name == "CATCH").map(|(_, i)| i.operands[0]);
+                let mut code = vec![0o370, 3];
+                code.extend(catch);
+                self.push(x(E::Inst { code, args: vec![l, c], n: 1 }));
+            }
+            0o4 | 0o5 => { let c = self.pop(2)?; self.flush_reads(); self.emit(S::Notify(c, a == 5)); }
+            0o22 => self.bin(Op::Xor, Num::Any, 1)?,
+            0o23 => self.bin(Op::And, Num::Any, 2)?,
+            0o24 => self.bin(Op::Or, Num::Any, 2)?,
+            0o25 => self.bin(Op::Xor, Num::Any, 2)?,
+            0o26 => self.bin(Op::Rotate, Num::Any, 1)?,
+            0o27 => { let b = self.pop(1)?; let a = self.pop(2)?; self.push(x(E::Bin { op: Op::Shift, num: Num::Any, w: 2, a, b })); }
+            0o30 => { let e = self.pop(1)?; self.push(x(E::Lint(e))); }
+            0o33 => {
+                // read a word of the code
+                let p = self.pop(1)?;
+                self.push(x(code_at(&p, op as u32).ok_or_else(|| anyhow!("a computed code address at {:#x}", i.pc))?));
+            }
+            0o32 => {
+                let d = self.pop(1)?; let p = self.pop(1)?;
+                let E::K(d) = &*d else { bail!("a computed field at {:#x}", i.pc) };
+                let w = code_at(&p, (d >> 8) as u32).ok_or_else(|| anyhow!("a computed code address at {:#x}", i.pc))?;
+                self.push(x(self.field(w, *d as u8)));
+            }
+            0o34 | 0o61 => {
+                let num = if a == 0o34 { Num::Unsigned } else { Num::Signed };
+                let q = self.pop(1)?; let p = self.pop(1)?;
+                self.push(x(E::Bin { op: Op::Div, num, w: 1, a: p.clone(), b: q.clone() }));
+                self.push(x(E::Bin { op: Op::Mod, num, w: 1, a: p, b: q }));
+                self.sp -= 1;
+            }
+            0o35 => {
+                let q = self.pop(1)?; let p = self.pop(2)?;
+                self.push(x(E::LDiv { rem: false, a: p.clone(), b: q.clone() }));
+                self.push(x(E::LDiv { rem: true, a: p, b: q }));
+                self.sp -= 1;
+            }
+            0o62 | 0o63 => {
+                let num = if a == 0o63 { Num::Unsigned } else { Num::Signed };
+                let q = self.pop(2)?; let p = self.pop(2)?;
+                self.push(x(E::Bin { op: Op::Div, num, w: 2, a: p.clone(), b: q.clone() }));
+                self.push(x(E::Bin { op: Op::Mod, num, w: 2, a: p, b: q }));
+                self.sp -= 2;
+            }
+            0o60 => self.bin(Op::Mul, Num::Any, 2)?,
+            0o44 => { self.pop(2)?; }
+            0o45 | 0o46 => {}
+            0o100..=0o103 => self.bin([Op::Add, Op::Sub, Op::Mul, Op::Div][a as usize - 0o100], Num::Real, 2)?,
+            0o104 => { let b = self.pop(2)?; let a = self.pop(2)?; self.push_cmp(x(E::Bin { op: Op::Sub, num: Num::Real, w: CMP, a, b })); }
+            0o36 | 0o37 => {
+                let p = self.pop(1)?;
+                let w = E::Inst { code: vec![0o371, a, op], args: vec![p], n: 1 };
+                if a == 0o36 { self.push(x(w)); } else { let v = self.pop(1)?; self.flush_reads(); let E::Inst { code, mut args, .. } = w else { unreachable!() }; args.insert(0, v); self.emit(S::Do(x(E::Inst { code, args, n: 0 }))); }
+            }
+            _ => {
+                let Some((w, n)) = esc_shape(a) else { bail!("{} at {:#x}", i.name, i.pc) };
+                let mut args = vec![];
+                for &k in w.iter().rev() { args.insert(0, self.pop(k)?); }
+                // two blocks of a known length compared
+                if let (0o50 | 0o51, E::K(c @ 1..)) = (a, args.get(1).map_or(&E::MsgPtr, |v| &**v)) {
+                    let c = *c as u32;
+                    let p = if a == 0o50 { Some(self.deref(args[0].clone(), 0, c)) } else if let E::K(w) = &*args[0] { Some(E::Code { wd: *w as u32, i: None, n: c }) } else { None };
+                    if let Some(p) = p {
+                        let q = self.deref(args[2].clone(), 0, c);
+                        let (p, q) = if a == 0o51 { (q, p) } else { (p, q) };
+                        self.push(x(E::Bin { op: Op::Eq, num: Num::Any, w: c, a: x(p), b: x(q) }));
+                        return Ok(());
+                    }
+                }
+                let e = x(E::Inst { code: vec![0o370, a], args, n });
+                if n == 0 { self.flush_live(); self.emit(S::Do(e)); }
+                else if e.acts() { self.flush_live(); let t = self.cx.new_tmp(n, 0); self.emit(S::Set(t.clone(), e)); self.push(t); }
+                else { self.push(e); }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The widths of values on the stack; a record of more than `max` words is
+/// elsewhere, and only its address is there.
+fn large(w: Vec<u32>, max: u32) -> Vec<u32> { if w.iter().sum::<u32>() > max { vec![1] } else { w } }
+
+/// The width that marks a comparison's -1, 0, 1 before it meets the 0.
+const CMP: u32 = 3;
+
+enum BltFrom { Ptr(X), Code(X) }
+
+fn code_at(p: &X, off: u32) -> Option<E> {
+    match &**p {
+        E::K(w) => Some(E::Code { wd: *w as u32 + off, i: None, n: 1 }),
+        E::Bin { op: Op::Add, a, b, .. } => match (&**a, &**b) {
+            (E::K(w), _) => Some(E::Code { wd: *w as u32 + off, i: Some(b.clone()), n: 1 }),
+            (_, E::K(w)) => Some(E::Code { wd: *w as u32 + off, i: Some(a.clone()), n: 1 }),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Compare, seeing through a three way comparison with 0.
+fn rel(op: Op, num: Num, w: u32, a: X, b: X) -> X {
+    if let (E::Bin { op: Op::Sub, num: n, w: CMP, a: p, b: q }, E::K(0)) = (&*a, &*b) {
+        return x(E::Bin { op, num: *n, w: 2, a: p.clone(), b: q.clone() });
+    }
+    // `long # 0` tests both words ored
+    if let (E::Bin { op: Op::Or, w: 1, a: p, b: q, .. }, E::K(0), Op::Eq | Op::Ne) = (&*a, &*b, op) {
+        let c = cat_e(vec![p.clone(), q.clone()]);
+        if !matches!(c, E::Cat(_)) && c.words() == 2 { return x(E::Bin { op, num: Num::Any, w: 2, a: x(c), b: x(E::KK(0)) }); }
+    }
+    x(E::Bin { op, num, w, a, b })
+}
+
+fn join(s: &[Slot]) -> X {
+    if s.is_empty() { return x(E::Cat(vec![])); }
+    let f = &s[0];
+    if f.k == 0 && f.n as usize == s.len() && s.iter().enumerate().all(|(i, t)| t.k == i as u32 && t.n == f.n && t.e == f.e) { return f.e.clone(); }
+    x(cat_e(s.iter().map(|t| if t.n == 1 { t.e.clone() } else { x(sub_e(t.e.clone(), t.k, 1)) }).collect()))
+}
+/// A descriptor made of the global frame's address and a constant.
+fn desc(u: &super::input::Unit, e: X) -> X {
+    let at = |g: &X, k: &X| -> Option<X> {
+        let (E::GA { wd: 1, long: false }, E::K(k)) = (&**g, &**k) else { return None };
+        if *k < 8 { return None; }
+        u.entries.iter().position(|&p| p == *k as usize).map(|e| x(E::PDesc(e as u32)))
+    };
+    let E::Cat(v) = &*e else { return e };
+    if !v.windows(2).any(|w| at(&w[0], &w[1]).is_some()) { return e; }
+    let mut out = vec![];
+    let mut i = 0;
+    while i < v.len() { match v.get(i + 1).and_then(|k| at(&v[i], k)) { Some(d) => { out.push(d); i += 2; } None => { out.push(v[i].clone()); i += 1; } } }
+    if out.len() == 1 { out.remove(0) } else { x(E::Cat(out)) }
+}
+
+/// Words popped and pushed by an instruction.
+fn effect(i: &Inst) -> (u32, u32) {
+    use crate::mesac::pass5::opparams::{p5_pop_stack, p5_push_stack};
+    if let Some(op) = crate::opcodes::MOP.iter().position(|m| m.0 == i.name) { return (p5_pop_stack(op as u32), p5_push_stack(op as u32)); }
+    let n = i.name.trim_end_matches("/L");
+    let Some(a) = crate::opcodes::ESC.iter().position(|m| m.0 == n) else { return (0, 0) };
+    match a as u8 {
+        0o2 => (5, 0), 0o3 => (4, 1), 0o4 | 0o5 => (2, 0), 0o22 | 0o26 | 0o34 | 0o61 => (2, 1), 0o23..=0o25 | 0o60 | 0o62 | 0o63 => (4, 2),
+        0o27 => (3, 2), 0o30 => (1, 2), 0o35 => (3, 1), 0o36 | 0o33 => (1, 1), 0o37 => (2, 0), 0o44 => (4, 2), 0o32 => (2, 1),
+        a => esc_shape(a).map_or((0, 0), |(w, n)| (w.iter().sum(), n)),
+    }
+}
+
+/// How many words above its entry stack a block recovers before it writes them.
+fn stale_need(f: &Flow, start: usize, last: usize) -> usize {
+    let (mut d, mut need, mut top) = (0i32, 0i32, 0i32);
+    let mut pc = start;
+    loop {
+        let i = &f.insts[&pc];
+        match i.name.as_str() {
+            "REC" => { d += 1; if d > top { need = need.max(d); top = top.max(d); } }
+            "REC2" => { d += 2; if d > top { need = need.max(d); top = top.max(d); } }
+            n if n.starts_with("EFC") || n == "LFC" || n == "SFC" || n == "KFCB" => break,
+            _ => { let (p, q) = effect(i); d -= p as i32; d += q as i32; top = top.max(d); }
+        }
+        if pc == last { break; }
+        pc += i.len;
+    }
+    need.max(0) as usize
+}
+
+pub fn rpo(succ: &[Vec<usize>], roots: &[usize]) -> Vec<usize> {
+    let mut seen = vec![false; succ.len()];
+    let mut post = vec![];
+    for &r in roots.iter().rev() {
+        if seen[r] { continue; }
+        seen[r] = true;
+        let mut st = vec![(r, 0usize)];
+        while let Some((b, i)) = st.last_mut() {
+            // the later successor first, so that the earlier comes first in the result
+            let n = succ[*b].len();
+            if *i < n { let t = succ[*b][n - 1 - *i]; *i += 1; if !seen[t] { seen[t] = true; st.push((t, 0)); } }
+            else { post.push(*b); st.pop(); }
+        }
+    }
+    post.reverse();
+    post
+}

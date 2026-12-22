@@ -1,0 +1,618 @@
+//! Blocks and jumps to nested statements.
+//!
+//! Every block goes where its immediate dominator puts it.  A block that
+//! several ways reach becomes the exit of a labelled block around the code
+//! before it; most of these labels then disappear, as the ends of IFs,
+//! loops and SELECTs.
+
+use super::ir::*;
+use super::lift::rpo;
+use super::opt::preds;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Head {
+    /// DO, WHILE c, UNTIL c
+    Ever,
+    While(X),
+    Until(X),
+    /// `FOR v IN [a..b)` (closed: `]`), counting down if `down`.
+    For { v: X, a: X, b: X, closed: bool, down: bool, cond: Option<X> },
+    /// `FOR v ← a, b UNTIL c`
+    Seq { v: X, a: X, b: X, cond: Option<X> },
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum A {
+    S(usize, S),
+    If(X, Vec<A>, Vec<A>),
+    Loop(usize, Head, Vec<A>),
+    /// A block with an exit: label, body, what the label does.
+    Block(usize, Vec<A>, Vec<A>),
+    Goto(usize),
+    Exit(usize),
+    Next(usize),
+    Ret(usize, Vec<X>),
+    Never,
+    Reject,
+    Resume(Vec<X>),
+    Leave(usize, u32),
+    /// The catch phrase of the statement after it.
+    Catch(u32, Vec<A>),
+    Continue,
+    Retry,
+    Select(X, Vec<(Vec<X>, Vec<A>)>, Vec<A>),
+    /// ENABLE catch phrase n over statements.
+    Enable(u32, Vec<A>),
+    /// Declarations over statements: `.0` indexes the scope's blocks.
+    Scope(usize, Vec<A>),
+}
+
+struct Ctx<'a> {
+    extra: &'a Extra,
+    b: &'a [Block],
+    follow: Vec<Vec<usize>>,
+    label: Vec<bool>,
+    header: Vec<bool>,
+    pos: Vec<usize>,
+}
+
+/// What the blocks don't show: catch phrases and ENABLEs.
+#[derive(Default)]
+pub struct Extra {
+    /// Statements of catch phrases, with jumps to blocks as GO TOs.
+    pub catches: BTreeMap<u32, Vec<A>>,
+    /// Catch index, and the pcs it covers; inner ones last.
+    pub enables: Vec<(u32, usize, usize)>,
+    /// Statements that could not be told apart by an ENABLE's range.
+    pub spill: std::cell::Cell<bool>,
+}
+
+pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
+    let n = b.len();
+    let succ: Vec<Vec<usize>> = b.iter().map(|k| { let mut v = k.t.succs(); v.extend(&k.x); v }).collect();
+    let order = rpo(&succ, &[0]);
+    let mut pos = vec![usize::MAX; n];
+    for (i, &k) in order.iter().enumerate() { pos[k] = i; }
+    let pr = preds(b);
+    // immediate dominators
+    let mut idom = vec![usize::MAX; n];
+    idom[0] = 0;
+    loop {
+        let mut ch = false;
+        for &k in &order[1..] {
+            let mut d = usize::MAX;
+            for &q in &pr[k] {
+                if idom[q] == usize::MAX { continue; }
+                d = if d == usize::MAX { q } else { let (mut x, mut y) = (d, q); while x != y { while pos[x] > pos[y] { x = idom[x]; } while pos[y] > pos[x] { y = idom[y]; } } x };
+            }
+            if d != idom[k] { idom[k] = d; ch = true; }
+        }
+        if !ch { break; }
+    }
+    // loops: the blocks that reach a jump back
+    let dom = |a: usize, mut c: usize| { loop { if a == c { return true; } if c == 0 || c == usize::MAX { return false; } c = idom[c]; } };
+    let mut loops: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for &k in &order {
+        for &t in &succ[k] {
+            if pos[t] <= pos[k] && dom(t, k) {
+                let set = loops.entry(t).or_insert_with(|| BTreeSet::from([t]));
+                let mut st = vec![k];
+                while let Some(q) = st.pop() { if set.insert(q) { st.extend(pr[q].iter().copied()); } }
+            }
+        }
+    }
+    let mut header = vec![false; n];
+    for &h in loops.keys() { header[h] = true; }
+    let exc: BTreeSet<usize> = b.iter().flat_map(|k| k.x.iter().copied()).collect();
+    let mut label = vec![false; n];
+    let mut follow = vec![vec![]; n];
+    for &k in &order[1..] {
+        let forward = pr[k].iter().filter(|&&q| pos[q] < pos[k]).count();
+        let mut at = idom[k];
+        if at == usize::MAX { continue; }
+        label[k] = forward > 1 || exc.contains(&k);
+        // code after a loop belongs outside it
+        let mut out = None;
+        for (&h, set) in &loops { if set.contains(&at) && !set.contains(&k) && out.map_or(true, |o: usize| loops[&o].len() < set.len()) { out = Some(h); } }
+        if let Some(h) = out {
+            // a lone RETURN can stay where it is
+            let short = b[k].t.succs().is_empty() && forward == 1 && b[k].s.len() <= 1 && !label[k];
+            if !(short && later_exit(b, &loops[&h], k)) { label[k] = true; at = h; }
+        }
+        if label[k] { follow[at].push(k); }
+    }
+    for f in follow.iter_mut() { f.sort_by_key(|&k| pos[k]); }
+    let c = Ctx { extra, b, follow, label, header, pos };
+    let mut v = c.node(0);
+    for &(k, lo, hi) in extra.enables.iter().rev() {
+        let within = |a: &A| { let (p, q) = span(a); p != usize::MAX && lo <= p && q < hi };
+        let part = |a: &A| { let (p, q) = span(a); p != usize::MAX && p < hi && q >= lo };
+        let body = extra.catches.get(&k).cloned().unwrap_or_default();
+        let mut wide = false;
+        enclose(&mut v, &within, &mut |b| { if b.iter().any(|a| part(a) && !within(a) && calls(a, lo, hi)) { wide = true; } A::Enable(k, vec![A::Catch(k, body.clone())].into_iter().chain(b).collect()) });
+        if wide { extra.spill.set(true); }
+    }
+    let mut fresh = n;
+    for _ in 0..40 {
+        let was = v.clone();
+        v = tidy(v, &mut fresh);
+        if v == was { break; }
+    }
+    v
+}
+
+/// Whether the loop has another way out than `k`.
+fn later_exit(b: &[Block], set: &BTreeSet<usize>, k: usize) -> bool { set.iter().any(|&q| b[q].t.succs().iter().any(|t| !set.contains(t) && *t != k)) }
+
+impl Ctx<'_> {
+    fn node(&self, k: usize) -> Vec<A> {
+        // the exits of a loop go around it
+        let (inner, outer): (Vec<usize>, Vec<usize>) = if self.header[k] { let l = self.in_loop(k); self.follow[k].iter().partition(|t| l.contains(t)) } else { (self.follow[k].clone(), vec![]) };
+        let mut v = self.code(k);
+        for f in inner { v = vec![A::Block(f, v, self.node(f))]; }
+        if self.header[k] {
+            v = vec![A::Loop(k, Head::Ever, v)];
+            for f in outer { v = vec![A::Block(f, v, self.node(f))]; }
+        }
+        v
+    }
+    fn in_loop(&self, h: usize) -> BTreeSet<usize> {
+        let pr = preds(self.b);
+        let mut set = BTreeSet::from([h]);
+        let mut st: Vec<usize> = pr[h].iter().copied().filter(|&q| self.pos[q] >= self.pos[h]).collect();
+        while let Some(q) = st.pop() { if set.insert(q) { st.extend(pr[q].iter().copied()); } }
+        set
+    }
+    fn code(&self, k: usize) -> Vec<A> {
+        let b = &self.b[k];
+        let mut v: Vec<A> = vec![];
+        for (pc, s) in &b.s {
+            for e in s.exprs() { self.catch(e, &mut v); }
+            if let S::Wait(_, Some(k)) = s { v.push(A::Catch(*k, self.extra.catches.get(k).cloned().unwrap_or_default())); }
+            v.push(A::S(*pc, s.clone()));
+        }
+        for e in b.t.exprs() { self.catch(e, &mut v); }
+        match &b.t {
+            T::Jump(t) => v.extend(self.go(k, *t)),
+            T::If(c, a, d) => v.push(A::If(c.clone(), self.go(k, *a), self.go(k, *d))),
+            T::Switch(e, ts, d) => {
+                let mut arms: Vec<(usize, Vec<X>)> = vec![];
+                for (i, &t) in ts.iter().enumerate() { if t == *d { continue; } let kx = x(E::K(i as u16)); match arms.iter_mut().find(|a| a.0 == t) { Some(a) => a.1.push(kx), None => arms.push((t, vec![kx])) } }
+                v.push(A::Select(e.clone(), arms.into_iter().map(|(t, ks)| (ks, self.go(k, t))).collect(), self.go(k, *d)));
+            }
+            T::Ret(r) => v.push(A::Ret(b.pc, r.clone())),
+            T::Never => v.push(A::Never),
+            T::Reject => v.push(A::Reject),
+            T::Resume(r) => v.push(A::Resume(r.clone())),
+            T::Leave { pc, lvl } => v.push(A::Leave(*pc, *lvl)),
+        }
+        v
+    }
+    fn catch(&self, e: &X, v: &mut Vec<A>) {
+        e.count(&mut |e| if let E::Call(c) = e { if let Some(k) = c.catch { v.push(A::Catch(k, self.extra.catches.get(&k).cloned().unwrap_or_default())); } });
+    }
+    fn go(&self, from: usize, t: usize) -> Vec<A> {
+        if self.header[t] && self.pos[t] <= self.pos[from] { return vec![A::Next(t)]; }
+        if self.label[t] { return vec![A::Goto(t)]; }
+        self.node(t)
+    }
+}
+
+// ---------------------------------------------------------- tidying
+
+/// Whether control can come out of the end of these statements.
+pub fn falls(v: &[A]) -> bool {
+    match v.last() {
+        None => true,
+        Some(A::Goto(_) | A::Exit(_) | A::Next(_) | A::Ret(..) | A::Never | A::Reject | A::Resume(_) | A::Leave(..) | A::Continue | A::Retry) => false,
+        Some(A::If(_, a, b)) => falls(a) || falls(b),
+        Some(A::Select(_, arms, d)) => arms.iter().any(|a| falls(&a.1)) || falls(d),
+        Some(A::Block(l, b, h)) => falls(b) || falls(h) && count(b, &A::Goto(*l)) > 0,
+        Some(A::Loop(id, h, b)) => !matches!(h, Head::Ever) || count(b, &A::Exit(*id)) > 0,
+        Some(A::Enable(_, b) | A::Scope(_, b)) => falls(b),
+        Some(A::S(_, S::Do(e))) => !matches!(&**e, E::Call(c) if matches!(c.to, Callee::Sys(0o42..=0o47))),
+        Some(A::S(..) | A::Catch(..)) => true,
+    }
+}
+
+pub fn count(v: &[A], w: &A) -> usize {
+    v.iter().map(|a| if a == w { 1 } else { match a {
+        A::If(_, a, b) | A::Block(_, a, b) => count(a, w) + count(b, w),
+        A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => count(b, w),
+        A::Select(_, arms, d) => arms.iter().map(|a| count(&a.1, w)).sum::<usize>() + count(d, w),
+        _ => 0,
+    } }).sum()
+}
+
+/// Replace `w` by `to` where it ends the statements.
+fn tail(v: &mut Vec<A>, w: &A, to: &[A]) {
+    if v.last() == Some(w) { v.pop(); v.extend_from_slice(to); return; }
+    // `IF c THEN {...; GO TO w}; rest`
+    if let Some(i) = v.iter().position(|a| matches!(a, A::If(_, a, b) if b.is_empty() && a.last() == Some(w))) {
+        if i + 1 < v.len() {
+            let mut rest = v.split_off(i + 1);
+            tail(&mut rest, w, to);
+            let Some(A::If(_, a, b)) = v.last_mut() else { unreachable!() };
+            a.pop();
+            a.extend_from_slice(to);
+            *b = rest;
+            return;
+        }
+    }
+    match v.last_mut() {
+        Some(A::If(_, a, b)) => { tail(a, w, to); tail(b, w, to); }
+        Some(A::Block(_, a, b)) => { tail(a, w, to); tail(b, w, to); }
+        Some(A::Select(_, arms, d)) => { for a in arms { tail(&mut a.1, w, to); } tail(d, w, to); }
+        Some(A::Enable(_, b) | A::Scope(_, b)) => tail(b, w, to),
+        _ => {}
+    }
+}
+
+/// GO TOs to after the last statement, in its catch phrases, are CONTINUEs.
+fn conts(v: &mut Vec<A>, w: &A) {
+    if v.last() == Some(w) && v.len() > 1 { let g = v.pop().unwrap(); conts(v, w); v.push(g); return; }
+    match v.last_mut() {
+        Some(A::S(..)) => { let n = v.len(); let k = v[..n - 1].iter().rev().take_while(|a| matches!(a, A::Catch(..))).count(); swap(&mut v[n - 1 - k..n - 1], w, &A::Continue, true); }
+        Some(A::If(_, a, b) | A::Block(_, a, b)) => { conts(a, w); conts(b, w); }
+        Some(A::Select(_, arms, d)) => { for a in arms { conts(&mut a.1, w); } conts(d, w); }
+        Some(A::Enable(_, b) | A::Scope(_, b)) => conts(b, w),
+        _ => {}
+    }
+}
+/// How often each label outside is gone to (not from inner loops).
+fn gotos(v: &[A], m: &mut BTreeMap<usize, usize>, top: bool) {
+    let _ = top;
+    for a in v { match a {
+        A::Goto(l) => *m.entry(*l).or_insert(0) += 1,
+        A::If(_, a, b) => { gotos(a, m, false); gotos(b, m, false); }
+        A::Block(l, a, b) => { let old = m.get(l).copied(); gotos(a, m, false); match old { Some(o) => { m.insert(*l, o); } None => { m.remove(l); } } gotos(b, m, false); }
+        A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => gotos(b, m, false),
+        A::Select(_, arms, d) => { for a in arms { gotos(&a.1, m, false); } gotos(d, m, false); }
+        _ => {}
+    } }
+}
+fn calls(a: &A, lo: usize, hi: usize) -> bool {
+    let mut n = false;
+    let one = std::slice::from_ref(a);
+    each(one, &mut |e| n |= e.any(&mut |e| matches!(e, E::Call(c) if (c.pc as usize) < lo || c.pc as usize >= hi)));
+    n
+}
+
+/// Replace `w` by `to`, but not inside inner loops.
+fn swap(v: &mut [A], w: &A, to: &A, deep: bool) {
+    for a in v {
+        if a == w { *a = to.clone(); continue; }
+        match a {
+            A::If(_, a, b) | A::Block(_, a, b) => { swap(a, w, to, deep); swap(b, w, to, deep); }
+            A::Loop(_, _, b) if deep => swap(b, w, to, deep),
+            A::Select(_, arms, d) => { for a in arms { swap(&mut a.1, w, to, deep); } swap(d, w, to, deep); }
+            A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => swap(b, w, to, deep),
+            _ => {}
+        }
+    }
+}
+
+fn short(v: &[A]) -> bool { v.len() == 1 && matches!(v[0], A::Goto(_) | A::Exit(_) | A::Next(_) | A::Ret(..) | A::Never | A::Reject) }
+
+fn size(v: &[A]) -> usize { v.iter().map(|a| 1 + match a { A::If(_, a, b) | A::Block(_, a, b) => size(a) + size(b), A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => size(b), A::Select(_, arms, d) => arms.iter().map(|a| size(&a.1)).sum::<usize>() + size(d), _ => 0 }).sum() }
+
+fn tidy(v: Vec<A>, fresh: &mut usize) -> Vec<A> {
+    let mut out: Vec<A> = vec![];
+    for a in chain(v) {
+        if !out.is_empty() && !falls(&out) { break; }
+        match a {
+            A::Block(l, body, h) => {
+                let mut body = tidy(body, fresh);
+                let h = tidy(h, fresh);
+                let w = A::Goto(l);
+                let total = count(&body, &w);
+                if total == 0 { out.extend(body); continue; }
+                if h.len() == 1 && short(&h) && (total == 1 || !matches!(h[0], A::Ret(..) | A::Never)) || total == 1 && false {
+                    swap(&mut body, &w, &h[0], true);
+                    out.extend(body);
+                    continue;
+                }
+                // out of a loop is EXIT
+                if let [A::Loop(id, head, lb)] = &mut body[..] {
+                    if count(lb, &A::Exit(*id)) == 0 && matches!(head, Head::Ever) {
+                        let ex = A::Exit(*id);
+                        swap(lb, &w, &ex, false);
+                    }
+                }
+                // a catch phrase that goes on after its statement
+                conts(&mut body, &w);
+                let mut b2 = body.clone();
+                tail(&mut b2, &w, &[]);
+                let left = count(&b2, &w);
+                if left == 0 { out.extend(b2); out.extend(h); continue; }
+                if left == total && !falls(&body) { out.push(A::Block(l, body, h)); continue; }
+                if h.len() == 1 && matches!(&h[0], A::Ret(_, v) if v.is_empty()) { swap(&mut body, &w, &h[0], true); out.extend(body); if falls(&out) { out.extend(h); } continue; }
+                // part of the ways fall into it: `EXITS L => NULL`, then the code
+                if h.is_empty() { out.push(A::Block(l, b2, vec![])); continue; }
+                out.push(A::Block(l, b2, vec![]));
+                out.extend(h);
+            }
+            A::If(c, a, b) => {
+                let (a, b) = (tidy(a, fresh), tidy(b, fresh));
+                if a.is_empty() && b.is_empty() { if c.acts() { out.push(A::If(c, a, b)); } continue; }
+                if a.is_empty() { out.push(A::If(not(&c), b, vec![])); continue; }
+                // a chain of tests for equality
+                if !b.is_empty() && matches!(&*c, E::Bin { op: Op::Ne, .. }) && tests(&not(&c)).is_some() && b.len() == 1 && !matches!(a[0], A::If(..) | A::Select(..)) && false { out.push(A::If(not(&c), b, a)); continue; }
+                if a == b && !c.acts() { out.extend(a); continue; }
+                if let Some(s) = select(&c, &a, &b) { out.push(s); continue; }
+                // `IF c THEN {...; EXIT}; rest`
+                let jump = |v: &[A]| v.iter().any(|a| matches!(a, A::Goto(_)));
+                if jump(&a) || jump(&b) { out.push(A::If(c, a, b)); continue; }
+                if !b.is_empty() && !falls(&a) && (short(&a) && !short(&b) || falls(&b) && size(&a) <= 4) { out.push(A::If(c, a, vec![])); out.extend(b); continue; }
+                if !b.is_empty() && !falls(&b) && (short(&b) || falls(&a) && size(&b) <= 4) { out.push(A::If(not(&c), b, vec![])); out.extend(a); continue; }
+                out.push(A::If(c, a, b));
+            }
+            A::Select(e, arms, d) => {
+                let arms = arms.into_iter().map(|(k, b)| (k, tidy(b, fresh))).collect();
+                out.push(A::Select(e, arms, tidy(d, fresh)));
+            }
+            A::Loop(id, head, body) => {
+                let mut body = tidy(body, fresh);
+                tail(&mut body, &A::Next(id), &[]);
+                // RETRY: the statement again
+                if matches!(head, Head::Ever) && !falls(&body) {
+                    let k = body.iter().take_while(|a| matches!(a, A::Catch(..))).count();
+                    let all: usize = body.iter().map(|a| count(std::slice::from_ref(a), &A::Next(id))).sum();
+                    let mut b2 = body.clone();
+                    swap(&mut b2[..k], &A::Next(id), &A::Retry, true);
+                    if k > 0 && all > 0 && count(&b2, &A::Next(id)) == 0 && count(&b2, &A::Exit(id)) == 0 { out.extend(b2); continue; }
+                }
+                let mut after = None;
+                if matches!(head, Head::Ever) && count(&body, &A::Exit(id)) == 0 {
+                    let mut ls: BTreeMap<usize, usize> = BTreeMap::new();
+                    gotos(&body, &mut ls, true);
+                    if let Some((&l, _)) = ls.iter().max_by_key(|x| x.1) { swap(&mut body, &A::Goto(l), &A::Exit(id), false); after = Some(l); }
+                }
+                let (head, body, init) = heading(id, head, body, &mut out);
+                if let Some(i) = init { out.truncate(i); }
+                out.push(A::Loop(id, head, body));
+                if let Some(l) = after { out.push(A::Goto(l)); }
+            }
+            A::Catch(k, b) => { let b = tidy(b, fresh); out.push(A::Catch(k, b)); }
+            A::Enable(k, b) => { let b = tidy(b, fresh); out.push(A::Enable(k, b)); }
+            A::Scope(k, b) => { let b = tidy(b, fresh); out.push(A::Scope(k, b)); }
+            a => out.push(a),
+        }
+    }
+    out
+}
+
+/// The tested value and the constants of `x = 1 OR x = 2`, `x IN [1..3]`.
+fn tests(c: &X) -> Option<(X, Vec<X>)> {
+    match &**c {
+        E::Bin { op: Op::Eq, a, b, w, .. } if *w == 1 && matches!(&**b, E::K(_)) || *w == 2 && matches!(&**b, E::KK(_) | E::SDesc(_) | E::Link(_)) => if a.acts() { None } else { Some((a.clone(), vec![b.clone()])) },
+        E::OrIf(p, q) => { let (a, mut ks) = tests(p)?; let (b, k2) = tests(q)?; if a != b { return None; } ks.extend(k2); Some((a, ks)) }
+        // a <= x AND x <= b
+        E::AndIf(p, q) => {
+            let (E::Bin { op: Op::Ge, num, w: 1, a, b: lo }, E::Bin { op: Op::Le, num: m, w: 1, a: a2, b: hi }) = (&**p, &**q) else { return None };
+            if a != a2 || num != m || a.acts() || !matches!((&**lo, &**hi), (E::K(_), E::K(_))) { return None; }
+            Some((a.clone(), vec![x(E::Cat(vec![lo.clone(), hi.clone()]))]))
+        }
+        _ => None,
+    }
+}
+
+/// A chain of tests of one value.
+fn select(c: &X, a: &[A], b: &[A]) -> Option<A> {
+    let (v, ks) = tests(c)?;
+    match b {
+        [A::If(c2, a2, b2)] => {
+            let (v2, k2) = tests(c2)?;
+            if v2 != v { return None; }
+            Some(A::Select(v, vec![(ks, a.to_vec()), (k2, a2.clone())], b2.clone()))
+        }
+        [A::Select(v2, arms, d)] if *v2 == v => {
+            let mut arms = arms.clone();
+            arms.insert(0, (ks, a.to_vec()));
+            Some(A::Select(v, arms, d.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// `IF t = 1 THEN {...; RETURN}; IF t = 2 ...` on one temporary.
+fn chain(v: Vec<A>) -> Vec<A> {
+    let mut out: Vec<A> = vec![];
+    let mut i = 0;
+    while i < v.len() {
+        if let A::If(c, _, b) = &v[i] {
+            let t0 = tests(c).or_else(|| tests(&not(c)));
+            if let Some((on, _)) = t0.filter(|t| matches!(&*t.0, E::Tmp { .. })) {
+                let mut arms = vec![];
+                let mut j = i;
+                let mut other: Option<Vec<A>> = None;
+                let _ = b;
+                while let Some(A::If(c, a, b)) = v.get(j) {
+                    let (ks, yes, no) = if let Some((o, ks)) = tests(c) { if o != on { break; } (ks, a, b) } else if let Some((o, ks)) = tests(&not(c)) { if o != on || b.is_empty() && falls(a) { break; } (ks, b, a) } else { break };
+                    if yes.is_empty() { break; }
+                    arms.push((ks, yes.clone()));
+                    j += 1;
+                    if !no.is_empty() { other = Some(no.clone()); break; }
+                    if falls(yes) { other = Some(vec![]); break; }
+                }
+                if arms.len() > 1 {
+                    let d = match other { Some(d) => d, None => { let r = v[j..].to_vec(); j = v.len(); r } };
+                    let d = if let [A::Select(o, a2, d2)] = &d[..] { if *o == on { arms.extend(a2.clone()); d2.clone() } else { d } } else { d };
+                    out.push(A::Select(on, arms, d));
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        out.push(v[i].clone());
+        i += 1;
+    }
+    // the temporary's only use is the SELECT
+    let mut k = 1;
+    while k < out.len() {
+        if let (A::S(_, S::Set(t, e)), A::Select(on, arms, d)) = (&out[k - 1], &out[k]) {
+            if let E::Tmp { id, .. } = &**t {
+                if t == on && arms.iter().all(|a| uses(&a.1, *id) == 0) && uses(d, *id) == 0 && uses(&out[k + 1..], *id) == 0 {
+                    out[k] = A::Select(e.clone(), arms.clone(), d.clone());
+                    out.remove(k - 1);
+                    continue;
+                }
+            }
+        }
+        k += 1;
+    }
+    out
+}
+
+fn is_exit(v: &[A], id: usize) -> bool { v == [A::Exit(id)] }
+
+/// WHILE, UNTIL and FOR from a loop's first test and last assignment.
+/// Returns how much of `before` to keep when its last statement is the
+/// FOR's first value.
+fn heading(id: usize, head: Head, mut body: Vec<A>, before: &mut [A]) -> (Head, Vec<A>, Option<usize>) {
+    if !matches!(head, Head::Ever | Head::While(_) | Head::Until(_)) { return (head, body, None); }
+    if let Some((h, b)) = for_loop(id, &head, &body, before) { return (h, b, Some(before.len() - 1)); }
+    if matches!(head, Head::Ever) {
+        if let Some(A::If(c, a, b)) = body.first().cloned() {
+            if is_exit(&a, id) && b.is_empty() { body.remove(0); return (until(c), body, None); }
+            // IF c THEN {body} ELSE EXIT
+            if body.len() == 1 && is_exit(&b, id) { return (Head::While(c), a, None); }
+            if body.len() == 1 && is_exit(&a, id) { return (Head::Until(c), b, None); }
+        }
+    }
+    (head, body, None)
+}
+fn until(c: X) -> Head { if matches!(&*c, E::Bin { op: Op::Ne, .. } | E::Not(_)) { Head::While(not(&c)) } else { Head::Until(c) } }
+
+fn uses(v: &[A], id: u32) -> u32 {
+    let mut n = 0;
+    each(v, &mut |e| n += e.uses_tmp(id));
+    n
+}
+/// Every expression, including destinations.
+pub fn each(v: &[A], f: &mut dyn FnMut(&X)) {
+    for a in v {
+        match a {
+            A::S(_, s) => { for e in s.exprs() { f(e); } match s { S::Set(d, _) => f(d), S::Extract(ds, _) => for d in ds { if let Some(d) = &d.0 { f(d); } }, _ => {} } }
+            A::If(c, a, b) => { f(c); each(a, f); each(b, f); }
+            A::Loop(_, h, b) => { match h { Head::Ever => {} Head::While(c) | Head::Until(c) => f(c), Head::For { v, a, b, cond, .. } | Head::Seq { v, a, b, cond } => { f(v); f(a); f(b); if let Some(c) = cond { f(c); } } } each(b, f); }
+            A::Block(_, a, b) => { each(a, f); each(b, f); }
+            A::Ret(_, v) | A::Resume(v) => for e in v { f(e); },
+            A::Select(e, arms, d) => { f(e); for (_, b) in arms { each(b, f); } each(d, f); }
+            A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => each(b, f),
+            _ => {}
+        }
+    }
+}
+
+/// `v` stepped by one: (value, down).
+fn step(e: &X) -> Option<(X, bool)> {
+    match &**e { E::Bin { op: Op::Add, a, b, .. } if matches!(&**b, E::K(1)) => Some((a.clone(), false)), E::Bin { op: Op::Sub, a, b, .. } if matches!(&**b, E::K(1)) => Some((a.clone(), true)), _ => None }
+}
+
+/// The FOR whose control value goes round on the stack.
+fn for_loop(id: usize, head: &Head, body: &[A], before: &[A]) -> Option<(Head, Vec<A>)> {
+    let A::S(_, S::Set(t, init)) = before.last()? else { return None };
+    let E::Tmp { id: tid, .. } = &**t else { return None };
+    let mut body = body.to_vec();
+    // the last statement steps the value
+    let A::S(_, S::Set(t2, next)) = body.last()?.clone() else { return None };
+    if t2 != *t { return None; }
+    body.pop();
+    // jumps to the step are LOOPs
+    if let Some(A::Block(l, b, h)) = body.last().cloned() {
+        if h.is_empty() {
+            let mut b2 = b;
+            swap(&mut b2, &A::Goto(l), &A::Next(id), false);
+            if count(&b2, &A::Goto(l)) == 0 { body.pop(); body.extend(b2); }
+        }
+    }
+    // an early test, before the control variable has its value
+    let mut first: Option<X> = match head { Head::Until(c) => Some(c.clone()), Head::While(c) => Some(not(c)), _ => None };
+    if first.is_none() { if let Some(A::If(c, a, b)) = body.first() { if is_exit(a, id) && b.is_empty() && c.uses_tmp(*tid) > 0 { first = Some(c.clone()); body.remove(0); } } }
+    let var = match body.first() { Some(A::S(_, S::Set(v, s))) if s == t => { let v = v.clone(); body.remove(0); Some(v) } _ => None };
+    // a loop that only counts has no variable
+    let vx = var.clone().unwrap_or_else(|| t.clone());
+    let lone = var.is_none();
+    if let Some(c) = first {
+        // [a..b)
+        if let E::Bin { op, a, b, .. } = &*c {
+            if let (Some((s, down)), true) = (step(&next), a == t && b.uses_tmp(*tid) == 0) {
+                let ok = matches!((op, down), (Op::Ge, false) | (Op::Lt, true));
+                if ok && (s == vx) && uses(&body, *tid) == 0 || ok && lone && s == *t {
+                    if down { return Some((Head::For { v: vx, a: init.clone(), b: b.clone(), closed: true, down, cond: until_first(&mut body, id) }, body)); }
+                    let cond = until_first(&mut body, id);
+                    return Some((Head::For { v: vx, a: init.clone(), b: b.clone(), closed: false, down, cond }, body));
+                }
+            }
+        }
+        return None;
+    }
+    if lone { return None; }
+    // [a..b]: the test is at the end
+    if let (Some((s, down)), Some(A::If(c, a, e))) = (step(&next), body.last().cloned()) {
+        if s == vx && is_exit(&a, id) && e.is_empty() && uses(&body, *tid) == 0 {
+            if let E::Bin { op, a, b, .. } = &*c {
+                if *a == vx && matches!((op, down), (Op::Ge | Op::Eq, false) | (Op::Le | Op::Eq, true)) {
+                    body.pop();
+                    let cond = until_first(&mut body, id);
+                    return Some((Head::For { v: vx, a: init.clone(), b: b.clone(), closed: true, down, cond }, body));
+                }
+            }
+        }
+    }
+    if uses(&body, *tid) != 0 || next.uses_tmp(*tid) != 0 { return None; }
+    let cond = until_first(&mut body, id);
+    Some((Head::Seq { v: vx, a: init.clone(), b: next, cond }, body))
+}
+fn until_first(body: &mut Vec<A>, id: usize) -> Option<X> {
+    if let Some(A::If(c, a, b)) = body.first() { if is_exit(a, id) && b.is_empty() { let c = c.clone(); body.remove(0); return Some(c); } }
+    None
+}
+
+/// The pcs of the statements in `a`.
+pub fn span(a: &A) -> (usize, usize) {
+    let mut r = (usize::MAX, 0);
+    let mut add = |p: (usize, usize)| { r.0 = r.0.min(p.0); r.1 = r.1.max(p.1); };
+    match a {
+        A::S(pc, _) | A::Ret(pc, _) => add((*pc, *pc)),
+        A::If(_, a, b) | A::Block(_, a, b) => for k in a.iter().chain(b) { add(span(k)); },
+        A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) => for k in b { add(span(k)); },
+        A::Select(_, arms, d) => { for (_, b) in arms { for k in b { add(span(k)); } } for k in d { add(span(k)); } }
+        _ => {}
+    }
+    r
+}
+
+/// Put `wrap` around the statements that satisfy `inside`, in the innermost
+/// list that holds them all.  False when there are none.
+pub fn enclose(v: &mut Vec<A>, inside: &dyn Fn(&A) -> bool, wrap: &mut dyn FnMut(Vec<A>) -> A) -> bool {
+    let hit: Vec<usize> = v.iter().enumerate().filter(|(_, a)| has(a, inside)).map(|(i, _)| i).collect();
+    let (Some(&lo), Some(&hi)) = (hit.first(), hit.last()) else { return false };
+    if lo == hi && !inside(&v[lo]) {
+        let mut lists: Vec<&mut Vec<A>> = match &mut v[lo] {
+            A::If(_, a, b) | A::Block(_, a, b) => vec![a, b],
+            A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) => vec![b],
+            A::Select(_, arms, d) => { let mut l: Vec<&mut Vec<A>> = arms.iter_mut().map(|a| &mut a.1).collect(); l.push(d); l }
+            _ => vec![],
+        };
+        let with: Vec<usize> = lists.iter().enumerate().filter(|(_, l)| l.iter().any(|a| has(a, inside))).map(|(i, _)| i).collect();
+        if with.len() == 1 && !own(&v_head(lists.len(), &with), inside) { return enclose(lists[with[0]], inside, wrap); }
+    }
+    let part: Vec<A> = v.drain(lo..=hi).collect();
+    v.insert(lo, wrap(part));
+    true
+}
+fn v_head(_: usize, _: &[usize]) -> Vec<A> { vec![] }
+fn own(_: &[A], _: &dyn Fn(&A) -> bool) -> bool { false }
+fn has(a: &A, f: &dyn Fn(&A) -> bool) -> bool {
+    f(a) || match a {
+        A::If(_, p, q) | A::Block(_, p, q) => p.iter().chain(q).any(|k| has(k, f)),
+        A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) => b.iter().any(|k| has(k, f)),
+        A::Select(_, arms, d) => arms.iter().any(|a| a.1.iter().any(|k| has(k, f))) || d.iter().any(|k| has(k, f)),
+        _ => false,
+    }
+}
+
+pub type Labels = HashMap<usize, String>;

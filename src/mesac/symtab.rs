@@ -240,7 +240,10 @@ pub const END_MARK: Link = Link(0x3FFF);
 pub const MAX_N_SONS: u32 = 7;
 
 impl Link {
-    pub fn subtree(i: TreeIndex) -> Link { Link(i as u16 & 0x3FFF) }
+    pub fn subtree(i: TreeIndex) -> Link {
+        if i > 0x3FFF { panic!("Alloc.Failure: the tree is too large") }
+        Link(i as u16)
+    }
     pub fn hash(i: HTIndex) -> Link { Link(0x4000 | (i as u16 & 0x3FFF)) }
     pub fn symbol(i: ISEIndex) -> Link { Link(0x8000 | (i as u16 & 0x3FFF)) }
     pub fn lit(i: LTIndex) -> Link { Link(0xC000 | (i as u16 & 0x1FFF)) }

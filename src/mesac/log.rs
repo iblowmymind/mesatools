@@ -35,7 +35,7 @@ const FN_NAME: [&str; 15] = [
 
 const CUTOFF: u32 = 3;
 
-mod debug;
+pub mod debug;
 
 impl Compiler {
     pub fn log_text(&self) -> String { self.log.text.clone() }

@@ -1,0 +1,682 @@
+//! The symbol table as the decompiler asks it: types by size and shape, the
+//! path to a field, names qualified as this module writes them, and the text
+//! of types, defaults and constants.
+
+use crate::mesac::alloc;
+use crate::mesac::symops::BitAddress;
+use crate::mesac::symtab::*;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub type Ty = SEIndex;
+
+pub struct Sym<'a> {
+    pub st: &'a SymTab,
+    /// Module table entry to the name the DIRECTORY gives it.
+    alias: BTreeMap<MDIndex, String>,
+    /// The type LONG STRING (0: the module doesn't have it).
+    pub long_string: Ty,
+    /// Import context to the name of the import.
+    import_names: BTreeMap<CTXIndex, String>,
+    /// Modules the text names (they go in the DIRECTORY).
+    pub used: RefCell<BTreeSet<String>>,
+    /// Modules of which the text names a private item (they go in SHARES).
+    pub shares: RefCell<BTreeSet<String>>,
+    /// Names declared in the module's outer block, which hide nothing else.
+    globals: BTreeMap<String, SEIndex>,
+}
+
+/// One id of a context that has storage.
+#[derive(Clone, Debug)]
+pub struct Field { pub sei: SEIndex, pub name: String, pub bit: u32, pub bits: u32, pub ty: Ty }
+
+impl<'a> Sym<'a> {
+    pub fn new(st: &'a SymTab) -> Sym<'a> {
+        let mut s = Sym { st, alias: BTreeMap::new(), import_names: BTreeMap::new(), used: Default::default(), shares: Default::default(), globals: BTreeMap::new(), long_string: 0 };
+        if st.header.len() > sth::IMPORT_CTX as usize {
+            for id in s.ids(sth_directory_ctx(&st.header)) {
+                let u = s.under(st.id_type(id));
+                if u == 0 || st.cons_tag(u) != tc::DEFINITION { continue; }
+                let c = st.def_ctx(u);
+                if s.ctx_ok(c) && st.ctx_tag(c) == ctx_tag::INCLUDED { s.alias.insert(st.ctx_module(c), s.id(id)); }
+            }
+            for id in s.ids(st.header[sth::IMPORT_CTX as usize] as u32) {
+                let u = s.under(st.id_type(id));
+                if u != 0 && st.cons_tag(u) == tc::DEFINITION { let c = st.def_ctx(u); s.import_names.insert(c, s.id(id)); }
+                else if u != 0 && st.cons_tag(u) == tc::TRANSFER { }
+            }
+            for id in s.ids(s.outer_ctx()) { s.globals.insert(s.id(id), id); }
+            // LONG STRING, if the module has it
+            let mut t = SE_NULL + 1;
+            let top = st.a.top[alloc::SE];
+            while t + 1 < top {
+                if !st.se_is_cons(t) { t += st.id_size(t).max(1); continue; }
+                if st.cons_tag(t) == tc::LONG && s.under(st.long_range_type(t)) == s.under(T_STRING) { s.long_string = t; break; }
+                t += st.cons_size(t).max(1);
+            }
+        }
+        s
+    }
+    pub fn outer_ctx(&self) -> CTXIndex { self.st.header.get(sth::OUTER_CTX as usize).copied().unwrap_or(0) as u32 }
+    pub fn import_ctx(&self) -> CTXIndex { self.st.header.get(sth::IMPORT_CTX as usize).copied().unwrap_or(0) as u32 }
+    pub fn directory_ctx(&self) -> CTXIndex { sth_directory_ctx(&self.st.header) }
+
+    fn se_ok(&self, t: SEIndex) -> bool { t != 0 && t + 1 < self.st.a.top[alloc::SE] }
+    fn ctx_ok(&self, c: CTXIndex) -> bool { c != 0 && c < self.st.a.top[alloc::CTX] }
+
+    pub fn ids(&self, ctx: CTXIndex) -> Vec<SEIndex> {
+        let mut v = Vec::new();
+        if !self.ctx_ok(ctx) { return v; }
+        let first = self.st.ctx_se_list(ctx);
+        let mut s = first;
+        while self.se_ok(s) && !self.st.se_is_cons(s) && v.len() < 5000 {
+            v.push(s);
+            s = self.st.next_se(s);
+            if s == first { break; }
+        }
+        v
+    }
+    pub fn id(&self, sei: SEIndex) -> String { if self.se_ok(sei) { self.st.ht_name(self.st.id_hash(sei)) } else { String::new() } }
+    pub fn is_type_id(&self, sei: SEIndex) -> bool { self.st.id_type(sei) == TYPE_TYPE }
+
+    pub fn under(&self, t: Ty) -> Ty {
+        let mut t = t;
+        for _ in 0..64 {
+            if !self.se_ok(t) { return 0; }
+            if self.st.se_is_cons(t) { return t; }
+            if self.st.id_type(t) != TYPE_TYPE { return 0; }
+            t = self.st.id_info(t);
+        }
+        0
+    }
+    pub fn tag(&self, t: Ty) -> u32 { let u = self.under(t); if u == 0 { 99 } else { self.st.cons_tag(u) } }
+    pub fn words(&self, t: Ty) -> u32 { if self.under(t) == 0 { 0 } else { self.st.words_for_type(t) } }
+    pub fn bits(&self, t: Ty) -> u32 { if self.under(t) == 0 { 0 } else { self.st.bits_for_type(t) } }
+
+    /// The ids of a context that occupy storage, in declaration order.
+    pub fn vars(&self, ctx: CTXIndex) -> Vec<Field> {
+        let mut v: Vec<Field> = self.ids(ctx).into_iter().filter(|&s| !self.st.id_constant(s) && !self.is_type_id(s)).map(|s| {
+            let a = BitAddress::from_unspec(self.st.id_value(s));
+            Field { sei: s, name: self.id(s), bit: a.wd * 16 + a.bd, bits: self.st.id_info(s), ty: self.st.id_type(s) }
+        }).collect();
+        // only what the module uses of another's record is here, as it came
+        if self.ctx_ok(ctx) && self.st.ctx_tag(ctx) == ctx_tag::INCLUDED { v.sort_by_key(|f| (f.bit, f.bits)); }
+        v
+    }
+    /// The fields of a record, those of the records it is a variant of first.
+    pub fn fields(&self, rec: Ty) -> Vec<Field> {
+        let u = self.under(rec);
+        if u == 0 || self.st.cons_tag(u) != tc::RECORD { return vec![]; }
+        let mut v = if self.st.rec_linked(u) && self.st.rec_link_type(u) != rec { self.fields(self.st.rec_link_type(u)) } else { vec![] };
+        if self.st.rec_linked(u) { v.retain(|f| self.tag(f.ty) != tc::UNION); }
+        let mut own = self.vars(self.st.rec_field_ctx(u));
+        if self.st.rec_argument(u) {
+            // argument records are laid out by words
+            let mut w = 0;
+            for f in own.iter_mut() { let n = self.words(f.ty); f.bit = w * 16; f.bits = n * 16; w += n; }
+        }
+        v.extend(own);
+        v
+    }
+    /// Whether all fields of a record are known: only those that the module
+    /// uses are, of another module's.
+    pub fn complete(&self, rec: Ty) -> bool {
+        let mut v: Vec<(u32, u32)> = self.fields(rec).iter().map(|f| (f.bit, if matches!(self.tag(f.ty), tc::UNION | tc::SEQUENCE) { u32::MAX } else { f.bit + f.bits })).collect();
+        v.sort();
+        let mut at = 0;
+        let n = self.bits(rec);
+        for (lo, hi) in v { if lo >= at + 16 { return false; } at = at.max(hi); }
+        at >= n || at / 16 + 1 >= n.div_ceil(16) && n % 16 != 0 || n - at < 16 && at % 16 != 0
+    }
+    /// Parameter or result fields of a transfer type.
+    pub fn args(&self, t: Ty, out: bool) -> Option<Vec<Field>> {
+        let u = self.under(t);
+        if u == 0 || self.st.cons_tag(u) != tc::TRANSFER { return None; }
+        let r = if out { self.st.xfer_type_out(u) } else { self.st.xfer_type_in(u) };
+        if r == 0 { return Some(vec![]); }
+        let ru = self.under(r);
+        if ru == 0 || self.st.cons_tag(ru) != tc::RECORD { return None; }
+        let mut v = self.vars(self.st.rec_field_ctx(ru));
+        let mut w = 0;
+        for f in v.iter_mut() { let n = self.words(f.ty); f.bit = w * 16; f.bits = n * 16; w += n; }
+        Some(v)
+    }
+    pub fn mode(&self, t: Ty) -> u32 { let u = self.under(t); if u != 0 && self.st.cons_tag(u) == tc::TRANSFER { self.st.xfer_mode_of(u) } else { xm::NONE } }
+
+    // -------------------------------------------------- classification
+
+    /// What a pointer type points to, and whether it is long.
+    pub fn referent(&self, t: Ty) -> Option<(Ty, bool)> {
+        let u = self.under(t);
+        if u == 0 { return None; }
+        match self.st.cons_tag(u) {
+            tc::REF => Some((self.st.ref_type(u), false)),
+            tc::LONG => { let r = self.under(self.st.long_range_type(u)); (r != 0 && self.st.cons_tag(r) == tc::REF).then(|| (self.st.ref_type(r), true)) }
+            _ => None,
+        }
+    }
+    pub fn is_basing(&self, t: Ty) -> bool {
+        let u = self.under(t);
+        if u == 0 { return false }
+        let r = if self.st.cons_tag(u) == tc::LONG { self.under(self.st.long_range_type(u)) } else { u };
+        r != 0 && self.st.cons_tag(r) == tc::REF && self.st.ref_basing(r)
+    }
+    /// An array descriptor: the array it describes, and whether it is long.
+    pub fn descriptor(&self, t: Ty) -> Option<(Ty, bool)> {
+        let u = self.under(t);
+        if u == 0 { return None; }
+        match self.st.cons_tag(u) {
+            tc::ARRAYDESC => Some((self.st.ad_described_type(u), false)),
+            tc::LONG => { let r = self.under(self.st.long_range_type(u)); (r != 0 && self.st.cons_tag(r) == tc::ARRAYDESC).then(|| (self.st.ad_described_type(r), true)) }
+            _ => None,
+        }
+    }
+    pub fn is_bool(&self, t: Ty) -> bool { let u = self.under(t); u != 0 && u == self.under(T_BOOL) }
+    pub fn is_char(&self, t: Ty) -> bool { let r = self.range_root(t); r != 0 && self.st.cons_tag(r) == tc::BASIC && self.st.basic_code(r) == CODE_CHAR }
+    pub fn is_unspec(&self, t: Ty) -> bool { let u = self.under(t); u != 0 && self.st.cons_tag(u) == tc::BASIC && self.st.basic_code(u) == CODE_ANY }
+    pub fn is_real(&self, t: Ty) -> bool { self.tag(t) == tc::REAL }
+    pub fn is_string_body(&self, t: Ty) -> bool { let u = self.under(t); u != 0 && u == self.under(T_STRINGBODY) }
+    /// The type a subrange is of, at the bottom.
+    pub fn range_root(&self, t: Ty) -> Ty {
+        let mut u = self.under(t);
+        for _ in 0..32 { if u != 0 && self.st.cons_tag(u) == tc::SUBRANGE { u = self.under(self.st.sub_range_type(u)); } else { break; } }
+        u
+    }
+    /// The low bound that values of a subrange are stored less.
+    pub fn origin(&self, t: Ty) -> u16 { let u = self.under(t); if u != 0 && self.st.cons_tag(u) == tc::SUBRANGE { self.st.sub_origin(u) as u16 } else { 0 } }
+    pub fn is_rel(&self, t: Ty) -> bool { let r = self.range_root(t); r != 0 && self.st.cons_tag(r) == tc::RELATIVE }
+    /// A numeric type: one word (INTEGER, CARDINAL and their subranges) or LONG.
+    pub fn is_num(&self, t: Ty) -> bool {
+        let r = self.range_root(t);
+        if r == 0 { return false; }
+        match self.st.cons_tag(r) {
+            tc::BASIC => self.st.basic_code(r) != CODE_CHAR,
+            tc::LONG => self.is_num(self.st.long_range_type(r)),
+            _ => false,
+        }
+    }
+    /// INTEGER-like: the values may be negative.
+    pub fn is_signed(&self, t: Ty) -> bool {
+        let u = self.under(t);
+        if u == 0 { return false; }
+        match self.st.cons_tag(u) {
+            tc::BASIC => self.st.basic_code(u) == CODE_INT,
+            tc::SUBRANGE => (self.st.sub_origin(u) as u16 as i16) < 0,
+            tc::LONG => self.is_signed(self.st.long_range_type(u)),
+            _ => false,
+        }
+    }
+    /// A subrange that INTEGER and CARDINAL both hold.
+    pub fn is_nat(&self, t: Ty) -> bool {
+        let u = self.under(t);
+        u != 0 && self.st.cons_tag(u) == tc::SUBRANGE && (self.st.sub_origin(u) as u16 as i16) >= 0 && self.st.sub_origin(u) + self.st.sub_range(u) < 0x8000
+    }
+
+    /// Whether a value of type `r` can stand where `l` is wanted, without a
+    /// LOOPHOLE.  Says no when in doubt.
+    pub fn assignable(&self, l: Ty, r: Ty) -> bool { self.assign_n(l, r, 0) }
+    fn assign_n(&self, l: Ty, r: Ty, d: u32) -> bool {
+        let (a, b) = (self.under(l), self.under(r));
+        if a == 0 || b == 0 || d > 6 { return false; }
+        if a == b { return true; }
+        let st = self.st;
+        if self.is_unspec(a) { return self.words(b) == 1 && !matches!(st.cons_tag(b), tc::RECORD | tc::ARRAY); }
+        if self.is_unspec(b) { return self.words(a) == 1 && !matches!(st.cons_tag(a), tc::RECORD | tc::ARRAY); }
+        if self.is_num(a) && self.is_num(b) { return self.words(a) >= self.words(b); }
+        if self.is_char(a) && self.is_char(b) { return true; }
+        let (ta, tb) = (st.cons_tag(a), st.cons_tag(b));
+        if ta == tc::SUBRANGE || tb == tc::SUBRANGE { let (x, y) = (self.range_root(a), self.range_root(b)); return (x != a || y != b) && self.assign_n(x, y, d + 1); }
+        if ta != tb { return false; }
+        match ta {
+            tc::LONG => self.assign_n(st.long_range_type(a), st.long_range_type(b), d + 1),
+            tc::REF => {
+                if st.ref_read_only(b) && !st.ref_read_only(a) { return false; }
+                let (x, y) = (st.ref_type(a), st.ref_type(b));
+                self.is_unspec(x) || self.is_unspec(y) || self.same_n(x, y, d + 1) || self.variant_of(y, x)
+            }
+            tc::ENUMERATED => st.enum_value_ctx(a) == st.enum_value_ctx(b),
+            tc::RECORD => st.rec_field_ctx(a) == st.rec_field_ctx(b) || self.variant_of(b, a),
+            tc::REAL => true,
+            _ => self.same_n(a, b, d + 1),
+        }
+    }
+    pub fn same(&self, a: Ty, b: Ty) -> bool { self.same_n(a, b, 0) }
+    fn same_n(&self, l: Ty, r: Ty, d: u32) -> bool {
+        let (a, b) = (self.under(l), self.under(r));
+        if a == 0 || b == 0 || d > 8 { return false; }
+        if a == b { return true; }
+        let st = self.st;
+        if st.cons_tag(a) != st.cons_tag(b) { return false; }
+        match st.cons_tag(a) {
+            tc::BASIC => st.basic_code(a) == st.basic_code(b),
+            tc::ENUMERATED => st.enum_value_ctx(a) == st.enum_value_ctx(b),
+            tc::RECORD => st.rec_field_ctx(a) == st.rec_field_ctx(b),
+            tc::REF => st.ref_read_only(a) == st.ref_read_only(b) && st.ref_basing(a) == st.ref_basing(b) && self.same_n(st.ref_type(a), st.ref_type(b), d + 1),
+            tc::LONG => self.same_n(st.long_range_type(a), st.long_range_type(b), d + 1),
+            tc::REAL => true,
+            tc::ARRAY => st.arr_packed(a) == st.arr_packed(b) && self.same_n(st.arr_index_type(a), st.arr_index_type(b), d + 1) && self.same_n(st.arr_component_type(a), st.arr_component_type(b), d + 1),
+            tc::ARRAYDESC => self.same_n(st.ad_described_type(a), st.ad_described_type(b), d + 1),
+            tc::SUBRANGE => st.sub_origin(a) == st.sub_origin(b) && st.sub_range(a) == st.sub_range(b) && self.same_n(st.sub_range_type(a), st.sub_range_type(b), d + 1),
+            tc::ZONE => st.zone_mds(a) == st.zone_mds(b) && st.zone_counted(a) == st.zone_counted(b),
+            tc::OPAQUE => st.opq_id(a) == st.opq_id(b),
+            tc::RELATIVE => self.same_n(st.rel_base_type(a), st.rel_base_type(b), d + 1) && self.same_n(st.rel_offset_type(a), st.rel_offset_type(b), d + 1),
+            tc::TRANSFER => {
+                if st.xfer_mode_of(a) != st.xfer_mode_of(b) { return false; }
+                [false, true].iter().all(|&o| match (self.args(a, o), self.args(b, o)) {
+                    (Some(x), Some(y)) => x.len() == y.len() && x.iter().zip(&y).all(|(p, q)| self.same_n(p.ty, q.ty, d + 1)),
+                    _ => false,
+                })
+            }
+            _ => false,
+        }
+    }
+    /// `v` is a variant (or a variant of a variant) of record `r`.
+    pub fn variant_of(&self, v: Ty, r: Ty) -> bool {
+        let (mut u, r) = (self.under(v), self.under(r));
+        for _ in 0..8 {
+            if u == 0 || r == 0 || self.st.cons_tag(u) != tc::RECORD || self.st.cons_tag(r) != tc::RECORD { return false; }
+            if !self.st.rec_linked(u) { return false; }
+            u = self.under(self.st.rec_link_type(u));
+            if u == r { return true; }
+        }
+        false
+    }
+
+    // -------------------------------------------------- names
+
+    fn module_name(&self, md: MDIndex) -> String {
+        let n = self.alias.get(&md).cloned().unwrap_or_else(|| self.st.ht_name(self.st.md_module_id(md)));
+        self.used.borrow_mut().insert(n.clone());
+        n
+    }
+    /// An id as this module's text names it: `Heap.Create`, `Handle`.
+    pub fn qualified(&self, sei: SEIndex) -> String {
+        let (n, c) = (self.id(sei), self.st.id_ctx(sei));
+        if !self.ctx_ok(c) { return n; }
+        let q = match self.st.ctx_tag(c) {
+            // a variable of an INLINE procedure that was expanded here
+            ctx_tag::INCLUDED if !self.st.id_constant(sei) && !self.is_type_id(sei) && !self.st.id_link_space(sei) => return n,
+            ctx_tag::INCLUDED => self.module_name(self.st.ctx_module(c)),
+            ctx_tag::IMPORTED => {
+                let m = self.module_name(self.st.ctx_module(self.st.ctx_include_link(c)));
+                self.import_names.get(&c).cloned().unwrap_or(m)
+            }
+            _ => return n,
+        };
+        if !self.st.id_public(sei) { self.shares.borrow_mut().insert(q.clone()); }
+        format!("{q}.{n}")
+    }
+    /// The name the DIRECTORY gives an included module's context.
+    pub fn dir_name(&self, c: CTXIndex) -> Option<String> { if !self.ctx_ok(c) || self.st.ctx_tag(c) != ctx_tag::INCLUDED { return None; } self.alias.get(&self.st.ctx_module(c)).cloned() }
+    /// The module whose global frame a context is.
+    pub fn frame_module(&self, c: CTXIndex) -> Option<String> { if !self.ctx_ok(c) || self.st.ctx_tag(c) != ctx_tag::INCLUDED { return None; } Some(self.module_name(self.st.ctx_module(c))) }
+    /// The name here of the module really called `name`.
+    pub fn module_alias(&self, name: &str) -> String {
+        self.alias.iter().find(|(&m, _)| self.st.ht_name(self.st.md_module_id(m)).eq_ignore_ascii_case(name)).map_or(name.to_string(), |a| a.1.clone())
+    }
+    /// The import that has link `n`.
+    pub fn link_id(&self, n: usize) -> Option<SEIndex> {
+        for &c in self.import_names.keys() {
+            for s in self.ids(c) {
+                if self.st.id_link_space(s) && !self.st.id_constant(s) && BitAddress::from_unspec(self.st.id_value(s)).wd as usize == n * 2 { return Some(s); }
+            }
+        }
+        // a module imported as a whole
+        self.ids(self.import_ctx()).into_iter().find(|&s| self.st.id_link_space(s) && !self.st.id_constant(s) && BitAddress::from_unspec(self.st.id_value(s)).wd as usize == n * 2)
+    }
+    pub fn global(&self, name: &str) -> Option<SEIndex> { self.globals.get(name).copied() }
+    /// An id named `name` in the outer context of an included module, if the
+    /// symbols hold it: (qualified name, id).
+    pub fn included(&self, module: &str, name: &str) -> Option<SEIndex> {
+        for id in self.ids(self.directory_ctx()) {
+            let u = self.under(self.st.id_type(id));
+            if u == 0 || self.st.cons_tag(u) != tc::DEFINITION { continue; }
+            let c = self.st.def_ctx(u);
+            if !self.ctx_ok(c) || self.st.ctx_tag(c) != ctx_tag::INCLUDED { continue; }
+            if !self.st.ht_name(self.st.md_module_id(self.st.ctx_module(c))).eq_ignore_ascii_case(module) { continue; }
+            return self.ids(c).into_iter().find(|&s| self.id(s) == name);
+        }
+        None
+    }
+
+    // -------------------------------------------------- types as text
+
+    pub fn type_text(&self, t: Ty) -> String { self.type_n(t, 0) }
+
+    fn type_n(&self, t: Ty, d: u32) -> String {
+        if !self.se_ok(t) || d > 12 { return "UNSPECIFIED".into(); }
+        if !self.st.se_is_cons(t) {
+            let n = self.id(t);
+            if n.is_empty() { return self.type_n(self.st.id_info(t), d + 1); }
+            // a variant's name is an adjective of the record's
+            let u = self.under(t);
+            if u != 0 && self.st.cons_tag(u) == tc::RECORD && self.st.rec_linked(u) && self.is_case_id(t, u) {
+                return format!("{n} {}", self.type_n(self.st.rec_link_type(u), d + 1));
+            }
+            return self.qualified(t);
+        }
+        let st = self.st;
+        match st.cons_tag(t) {
+            tc::MODE => "TYPE".into(),
+            tc::BASIC => match st.basic_code(t) { CODE_INT => "INTEGER".into(), CODE_CHAR => "CHARACTER".into(), _ => "UNSPECIFIED".into() },
+            tc::ENUMERATED => {
+                if t == self.under(T_BOOL) { return "BOOLEAN".into(); }
+                let ids = self.ids(st.enum_value_ctx(t));
+                let seq = ids.iter().enumerate().all(|(k, &s)| st.id_value(s) == k as u32) && ids.len() as u32 == st.enum_n_values(t);
+                let mut next = 0;
+                let mut items: Vec<String> = ids.iter().map(|&s| {
+                    let v = st.id_value(s);
+                    let r = if v == next && seq { self.id(s) } else { format!("{}({v})", self.id(s)) };
+                    next = v + 1;
+                    r
+                }).collect();
+                if !seq && next < st.enum_n_values(t) { items.push(format!("({})", st.enum_n_values(t) - 1)); }
+                format!("{}{{{}}}", if seq && !st.enum_machine_dep(t) { "" } else { "MACHINE DEPENDENT " }, items.join(", "))
+            }
+            tc::RECORD => self.record_text(t, d),
+            tc::REF => {
+                let r = st.ref_type(t);
+                let ro = if st.ref_read_only(t) { "READONLY " } else { "" };
+                if r == T_STRINGBODY && !st.ref_read_only(t) { return "STRING".into(); }
+                let to = if self.is_unspec(r) && st.se_is_cons(r) { String::new() } else { format!(" TO {ro}{}", self.type_n(r, d + 1)) };
+                if st.ref_counted(t) { return if self.tag(r) == tc::ANY { "REF".into() } else { format!("REF {ro}{}", self.type_n(r, d + 1)) }; }
+                format!("{}{}POINTER{to}", if st.ref_ordered(t) { "ORDERED " } else { "" }, if st.ref_basing(t) { "BASE " } else { "" })
+            }
+            tc::ARRAY => format!("{}ARRAY {} OF {}", if st.arr_packed(t) { "PACKED " } else { "" }, self.type_n(st.arr_index_type(t), d + 1), self.type_n(st.arr_component_type(t), d + 1)),
+            tc::ARRAYDESC => format!("DESCRIPTOR FOR {}{}", if st.ad_read_only(t) { "READONLY " } else { "" }, self.type_n(st.ad_described_type(t), d + 1)),
+            tc::TRANSFER => {
+                let m = ["PROCEDURE", "PORT", "SIGNAL", "ERROR", "PROCESS", "PROGRAM", "PROCEDURE"][st.xfer_mode_of(t).min(6) as usize];
+                format!("{m}{}", self.signature(t, d))
+            }
+            tc::DEFINITION => "DEFINITIONS".into(),
+            tc::UNION => self.union_text(t, d, false),
+            tc::SEQUENCE => {
+                let tag = st.seq_tag_sei(t);
+                let tt = self.type_n(st.id_type(tag), d + 1);
+                let c = if st.seq_controlled(t) { format!("{}: {tt}", self.id(tag)) } else { format!("COMPUTED {tt}") };
+                format!("{}SEQUENCE {c} OF {}", if st.seq_packed(t) { "PACKED " } else { "" }, self.type_n(st.seq_component_type(t), d + 1))
+            }
+            tc::RELATIVE => format!("{} RELATIVE {}", self.type_n(st.rel_base_type(t), d + 1), self.type_n(st.rel_offset_type(t), d + 1)),
+            tc::SUBRANGE => {
+                let (o, r) = (st.sub_origin(t), st.sub_range(t));
+                if o == 0 && r == 0xFFFF { return "CARDINAL".into(); }
+                let of = st.sub_range_type(t);
+                let b = |v: u32| -> String { if self.is_num(of) || self.under(of) == 0 { signed_dec(v as u16, (o as u16 as i16) < 0) } else { self.const_text(of, v as u16) } };
+                let base = self.type_n(of, d + 1);
+                let base = if base == "INTEGER" { String::new() } else { base };
+                if st.sub_empty(t) { return format!("{base}[{}..{})", b(o), b(o)); }
+                format!("{base}[{}..{}]", b(o), b((o + r) & 0xFFFF))
+            }
+            tc::LONG => format!("LONG {}", self.type_n(st.long_range_type(t), d + 1)),
+            tc::REAL => "REAL".into(),
+            tc::OPAQUE => if st.opq_length_known(t) { format!("TYPE[{}]", st.opq_length(t).div_ceil(16)) } else { "TYPE".into() },
+            tc::ZONE => if st.zone_counted(t) { "ZONE".into() } else if st.zone_mds(t) { "MDSZone".into() } else { "UNCOUNTED ZONE".into() },
+            tc::ANY => "ANY".into(),
+            _ => "UNSPECIFIED".into(),
+        }
+    }
+
+    /// `t` names a case of a union (its record type `u` is linked).
+    fn is_case_id(&self, t: SEIndex, u: Ty) -> bool {
+        let link = self.under(self.st.rec_link_type(u));
+        self.union_of(link).is_some_and(|un| self.ids(self.st.union_case_ctx(un)).iter().any(|&c| c == t || self.st.id_hash(c) == self.st.id_hash(t)))
+    }
+    /// The union in a record's variant part.
+    pub fn union_of(&self, rec: Ty) -> Option<Ty> {
+        let u = self.under(rec);
+        if u == 0 || self.st.cons_tag(u) != tc::RECORD { return None; }
+        self.vars(self.st.rec_field_ctx(u)).into_iter().map(|f| self.under(f.ty)).find(|&x| x != 0 && self.st.cons_tag(x) == tc::UNION)
+    }
+    /// The case of `un` with tag value `v`.
+    pub fn case_for(&self, un: Ty, v: u32) -> Option<SEIndex> {
+        self.ids(self.st.union_case_ctx(un)).into_iter().find(|&s| self.is_type_id(s) && self.st.id_value(s) == v)
+    }
+
+    pub fn signature(&self, t: Ty, d: u32) -> String {
+        let u = self.under(t);
+        if u == 0 { return String::new(); }
+        let mut s = String::new();
+        let r = |x: Ty| self.under(x);
+        let (i, o) = (self.st.xfer_type_in(u), self.st.xfer_type_out(u));
+        if i != 0 { s += &if self.tag(i) == tc::ANY { " ANY".to_string() } else { format!(" [{}]", self.arg_text(r(i), d)) }; }
+        if o != 0 { s += &if self.tag(o) == tc::ANY { " RETURNS ANY".to_string() } else { format!(" RETURNS [{}]", self.arg_text(r(o), d)) }; }
+        s
+    }
+    fn arg_text(&self, rec: Ty, d: u32) -> String {
+        if rec == 0 || self.st.cons_tag(rec) != tc::RECORD { return "UNSPECIFIED".into(); }
+        let ids = self.ids(self.st.rec_field_ctx(rec));
+        let anon = ids.iter().any(|&s| self.id(s).is_empty());
+        self.group(ids.iter().map(|&s| {
+            let ty = format!("{}{}", self.type_n(self.st.id_type(s), d + 1), self.default_text(s));
+            (if anon { String::new() } else { self.id(s) }, ty)
+        }).collect()).join(", ")
+    }
+    /// `a, b: T` for neighbours of the same type.
+    pub fn group(&self, v: Vec<(String, String)>) -> Vec<String> {
+        let mut out: Vec<(Vec<String>, String)> = Vec::new();
+        for (n, t) in v {
+            match out.last_mut() { Some((ns, lt)) if *lt == t && !n.is_empty() => ns.push(n), _ => out.push((vec![n], t)) }
+        }
+        out.into_iter().map(|(ns, t)| if ns[0].is_empty() { t } else { format!("{}: {t}", ns.join(", ")) }).collect()
+    }
+
+    fn position(&self, bit: u32, bits: u32) -> String {
+        let (w, b) = (bit / 16, bit % 16);
+        if b == 0 && bits % 16 == 0 { format!("({w})") } else { format!("({w}:{b}..{})", b + bits.max(1) - 1) }
+    }
+    fn record_text(&self, t: Ty, d: u32) -> String {
+        let st = self.st;
+        let md = st.rec_machine_dep(t);
+        let ind = "  ".repeat(d as usize + 2);
+        let fs = self.field_list(st.rec_field_ctx(t), md, d);
+        let pre = if st.rec_monitored(t) { "MONITORED " } else if md { "MACHINE DEPENDENT " } else { "" };
+        let one = fs.join(", ");
+        if one.len() < 72 && !one.contains('\n') { format!("{pre}RECORD [{one}]") } else { format!("{pre}RECORD [\n{ind}{}]", fs.join(&format!(",\n{ind}"))) }
+    }
+    fn field_list(&self, ctx: CTXIndex, md: bool, d: u32) -> Vec<String> {
+        let mut v = Vec::new();
+        for s in self.ids(ctx) {
+            let n = self.id(s);
+            let ty = self.st.id_type(s);
+            let a = BitAddress::from_unspec(self.st.id_value(s));
+            let bits = self.st.id_info(s);
+            let text = if self.tag(ty) == tc::UNION { self.union_text(self.under(ty), d + 1, md) }
+                else if md && self.tag(ty) == tc::SEQUENCE { self.seq_text(self.under(ty), d + 1) }
+                else { self.type_n(ty, d + 1) };
+            let p = if md && !n.is_empty() {
+                // a sequence's or union's extent ends where its record does
+                if self.tag(ty) == tc::SEQUENCE { self.position(a.wd * 16 + a.bd, bits) } else { self.position(a.wd * 16 + a.bd, bits) }
+            } else { String::new() };
+            let text = format!("{text}{}", self.default_text(s));
+            v.push(if n.is_empty() { text } else { (format!("{n}{p}"), text).join() });
+        }
+        v
+    }
+    fn seq_text(&self, t: Ty, d: u32) -> String {
+        let st = self.st;
+        let tag = st.seq_tag_sei(t);
+        let tt = self.type_n(st.id_type(tag), d + 1);
+        let a = BitAddress::from_unspec(st.id_value(tag));
+        let c = if st.seq_controlled(t) { format!("{}{}: {tt}", self.id(tag), self.position(a.wd * 16 + a.bd, st.id_info(tag))) } else { format!("COMPUTED {tt}") };
+        format!("{}SEQUENCE {c} OF {}", if st.seq_packed(t) { "PACKED " } else { "" }, self.type_n(st.seq_component_type(t), d + 1))
+    }
+    fn union_text(&self, t: Ty, d: u32, md: bool) -> String {
+        let st = self.st;
+        let tag = st.union_tag_sei(t);
+        let tty = st.id_type(tag);
+        // the tag's own enumeration, made by `SELECT tag: *`
+        let own_enum = {
+            let u = self.under(tty);
+            st.se_is_cons(tty) && u != 0 && st.cons_tag(u) == tc::ENUMERATED && {
+                let (a, b) = (self.ids(st.enum_value_ctx(u)), self.ids(st.union_case_ctx(t)));
+                a.len() == b.len() && a.iter().zip(&b).all(|(&x, &y)| st.id_hash(x) == st.id_hash(y))
+            }
+        };
+        let tt = if own_enum { "*".to_string() } else { self.type_n(tty, d + 1) };
+        let head = if st.union_controlled(t) {
+            let a = BitAddress::from_unspec(st.id_value(tag));
+            format!("{}{}: {tt}", self.id(tag), if md { self.position(a.wd * 16 + a.bd, st.id_info(tag)) } else { String::new() })
+        } else { format!("{} {tt}", if st.union_overlaid(t) { "OVERLAID" } else { "COMPUTED" }) };
+        let ind = "  ".repeat(d as usize + 2);
+        let mut s = format!("SELECT {head} FROM\n");
+        let mut arms: Vec<(Vec<String>, String)> = Vec::new();
+        for c in self.ids(st.union_case_ctx(t)) {
+            let u = self.under(c);
+            let fs = if u != 0 && st.cons_tag(u) == tc::RECORD { self.field_list(st.rec_field_ctx(u), md, d + 1).join(", ") } else { String::new() };
+            let same = u != 0 && !st.se_is_cons(st.id_info(c)); // `a, b => [...]` equates b to a
+            match arms.last_mut() { Some((n, _)) if same => n.push(self.id(c)), _ => arms.push((vec![self.id(c)], fs)) }
+        }
+        for (n, f) in arms { s += &format!("{ind}{} => [{f}],\n", n.join(", ")); }
+        s + &format!("{ind}ENDCASE")
+    }
+
+    // -------------------------------------------------- defaults and constants
+
+    /// ` ← NIL` after an id's type, if it has a default.
+    pub fn default_text(&self, s: SEIndex) -> String {
+        if !self.st.id_extended(s) || self.st.id_constant(s) { return String::new(); }
+        let (k, t) = self.st.find_extension(s);
+        if k != ext_type::DEFAULT && k != ext_type::VALUE { return String::new(); }
+        match self.tree_text(t, self.st.id_type(s), 0) { Some(x) if x.is_empty() => String::new(), Some(x) => format!(" ← {x}"), None => String::new() }
+    }
+    pub fn type_default_text(&self, s: SEIndex) -> String {
+        if !self.st.id_extended(s) { return String::new(); }
+        let (k, t) = self.st.find_extension(s);
+        if k != ext_type::DEFAULT { return String::new(); }
+        self.tree_text(t, self.st.id_info(s), 0).filter(|x| !x.is_empty()).map_or(String::new(), |x| format!(" ← {x}"))
+    }
+    /// An expression tree the symbols keep, as text (None: not one we print).
+    pub fn tree_text(&self, t: Link, ty: Ty, d: u32) -> Option<String> {
+        let st = self.st;
+        if d > 12 { return None; }
+        match t.kind() {
+            L::Symbol(s) => { if !self.se_ok(s) { return None; } if self.enum_ctx(ty) == Some(st.id_ctx(s)) { return Some(self.id(s)); } Some(self.qualified(s)) }
+            L::Hash(h) => Some(st.ht_name(h)),
+            L::Lit(i) => {
+                let w = st.lit_words(i);
+                Some(match w.len() { 1 => self.const_text(ty, w[0]), 2 => self.const2_text(ty, w[0], w[1]), _ => return None })
+            }
+            L::Str(i) => Some(format!("{}{}", string_text(&st.string_value(i)), if i != st.master_string(i) { "L" } else { "" })),
+            L::Subtree(0) => Some(String::new()),
+            L::Subtree(n) => {
+                let k = |i: u32, ty: Ty| self.tree_text(st.son(n, i), ty, d + 1);
+                let info = st.tn_info(n);
+                let bin = |op: &str| -> Option<String> { Some(format!("({} {op} {})", k(1, info)?, k(2, info)?)) };
+                match st.tn_name(n) {
+                    nn::NIL => Some("NIL".into()),
+                    nn::VOID => Some("NULL".into()),
+                    nn::ALL => { let c = if self.tag(ty) == tc::ARRAY { st.arr_component_type(self.under(ty)) } else { 0 }; Some(format!("ALL[{}]", k(1, c)?)) }
+                    nn::LIST => {
+                        // the alternatives of a default: `T ← NULL | x`
+                        let v: Option<Vec<String>> = (1..=st.son_count(n)).map(|i| k(i, ty)).collect();
+                        Some(v?.join(" | "))
+                    }
+                    nn::CONSTRUCT => {
+                        let fs = self.fields(ty);
+                        let l = st.son(n, 2);
+                        let items: Vec<Link> = match l.kind() { L::Subtree(m) if m != 0 && st.tn_name(m) == nn::LIST => (1..=st.son_count(m)).map(|i| st.son(m, i)).collect(), _ => vec![l] };
+                        let v: Option<Vec<String>> = items.iter().enumerate().map(|(i, &x)| self.tree_text(x, fs.get(i).map_or(0, |f| f.ty), d + 1)).collect();
+                        Some(format!("[{}]", v?.join(", ")))
+                    }
+                    nn::ROWCONS => {
+                        let c = if self.tag(ty) == tc::ARRAY { st.arr_component_type(self.under(ty)) } else { 0 };
+                        let l = st.son(n, 2);
+                        let items: Vec<Link> = match l.kind() { L::Subtree(m) if m != 0 && st.tn_name(m) == nn::LIST => (1..=st.son_count(m)).map(|i| st.son(m, i)).collect(), _ => vec![l] };
+                        let v: Option<Vec<String>> = items.iter().map(|&x| self.tree_text(x, c, d + 1)).collect();
+                        Some(format!("[{}]", v?.join(", ")))
+                    }
+                    nn::LENGTHEN => k(1, info).or_else(|| k(1, 0)),
+                    nn::CAST | nn::PAD | nn::CHOP | nn::MWCONST => k(1, ty),
+                    nn::LOOPHOLE => Some(format!("LOOPHOLE[{}]", k(1, 0)?)),
+                    nn::PLUS => bin("+"), nn::MINUS => bin("-"), nn::TIMES => bin("*"), nn::DIV => bin("/"), nn::MOD => bin("MOD"),
+                    nn::UMINUS => Some(format!("-{}", k(1, ty)?)),
+                    nn::CDOT | nn::DOLLAR | nn::DOT => match st.son(n, 2).kind() { L::Symbol(s) => Some(format!("{}.{}", k(1, 0)?, self.id(s))), _ => None },
+                    nn::CLIT => k(1, T_CHAR),
+                    nn::LLIT => k(1, ty),
+                    _ => None,
+                }
+            }
+        }
+    }
+    fn enum_ctx(&self, t: Ty) -> Option<CTXIndex> { let r = self.range_root(t); (r != 0 && self.st.cons_tag(r) == tc::ENUMERATED).then(|| self.st.enum_value_ctx(r)) }
+
+    /// A one word constant where a `t` is expected.
+    pub fn const_text(&self, t: Ty, v: u16) -> String {
+        let r = self.range_root(t);
+        if r == 0 { return num(v); }
+        let v = v.wrapping_add(self.origin(t));
+        match self.st.cons_tag(r) {
+            tc::ENUMERATED => {
+                if self.is_bool(r) && v < 2 { return if v == 0 { "FALSE" } else { "TRUE" }.into(); }
+                match self.ids(self.st.enum_value_ctx(r)).into_iter().find(|&s| self.st.id_value(s) == v as u32) {
+                    Some(s) if !self.id(s).is_empty() => self.id(s),
+                    _ => format!("LOOPHOLE[{}, {}]", num(v), self.type_text(t)),
+                }
+            }
+            tc::BASIC if self.st.basic_code(r) == CODE_CHAR => char_text(v),
+            tc::BASIC if self.is_signed(t) => signed_dec(v, true),
+            tc::BASIC => num(v),
+            tc::REF if v == 0 => "NIL".into(),
+            tc::RECORD | tc::ARRAY | tc::REF | tc::RELATIVE | tc::TRANSFER | tc::OPAQUE => format!("LOOPHOLE[{}, {}]", num(v), self.type_text(t)),
+            _ => num(v),
+        }
+    }
+    /// A two word constant.
+    pub fn const2_text(&self, t: Ty, lo: u16, hi: u16) -> String {
+        let v = (hi as u32) << 16 | lo as u32;
+        let u = self.under(t);
+        if u == 0 { return num32(v); }
+        match self.st.cons_tag(u) {
+            tc::LONG if self.is_num(u) => if self.is_signed(u) && (v as i32) < 0 { format!("{}", v as i32) } else { num32(v) },
+            tc::LONG | tc::ARRAYDESC | tc::ZONE | tc::TRANSFER if v == 0 => "NIL".into(),
+            tc::REAL => real_text(v),
+            _ => format!("LOOPHOLE[{}, {}]", long_num(v), self.type_text(t)),
+        }
+    }
+}
+
+trait JoinPair { fn join(self) -> String; }
+impl JoinPair for (String, String) { fn join(self) -> String { format!("{}: {}", self.0, self.1) } }
+
+/// Predeclared types, at fixed places in every symbol table.
+pub const T_UNSPEC: Ty = 4;
+pub const T_INT: Ty = 9;
+pub const T_CHAR: Ty = 14;
+pub const T_BOOL: Ty = 19;
+pub const T_CARD: Ty = 24;
+pub const T_REAL: Ty = 34;
+pub const T_STRING: Ty = 49;
+pub const T_STRINGBODY: Ty = 54;
+
+pub fn signed_dec(v: u16, signed: bool) -> String { if signed && (v as i16) < 0 { (v as i16).to_string() } else { num(v) } }
+pub fn num(v: u16) -> String { if v < 1024 { v.to_string() } else { format!("{v:o}B") } }
+pub fn num32(v: u32) -> String { if v < 100000 { v.to_string() } else { format!("{v:o}B") } }
+/// A constant that is a LONG CARDINAL whatever its value.
+pub fn long_num(v: u32) -> String { if v < 0x10000 { format!("LONG[{}]", num(v as u16)) } else { num32(v) } }
+pub fn char_text(v: u16) -> String {
+    match v as u8 { c @ 33..=126 if v < 256 => format!("'{}", c as char), _ => if v < 256 { format!("{v:o}C") } else { format!("LOOPHOLE[{v:o}B, CHARACTER]") } }
+}
+pub fn string_text(s: &[u8]) -> String {
+    let mut r = String::from("\"");
+    for &c in s {
+        match c {
+            b'"' => r += "\"\"",
+            b'\\' => r += "\\\\",
+            b'\r' => r += "\\n",
+            b'\t' => r += "\\t",
+            32..=126 => r.push(c as char),
+            _ => r += &format!("\\{c:03o}"),
+        }
+    }
+    r.push('"');
+    r
+}
+pub fn real_text(v: u32) -> String {
+    let f = f32::from_bits(v);
+    if v == 0 { return "0.0".into(); }
+    if !f.is_finite() || v == 0x8000_0000 { return format!("LOOPHOLE[{}, REAL]", long_num(v)); }
+    let s = format!("{f}");
+    let s = if s.len() > 14 || s.contains('e') { format!("{f:e}").replace('e', "E") } else { s };
+    let s = if s.contains('.') { s } else if let Some((m, e)) = s.split_once('E') { format!("{m}.0E{e}") } else { format!("{s}.0") };
+    s
+}

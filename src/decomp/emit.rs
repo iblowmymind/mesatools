@@ -1,0 +1,583 @@
+//! Whole modules: the heading, the declarations in the order of the symbol
+//! table (which is the source's), and the procedures.
+
+use super::input::Unit;
+use super::ir::*;
+use super::lift::{self, Kind, Lifter, Proc};
+use super::place::Cx;
+use super::render::*;
+use super::sym::*;
+use super::tree::{self, Extra, Head, A};
+use crate::mesac::symtab::*;
+use anyhow::{bail, Result};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
+
+/// A module's text, and the procedures that could not be written.
+pub struct Output { pub text: String, pub failed: Vec<(String, String)>, pub procs: usize }
+
+/// ENABLE: catch index, first pc, pc after, level.
+struct Enable { catch: u32, lo: usize, hi: usize, level: usize }
+
+/// String literals copied into a frame: word there, word in the code, count.
+type Strings = Vec<(u32, u32, u32)>;
+
+struct M<'c, 'a> {
+    gstrings: RefCell<Strings>,
+    u: &'a Unit,
+    s: &'a Sym<'a>,
+    cx: &'c Cx<'a>,
+    r: Ren<'c, 'a>,
+    catch_pcs: Vec<usize>,
+    enables: Vec<Enable>,
+    failed: Vec<(String, String)>,
+    procs: usize,
+    descs: RefCell<HashMap<u32, Rc<HashMap<u32, X>>>>,
+    /// LOCKS: the lock, and the parameter it is found with, and its type.
+    locks: Option<(String, String, String)>,
+}
+
+pub fn module(u: &Unit) -> Output {
+    let own;
+    let st = match &u.syms { Some(s) => s, None => { own = super::nosym::table(u); &own } };
+    let s = Sym::new(st);
+    let cx = Cx::new(u, Some(&s));
+    let (catch_pcs, enables) = catch_table(u);
+    let r = Ren::new(&cx, &s);
+    let mut m = M { gstrings: Default::default(), u, s: &s, cx: &cx, r, catch_pcs, enables, failed: vec![], procs: 0, descs: Default::default(), locks: None };
+    m.module()
+}
+
+fn catch_table(u: &Unit) -> (Vec<usize>, Vec<Enable>) {
+    let w = |k: usize| lift::word(&u.code, k).unwrap_or(0) as usize;
+    let at = w(3);
+    if at < 8 || at % 2 != 0 || at >= u.code.len() { return (vec![], vec![]); }
+    let mut k = at / 2;
+    let n = w(k);
+    if n == 0 || n > 4096 { return (vec![], vec![]); }
+    let pcs: Vec<usize> = (0..n).map(|i| w(k + 1 + i)).collect();
+    k += 1 + n;
+    let mut en = vec![];
+    let mut level = 0;
+    loop {
+        let c = w(k);
+        k += 1;
+        if c == 0 || c > 4096 { break; }
+        let mut deeper = false;
+        for _ in 0..c { let x = w(k + 2); en.push(Enable { catch: (x >> 1) as u32, lo: w(k), hi: w(k) + w(k + 1), level }); deeper |= x & 1 != 0; k += 3; }
+        level += 1;
+        if !deeper { break; }
+    }
+    (pcs, en)
+}
+
+/// A catch phrase that could not be read is a failure of its procedure.
+type Phrases = BTreeMap<u32, Vec<A>>;
+
+impl<'c, 'a> M<'c, 'a> {
+    /// Lift a body and the catch phrases in it, inner ones first.  Returns
+    /// its statements; jumps out of catch phrases to the levels around it
+    /// are left as Leave with one level less.
+    fn body(&self, kind: Kind, start: usize, b: u32, depth: u32, outer: &[Strings]) -> Result<(Vec<A>, Proc)> {
+        if depth > 8 { bail!("catch phrases nested too deep") }
+        let mut p = Lifter::lift(self.cx, kind, start, b, &[])?;
+        let levels = self.literals(&mut p, outer);
+        // its catch phrases
+        let mut ks: BTreeSet<u32> = BTreeSet::new();
+        let find = |p: &Proc, ks: &mut BTreeSet<u32>| {
+            for b in &p.b {
+                let mut f = |e: &X| e.count(&mut |e| { if let E::Call(c) = e { ks.extend(c.catch); } if let E::Inst { code, .. } = e { if code.len() == 3 && code[..2] == [0o370, 3] { ks.insert(code[2] as u32); } } });
+                for (_, s) in &b.s { for e in s.exprs() { f(e); } }
+                for e in b.t.exprs() { f(e); }
+                for (_, s) in &b.s { if let S::Wait(_, Some(k)) = s { ks.insert(*k); } }
+            }
+        };
+        find(&p, &mut ks);
+        let mut en: Vec<&Enable> = self.enables.iter().filter(|e| p.start <= e.lo && e.hi <= p.end && e.lo < e.hi).collect();
+        en.sort_by_key(|e| (e.level, e.lo));
+        ks.extend(en.iter().map(|e| e.catch));
+        let mut phrases: Phrases = Phrases::new();
+        if !ks.is_empty() {
+            for &k in &ks {
+                let Some(&pc) = self.catch_pcs.get(k as usize) else { bail!("catch phrase {k} is not in the catch table") };
+                let cb = lift::body_of(self.s, Kind::Catch(k));
+                let (t, _) = self.body(Kind::Catch(k), pc, cb, depth + 1, &levels)?;
+                phrases.insert(k, t);
+            }
+            // lifting them changed what the frame is taken to hold
+            let mut extra: BTreeSet<usize> = BTreeSet::new();
+            for t in phrases.values() { leaves(t, &mut |pc, l| if l == 1 { extra.insert(pc); }); }
+            let extra: Vec<usize> = extra.into_iter().collect();
+            p = Lifter::lift(self.cx, kind, start, b, &extra)?;
+            self.literals(&mut p, outer);
+        }
+        // which blocks their jumps come from
+        if !ks.is_empty() {
+            let at: HashMap<usize, usize> = p.b.iter().enumerate().rev().map(|(i, b)| (b.pc, i)).collect();
+            let mut to: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+            for (k, t) in phrases.iter_mut() {
+                let mut v = vec![];
+                let mut bad = None;
+                leaves(t, &mut |pc, l| if l == 1 { match at.get(&pc) { Some(&i) => if !v.contains(&i) { v.push(i) }, None => bad = Some(pc) } });
+                if let Some(pc) = bad { bail!("a catch phrase goes to {pc:#x}") }
+                arrive(t, &at);
+                to.insert(*k, v);
+            }
+            for i in 0..p.b.len() {
+                let mut mine: BTreeSet<u32> = BTreeSet::new();
+                let one = Proc { b: vec![p.b[i].clone()], ..p.clone() };
+                find(&one, &mut mine);
+                let mut xs: BTreeSet<usize> = mine.iter().flat_map(|k| to[k].iter().copied()).collect();
+                let pcs: Vec<usize> = std::iter::once(p.b[i].pc).chain(p.b[i].s.iter().map(|s| s.0)).collect();
+                for e in &en { if pcs.iter().any(|&pc| e.lo <= pc && pc < e.hi) { xs.extend(to[&e.catch].iter()); } }
+                p.b[i].x = xs.into_iter().collect();
+            }
+        }
+        super::opt::run(self.cx, &mut p)?;
+        let extra = Extra { catches: phrases, enables: en.iter().map(|e| (e.catch, e.lo, e.hi)).collect(), spill: Default::default() };
+        let mut t = tree::build(&p.b, &extra);
+        if extra.spill.get() { bail!("statements outside an ENABLE are mixed with those in it") }
+        // blocks with declarations
+        let mut sc = p.scope.blocks.clone();
+        sc.sort_by_key(|b| (std::cmp::Reverse(b.1 - b.0), b.0));
+        let mut scopes = self.r.scopes.borrow_mut();
+        for (_, _, fs) in sc {
+            let ids: HashSet<SEIndex> = fs.iter().map(|f| f.sei).collect();
+            let k = scopes.len();
+            let uses = |a: &A| { let mut y = false; tree::each(std::slice::from_ref(a), &mut |e| y |= e.any(&mut |e| matches!(e, E::Loc { v, .. } | E::LA { v, .. } if ids.contains(v)))); y };
+            // a FOR's own variable needs no block
+            let mut fs = fs;
+            fs.retain(|f| { let l = only_loop(&t, f.sei); if l { self.r.loop_vars.borrow_mut().insert(f.sei); } !l });
+            if fs.is_empty() { continue; }
+            if tree::enclose(&mut t, &uses, &mut |b| A::Scope(k, b)) { scopes.push(fs); }
+        }
+        drop(scopes);
+        Ok((t, p))
+    }
+
+    /// Take out the copying of string literals to the frame, and put the
+    /// literals where their addresses are.
+    fn literals(&self, p: &mut Proc, outer: &[Strings]) -> Vec<Strings> {
+        let u = self.u;
+        let holds = |c: u32, n: u32| { let (mut k, end) = (c, c + n); while k < end { match u.string(k as usize) { Some(s) => k += 2 + (s.len() as u32).div_ceil(2), None => return false } } k == end };
+        let (mut own, mut glob): (Strings, Strings) = (vec![], vec![]);
+        for b in p.b.iter_mut() {
+            b.s.retain(|(_, s)| match s {
+                S::Set(d, v) => match (&**d, &**v) {
+                    (E::Loc { lvl: 0, wd, n, v: 0 }, E::Code { wd: c, i: None, n: m }) if n == m && holds(*c, *n) => { own.push((*wd, *c, *n)); false }
+                    (E::Glo { wd, n }, E::Code { wd: c, i: None, n: m }) if n == m && holds(*c, *n) => { glob.push((*wd, *c, *n)); false }
+                    _ => true,
+                },
+                _ => true,
+            });
+        }
+        // `s: STRING = [20]`: a body with its length and maximum stored
+        let mut rooms: Vec<(u32, u32)> = vec![];
+        for b in p.b.iter() { for (_, s) in &b.s { if let S::Set(_, v) = s { let v = if let E::Lp(q) = &**v { q } else { v }; if let E::LA { lvl: 0, wd, v: 0 } = &**v { rooms.push((*wd, 0)); } } } }
+        for b in p.b.iter_mut() {
+            b.s.retain(|(_, s)| match s {
+                S::Set(d, v) => match (&**d, &**v) { (E::Loc { lvl: 0, wd, n: 2, v: 0 }, E::KK(k)) if k & 0xFFFF == 0 && *k != 0 => match rooms.iter_mut().find(|r| r.0 == *wd) { Some(r) => { r.1 = k >> 16; false } None => true }, _ => true },
+                _ => true,
+            });
+            for (_, s) in b.s.iter_mut() {
+                if let S::Set(d, v) = s {
+                    let (l, q) = if let E::Lp(q) = &**v { (true, q) } else { (false, &*v) };
+                    if let E::LA { lvl: 0, wd, v: 0 } = &**q { if let Some(r) = rooms.iter().find(|r| r.0 == *wd && r.1 > 0) { let e = x(E::Room(r.1)); *s = S::Set(d.clone(), if l { x(E::Lp(e)) } else { e }); } }
+                }
+            }
+        }
+        // a nested procedure's value: its descriptor in the frame
+        let mut descs: HashMap<u32, Option<X>> = HashMap::new();
+        for b in p.b.iter() { for (_, s) in &b.s { if let S::Set(d, v) = s { if let E::Loc { lvl: 0, wd, n: 2, v: 0 } = &**d { let e = descs.entry(*wd).or_insert_with(|| matches!(&**v, E::PDesc(_)).then(|| v.clone())); if e.as_ref() != Some(v) { *e = None; } } } } }
+        descs.retain(|_, v| v.is_some());
+        let far: Vec<Rc<HashMap<u32, X>>> = self.descs_around(p.kind);
+        let has = |e: &E| matches!(e, E::LA { lvl, wd, v: 0 } if *lvl > 0 && far.get(*lvl as usize - 1).is_some_and(|m| m.contains_key(wd)));
+        let mut away = false;
+        for b in p.b.iter() { for (_, s) in &b.s { for e in s.exprs() { away |= e.any(&mut |e| has(e)); } } for e in b.t.exprs() { away |= e.any(&mut |e| has(e)); } }
+        descs.retain(|wd, _|  p.b.iter().any(|b| { let mut y = false; let mut f = |e: &X| y |= e.any(&mut |e| matches!(e, E::LA { lvl: 0, wd: w, v: 0 } if w == wd)); for (_, s) in &b.s { for e in s.exprs() { f(e); } } for e in b.t.exprs() { f(e); } y }));
+        if !descs.is_empty() || away {
+            type Far = [Rc<HashMap<u32, X>>];
+            fn go(e: &X, m: &HashMap<u32, Option<X>>, far: &Far) -> X {
+                let of = |q: &X| if let E::LA { lvl, wd, v: 0 } = &**q { if *lvl == 0 { m.get(wd).cloned().flatten() } else { far.get(*lvl as usize - 1).and_then(|m| m.get(wd)).cloned() } } else { None };
+                match &**e {
+                    E::Cat(v) if v.len() == 2 && matches!(&*v[1], E::K(0)) => if let Some(d) = of(&v[0]) { return d; },
+                    E::Cat(v) => {
+                        let mut out = vec![];
+                        let mut k = 0;
+                        while k < v.len() { if let (Some(d), Some(E::K(0))) = (of(&v[k]), v.get(k + 1).map(|x| &**x)) { out.push(d); k += 2; } else { out.push(go(&v[k], m, far)); k += 1; } }
+                        return x(E::Cat(out));
+                    }
+                    E::Lp(q) => if let Some(d) = of(q) { return d; },
+                    _ => if let Some(d) = of(e) { return d; },
+                }
+                x(e.map(&mut |k| go(k, m, far)))
+            }
+            for b in p.b.iter_mut() {
+                b.s.retain(|(_, s)| !matches!(s, S::Set(d, v) if matches!(&**d, E::Loc { lvl: 0, wd, n: 2, v: 0 } if descs.get(wd).is_some_and(|x| x.as_ref() == Some(v)))));
+                for (_, s) in b.s.iter_mut() { *s = s.map(&mut |e| go(e, &descs, &far)); }
+                b.t = b.t.map(&mut |e| go(e, &descs, &far));
+            }
+        }
+        if !glob.is_empty() { self.gstrings.borrow_mut().extend(glob); }
+        let mut levels = vec![own];
+        levels.extend(outer.iter().cloned());
+        let g = self.gstrings.borrow();
+        if g.is_empty() && levels.iter().all(|l| l.is_empty()) { return levels; }
+        let find = |l: &Strings, wd: u32| l.iter().find(|s| s.0 <= wd && wd < s.0 + s.2).map(|s| s.1 + wd - s.0);
+        fn go(e: &X, f: &dyn Fn(&E) -> Option<E>) -> X { if let Some(r) = f(e) { return x(r); } if !e.any(&mut |k| f(k).is_some()) { return e.clone(); } x(e.map(&mut |k| go(k, f))) }
+        let f = |e: &E| -> Option<E> { match e {
+            E::LA { lvl, wd, v: 0 } => levels.get(*lvl as usize).and_then(|l| find(l, *wd)).map(|wd| E::Str { wd, local: true }),
+            E::GA { wd, long } => find(&g, *wd).map(|wd| { let s = E::Str { wd, local: false }; if *long { E::Lp(x(s)) } else { s } }),
+            _ => None,
+        } };
+        for b in p.b.iter_mut() {
+            for (_, s) in b.s.iter_mut() { *s = s.map(&mut |e| go(e, &f)); }
+            b.t = b.t.map(&mut |e| go(e, &f));
+        }
+        levels
+    }
+
+    /// Types and signals declared in a procedure.
+    fn local_types(&self, c: u32, pad: &str) -> Vec<String> {
+        let s = self.s;
+        let st = s.st;
+        let mut v = vec![];
+        for id in s.ids(c) {
+            let (n, t) = (s.id(id), st.id_type(id));
+            if n.is_empty() { continue; }
+            if s.is_type_id(id) { v.push(format!("{pad}{n}: TYPE = {}{};", s.type_text(st.id_info(id)), s.type_default_text(id))); }
+            else if st.id_constant(id) && s.tag(t) == tc::TRANSFER && matches!(s.mode(t), xm::SIGNAL | xm::ERROR) && !st.id_extended(id) { v.push(format!("{pad}{n}: {} = CODE;", s.type_text(t))); }
+        }
+        v
+    }
+    /// The descriptors of nested procedures in the frames around a body.
+    fn descs_around(&self, k: Kind) -> Vec<Rc<HashMap<u32, X>>> {
+        let s = self.s;
+        let mut v = vec![];
+        let mut b = lift::body_of(s, k);
+        while b != lift::NO_BODY && b != crate::mesac::symtab::ROOT_BTI && s.st.bb_nesting(b) != crate::mesac::symtab::body::OUTER {
+            b = lift::outer(s, b);
+            if b == crate::mesac::symtab::BT_NULL { break; }
+            v.push(self.descs(b));
+        }
+        v
+    }
+    fn descs(&self, b: u32) -> Rc<HashMap<u32, X>> {
+        if let Some(d) = self.descs.borrow().get(&b) { return d.clone(); }
+        let s = self.s;
+        let catch = s.st.bb_nesting(b) == crate::mesac::symtab::body::CATCH;
+        let (kind, start) = if catch { let c = s.st.bb_catch_index(b); (Kind::Catch(c), self.catch_pcs.get(c as usize).copied()) } else { let e = s.st.bb_entry_index(b); (Kind::Proc(e), self.u.entries.get(e as usize).copied()) };
+        let mut m = HashMap::new();
+        if let Some(Ok(p)) = start.map(|start| Lifter::lift(self.cx, kind, start, b, &[])) {
+            for b in &p.b { for (_, s) in &b.s { if let S::Set(d, v) = s { if let (E::Loc { lvl: 0, wd, n: 2, v: 0 }, E::PDesc(_)) = (&**d, &**v) { m.insert(*wd, v.clone()); } } } }
+        }
+        let m = Rc::new(m);
+        self.descs.borrow_mut().insert(b, m.clone());
+        m
+    }
+
+    /// The text of a procedure's body: declarations and statements.
+    fn proc_text(&mut self, e: u32, ind: usize, nested: Vec<String>) -> Result<(Vec<String>, bool)> {
+        let start = *self.u.entries.get(e as usize).ok_or_else(|| anyhow::anyhow!("no entry point"))?;
+        let b = lift::body_of(self.s, Kind::Proc(e));
+        let (t, p) = self.body(Kind::Proc(e), start, b, 0, &[])?;
+        self.cx.variants.borrow_mut().clear();
+        self.r.trouble.borrow_mut().clear();
+        let s = self.s;
+        let ty = self.cx.procs.get(&e).map_or(0, |&i| s.st.id_type(i));
+        self.r.results.replace(s.args(ty, true).unwrap_or_default().into_iter().map(|f| f).collect());
+        // the results and parameters as variables of the frame
+        let mut locals = if b == lift::NO_BODY { vec![] } else { s.vars(s.st.bb_local_ctx(b)) };
+        let mut t = t;
+        names(self, &t, &p, e);
+        self.r.catches.replace(collect(&t));
+        // a result's default is stored first
+        let rs = self.r.results.borrow().clone();
+        let mut k = 0;
+        for f in rs.iter().filter(|f| !s.default_text(f.sei).is_empty()) {
+            if let Some(A::S(_, S::Set(d, v))) = t.get(k) {
+                if matches!(&**d, E::Loc { v, lvl: 0, .. } if *v == f.sei) && Some(self.r.expr(v, f.ty).as_str()) == s.default_text(f.sei).strip_prefix(" ← ") { k += 1; }
+            }
+        }
+        // (inside an ENABLE too)
+        t.drain(..k);
+        locals.retain(|f| { let l = only_loop(&t, f.sei) && false; !l });
+        let pad = "  ".repeat(ind);
+        let mut out: Vec<String> = vec![];
+        if b != lift::NO_BODY { out.extend(self.local_types(s.st.bb_local_ctx(b), &pad)); }
+        let (decls, rest) = self.r.with_inits(&locals, &t);
+        out.extend(decls.into_iter().map(|d| format!("{pad}{d};")));
+        for (id, _) in tmps(&t) { if !self.r.loop_tmps.borrow().contains(&id) { out.push(format!("{pad}{}: {};", self.r.tmp(id), self.r.tmp_type(id))); } }
+        out.extend(nested);
+        let mut enable = None;
+        let rest: Vec<A> = match &rest[..] { [A::Enable(k, b)] => { enable = Some(*k); b.to_vec() } [A::Enable(k, b), r @ A::Ret(..)] => { enable = Some(*k); let mut b = b.clone(); b.push(r.clone()); b } r => r.to_vec() };
+        let body = self.r.block(&rest, ind, true);
+        if let Some(k) = enable { let c = self.r.enable_text(k, ind); out.insert(0, format!("{pad}ENABLE {c};")); }
+        out.extend(body);
+        if let (Some(l), true) = (&p.entry_lock, self.locks.is_none()) {
+            let mut v = 0;
+            l.any(&mut |e| { if let E::Loc { lvl: 0, v: id, .. } = e { v = *id; } v != 0 });
+            if v != 0 {
+                let l = if let E::Lp(q) = &**l { q.clone() } else { l.clone() };
+                self.locks = Some((self.r.expr(&mem(l, 0, 1), 0), s.id(v), s.type_text(s.st.id_type(v))));
+            }
+        }
+        let bad = self.r.trouble.borrow().clone();
+        if !bad.is_empty() { bail!("{}", bad.join("; ")) }
+        Ok((out, p.entry_lock.is_some()))
+    }
+
+    fn proc_decl(&mut self, id: SEIndex, e: u32, ind: usize) -> Vec<String> {
+        let s = self.s;
+        let pad = "  ".repeat(ind);
+        let b = lift::body_of(s, Kind::Proc(e));
+        let mut nested = vec![];
+        if b != lift::NO_BODY { for (i, k) in self.inner(b) { nested.extend(self.proc_decl(i, k, ind + 1)); } }
+        self.procs += 1;
+        let r = self.proc_text(e, ind + 1, nested.clone());
+        let attr = if b == lift::NO_BODY { "" } else if s.st.bb_entry(b) { "ENTRY " } else if s.st.bb_internal(b) { "INTERNAL " } else { "" };
+        let public = if s.st.id_public(id) && ind == 1 { "PUBLIC " } else { "" };
+        let head = format!("{pad}{}: {public}{attr}{} = {{", s.id(id), s.type_text(s.st.id_type(id)));
+        let mut v = vec![];
+        match r {
+            Ok((body, _)) if body.is_empty() => v.push(format!("{head}}};")),
+            Ok((body, _)) => { v.push(head); v.extend(body); v.push(format!("{pad}  }};")); }
+            Err(why) => {
+                self.failed.push((s.id(id), why.to_string()));
+                v.push(format!("{pad}-- NOT DECOMPILED: {}: {why}", s.id(id)));
+                v.push(head);
+                // what the procedures inside it use
+                if b != lift::NO_BODY { v.extend(self.local_types(s.st.bb_local_ctx(b), &format!("{pad}  "))); }
+                if b != lift::NO_BODY { for d in self.r.with_inits(&s.vars(s.st.bb_local_ctx(b)).into_iter().filter(|f| !f.name.is_empty()).collect::<Vec<_>>(), &[]).0 { v.push(format!("{pad}  {d};")); } }
+                v.extend(nested);
+                v.push(format!("{pad}  ERROR;"));
+                v.push(format!("{pad}  }};"));
+            }
+        }
+        v.push(String::new());
+        v
+    }
+    /// The procedures declared in a body, in order.
+    fn inner(&self, b: u32) -> Vec<(SEIndex, u32)> {
+        let s = self.s;
+        let mut v: Vec<(SEIndex, u32)> = self.cx.procs.iter().filter(|(&e, _)| e != 0).filter(|(&e, _)| { let k = lift::body_of(s, Kind::Proc(e)); k != lift::NO_BODY && k != b && lift::outer(s, k) == b }).map(|(&e, &i)| (i, e)).collect();
+        v.sort();
+        v
+    }
+
+    fn module(&mut self) -> Output {
+        let s = self.s;
+        let st = s.st;
+        let mut out: Vec<String> = vec![];
+        let root = lift::bodies(s).first().copied().unwrap_or(lift::NO_BODY);
+        let ids = s.ids(s.outer_ctx());
+        // constant tables, for references to the code
+        for &id in &ids { self.const_table(id); }
+        let mut items: Vec<(SEIndex, Vec<String>)> = vec![];
+        let entry: HashMap<SEIndex, u32> = self.cx.procs.iter().map(|(&e, &i)| (i, e)).collect();
+        // the main body first: its first assignments belong to the declarations
+        let vars: Vec<Field> = self.cx.globals.iter().filter(|g| ids.contains(&g.sei)).cloned().collect();
+        let (mut main, mut inits) = (vec![], HashMap::new());
+        self.procs += 1;
+        match self.main_body(&vars) {
+            Ok((m, i)) => { main = m; inits = i; }
+            Err(e) => { self.failed.push((self.u.name.clone(), e.to_string())); main.push(format!("  -- NOT DECOMPILED: the main body: {e}")); }
+        }
+        for &id in &ids {
+            let t = st.id_type(id);
+            let name = s.id(id);
+            if name.is_empty() { continue; }
+            let public = if st.id_public(id) { "PUBLIC " } else { "" };
+            let lines = if s.is_type_id(id) {
+                vec![format!("  {name}: {public}TYPE = {}{};", s.type_text(st.id_info(id)), s.type_default_text(id))]
+            } else if let Some(&e) = entry.get(&id) {
+                self.proc_decl(id, e, 1)
+            } else if st.id_constant(id) {
+                self.constant(id, &name, public)
+            } else {
+                if s.under(t) == s.under(T_LOCK) && name == "LOCK" { continue; }
+                let i = inits.get(&id).cloned().unwrap_or_default();
+                let (sep, i) = match i.strip_prefix(" ← ") { Some(x) if st.id_immutable(id) => ("=", x.to_string()), Some(x) => ("←", x.to_string()), None => ("", String::new()) };
+                vec![if i.is_empty() { format!("  {name}: {public}{};", s.type_text(t)) } else { format!("  {name}: {public}{} {sep} {i};", s.type_text(t)) }]
+            };
+            items.push((id, lines));
+        }
+        // the heading, now that the names used are known
+        let kind = if ids.iter().any(|&i| s.id(i) == "LOCK" && s.under(st.id_type(i)) == s.under(T_LOCK)) { "MONITOR" } else if root != lift::NO_BODY && st.bb_monitored(root) { "MONITOR" } else { "PROGRAM" };
+        out.push(format!("-- {}.mesa, decompiled from {} ({}) by mesatools", self.u.name, self.u.source, self.u.sym_source));
+        if !self.u.source_file.is_empty() { out.push(format!("-- compiled from {}", self.u.source_file)); }
+        for (n, w) in &self.failed { out.push(format!("-- NOT DECOMPILED: {n}: {w}")); }
+        out.push(String::new());
+        let mut dir: Vec<String> = s.ids(s.directory_ctx()).into_iter().filter(|&i| s.id(i) != self.u.name).map(|i| {
+            let n = s.id(i);
+            if s.tag(st.id_type(i)) != tc::DEFINITION { return n; }
+            let c = st.def_ctx(s.under(st.id_type(i)));
+            let (real, file) = if st.ctx_tag(c) == ctx_tag::INCLUDED { let m = st.ctx_module(c); (st.ht_name(st.md_module_id(m)), st.ht_name(st.md_file_id(m))) } else { (n.clone(), n.clone()) };
+            let file = file.split('.').next().unwrap_or("").to_string();
+            if !file.is_empty() && !file.eq_ignore_ascii_case(&real) { return format!("{n}: FROM \"{file}\""); }
+            if real != n && !real.is_empty() { format!("{n}: TYPE {real}") } else { n }
+        }).collect();
+        for u in s.used.borrow().iter() { if !dir.iter().any(|d| d == u || d.starts_with(&format!("{u}:"))) { dir.push(u.clone()); } }
+        let mut more: Vec<String> = vec![];
+        let mut imports: Vec<String> = vec![];
+        for i in s.ids(s.import_ctx()) {
+            let n = s.id(i);
+            let c = { let u = s.under(st.id_type(i)); if u != 0 && st.cons_tag(u) == tc::DEFINITION { st.def_ctx(u) } else { 0 } };
+            let real = if c != 0 && st.ctx_tag(c) == ctx_tag::IMPORTED { let ic = st.ctx_include_link(c); s.dir_name(ic) } else if let Some((r, _)) = s.referent(st.id_type(i)) {
+                // a program's frame
+                let r = s.under(r);
+                if r != 0 && st.cons_tag(r) == tc::RECORD { s.frame_module(st.rec_field_ctx(r)) } else { None }
+            } else { None };
+            let real = if real.is_none() && !dir.iter().any(|d| *d == n || d.starts_with(&format!("{n}:"))) { more.push(n.clone()); None } else { real };
+            imports.push(match real { Some(r) if r != n => format!("{n}: {r}"), _ => n });
+        }
+        dir.extend(more);
+        if !dir.is_empty() { out.push("DIRECTORY".into()); let n = dir.len(); for (i, d) in dir.iter().enumerate() { out.push(format!("  {d}{}", if i + 1 == n { ";" } else { "," })); } out.push(String::new()); }
+        let mut exports: Vec<String> = self.u.exports.iter().map(|e| s.module_alias(&e.name)).collect();
+        exports.dedup();
+        let shares: Vec<String> = s.shares.borrow().iter().cloned().collect();
+        let args = { let t = if root != lift::NO_BODY { st.bb_io_type(root) } else { 0 }; if t != 0 { s.signature(t, 0) } else { String::new() } };
+        let locks = if kind == "PROGRAM" { self.locks.clone() } else { None };
+        match locks { Some((x, n, t)) => out.push(format!("{}: MONITOR{args} LOCKS {x} USING {n}: {t}", self.u.name)), None => out.push(format!("{}: {kind}{args}", self.u.name)) }
+        for (w, l) in [("IMPORTS", &imports), ("EXPORTS", &exports), ("SHARES", &shares)] { if !l.is_empty() { out.push(format!("  {w} {}", l.join(", "))); } }
+        out.push("  = BEGIN".into());
+        out.push(String::new());
+        let ops = self.cx.ops.borrow();
+        for (n, d) in ops.iter() { out.push(format!("  {n}: {d};")); }
+        if !ops.is_empty() { out.push(String::new()); }
+        let mut was_proc = false;
+        for (_, l) in items { let p = l.len() > 1; if p && !was_proc && !out.last().is_some_and(|l| l.is_empty()) { out.push(String::new()); } was_proc = p; out.extend(l); }
+        if !main.is_empty() { if !out.last().is_some_and(|l| l.is_empty()) { out.push(String::new()); } out.extend(main); }
+        out.push("  END.".into());
+        Output { text: out.join("\n") + "\n", failed: std::mem::take(&mut self.failed), procs: self.procs }
+    }
+
+    fn main_body(&mut self, vars: &[Field]) -> Result<(Vec<String>, HashMap<SEIndex, String>)> {
+        let Some(&start) = self.u.entries.first() else { return Ok((vec![], HashMap::new())) };
+        let b = lift::body_of(self.s, Kind::Proc(0));
+        let (mut t, p) = self.body(Kind::Proc(0), start, b, 0, &[])?;
+        self.cx.variants.borrow_mut().clear();
+        self.r.trouble.borrow_mut().clear();
+        self.r.results.replace(vec![]);
+        names(self, &t, &p, 0);
+        self.r.catches.replace(collect(&t));
+        let s = self.s;
+        t.retain(|a| !matches!(a, A::S(_, S::Set(d, v)) if matches!((&**d, &**v), (E::Glo { wd, n: 1 }, E::K(0x8000)) if self.cx.globals.iter().any(|g| g.bit == wd * 16 && g.name == "LOCK"))));
+        // a CONDITION is set up where it is declared
+        t.retain(|a| !matches!(a, A::S(_, S::Set(d, v)) if matches!((&**d, &**v), (E::Glo { wd, .. }, E::KK(_) | E::K(_)) if self.cx.globals.iter().any(|g| g.bit == wd * 16 && s.under(g.ty) == s.under(T_CONDITION)))));
+        let mut sorted = vars.to_vec();
+        sorted.sort_by_key(|f| s.ids(s.outer_ctx()).iter().position(|&i| i == f.sei));
+        let (inits, n) = self.r.first_values(&sorted, &t);
+        let rest = &t[n..];
+        let mut out = vec![];
+        for (id, _) in tmps(rest) { if !self.r.loop_tmps.borrow().contains(&id) { out.push(format!("  {}: {};", self.r.tmp(id), self.r.tmp_type(id))); } }
+        out.extend(self.r.block(rest, 1, true));
+        let bad = self.r.trouble.borrow().clone();
+        if !bad.is_empty() { bail!("{}", bad.join("; ")) }
+        Ok((out, inits))
+    }
+
+    fn const_table(&self, _id: SEIndex) {}
+
+    fn constant(&self, id: SEIndex, name: &str, public: &str) -> Vec<String> {
+        let s = self.s;
+        let st = s.st;
+        let t = st.id_type(id);
+        let tt = s.type_text(t);
+        if s.tag(t) == tc::TRANSFER {
+            return match s.mode(t) {
+                xm::SIGNAL | xm::ERROR if !st.id_extended(id) => vec![format!("  {name}: {public}{tt} = CODE;")],
+                xm::PROC if !st.id_extended(id) => vec![format!("  -- {name}: {tt} (INLINE: its calls are expanded where they are)")],
+                _ if st.id_extended(id) && st.find_extension(id).0 == ext_type::VALUE => match s.tree_text(st.find_extension(id).1, t, 0) { Some(x) if !x.is_empty() => vec![format!("  {name}: {public}{tt} = {x};")], _ => vec![format!("  -- {name}: {tt} (INLINE: its calls are expanded where they are)")] },
+                _ => vec![format!("  -- {name}: {tt} (INLINE: its calls are expanded where they are)")],
+            };
+        }
+        if s.tag(t) == tc::DEFINITION { return vec![]; }
+        let val = if st.id_extended(id) {
+            let (k, x) = st.find_extension(id);
+            if k == ext_type::VALUE { s.tree_text(x, t, 0).filter(|x| !x.is_empty()) } else { None }
+        } else if s.words(t) == 1 { Some(self.r.const_words(t, &[st.id_value(id) as u16]).unwrap_or_else(|| s.const_text(t, st.id_value(id) as u16))) } else { None };
+        match val { Some(v) => vec![format!("  {name}: {public}{tt} = {v};")], None => vec![format!("  -- {name}: {tt} (its value is not in the symbols)")] }
+    }
+}
+
+/// Every Leave in statements.
+fn leaves(t: &[A], f: &mut dyn FnMut(usize, u32)) {
+    for a in t { match a {
+        A::Leave(pc, l) => f(*pc, *l),
+        A::If(_, a, b) | A::Block(_, a, b) => { leaves(a, f); leaves(b, f); }
+        A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => leaves(b, f),
+        A::Select(_, v, d) => { for a in v { leaves(&a.1, f); } leaves(d, f); }
+        _ => {}
+    } }
+}
+/// Leave one level out: a GO TO here when it arrives, else one level less.
+fn arrive(t: &mut [A], at: &HashMap<usize, usize>) {
+    for a in t { match a {
+        A::Leave(pc, 1) => *a = A::Goto(at[pc]),
+        A::Leave(_, l) => *l -= 1,
+        A::If(_, a, b) | A::Block(_, a, b) => { arrive(a, at); arrive(b, at); }
+        A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => arrive(b, at),
+        A::Select(_, v, d) => { for a in v { arrive(&mut a.1, at); } arrive(d, at); }
+        _ => {}
+    } }
+}
+/// The catch phrases in statements.
+fn collect(t: &[A]) -> HashMap<u32, Vec<A>> {
+    fn go(t: &[A], m: &mut HashMap<u32, Vec<A>>) {
+        for a in t { match a {
+            A::Catch(k, b) => { m.insert(*k, b.clone()); go(b, m); }
+            A::If(_, a, b) | A::Block(_, a, b) => { go(a, m); go(b, m); }
+            A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) => go(b, m),
+            A::Select(_, v, d) => { for a in v { go(&a.1, m); } go(d, m); }
+            _ => {}
+        } }
+    }
+    let mut m = HashMap::new();
+    go(t, &mut m);
+    m
+}
+
+/// The temporaries statements use, in order.
+fn tmps(t: &[A]) -> BTreeMap<u32, u32> {
+    let mut m = BTreeMap::new();
+    tree::each(t, &mut |e| e.count(&mut |e| if let E::Tmp { id, n } = e { m.insert(*id, *n); }));
+    m
+}
+
+/// A variable whose only uses are in one FOR loop that sets it.
+fn only_loop(t: &[A], id: SEIndex) -> bool {
+    fn go(t: &[A], id: SEIndex, n: &mut u32) {
+        for a in t { match a {
+            A::Loop(_, h, b) => match h {
+                Head::For { v, a: first, .. } | Head::Seq { v, a: first, .. } if matches!(&**v, E::Loc { lvl: 0, v, .. } if *v == id) && !first.any(&mut |e| matches!(e, E::Loc { v, .. } if *v == id)) => *n += uses_var(std::slice::from_ref(a), id),
+                _ => go(b, id, n),
+            },
+            A::If(_, a, b) | A::Block(_, a, b) => { go(a, id, n); go(b, id, n); }
+            A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => go(b, id, n),
+            A::Select(_, v, d) => { for a in v { go(&a.1, id, n); } go(d, id, n); }
+            _ => {}
+        } }
+    }
+    let mut n = 0;
+    go(t, id, &mut n);
+    n > 0 && n == uses_var(t, id)
+}
+
+/// Names for temporaries, clear of the names in the module; parameters first.
+fn names(m: &M, t: &[A], p: &Proc, e: u32) {
+    let s = m.s;
+    let ps = m.cx.procs.get(&e).and_then(|&i| s.args(s.st.id_type(i), false)).unwrap_or_default();
+    let _ = (ps, p);
+    let mut k = 1;
+    let mut taken: HashSet<String> = s.ids(s.outer_ctx()).into_iter().map(|i| s.id(i)).collect();
+    for l in &p.scope.levels { for f in l { taken.insert(f.2.name.clone()); } }
+    let mut set = m.cx.tmps.borrow_mut();
+    for (id, _) in tmps(t) {
+        let Some(x) = set.get_mut(&id) else { continue };
+        while taken.contains(&format!("t{k}")) { k += 1; }
+        x.name = format!("t{k}");
+        k += 1;
+    }
+}

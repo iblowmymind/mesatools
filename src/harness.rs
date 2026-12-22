@@ -200,7 +200,7 @@ pub fn test_one(index: &Index, source: &Path, bcd_path: &Path, work: &Path) -> V
     if d.is_empty() { Verdict::Pass } else { Verdict::Fail(d.join("\n")) }
 }
 
-fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+pub(crate) fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
     p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_else(|| "?".into())
 }
 
