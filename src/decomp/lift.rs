@@ -508,7 +508,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
             for (d, at) in self.last.clone() {
                 let v = &self.st[self.sp].e;
                 let bare = matches!(&**v, E::K(_) | E::KK(_) | E::Tmp { .. }) || matches!(&**v, E::Sub { e, .. } if *e == self.param);
-                if at == self.sp && d.words() as usize == n && bare && matches!(&*d, E::Loc { v: 1.., .. } | E::Glo { .. }) { for k in 0..n { self.st[self.sp + k] = Slot { e: d.clone(), k: k as u32, n: n as u32, at: self.pc }; } }
+                if at == self.sp && d.words() as usize == n && bare && (matches!(&*d, E::Loc { v: 1.., .. } | E::Glo { .. }) || matches!((&*d, &**v), (E::Mem { p, .. }, E::Tmp { .. }) if matches!(&**p, E::Loc { .. } | E::Glo { .. } | E::LA { .. }))) { for k in 0..n { self.st[self.sp + k] = Slot { e: d.clone(), k: k as u32, n: n as u32, at: self.pc }; } }
             }
         }
         self.sp += n;
