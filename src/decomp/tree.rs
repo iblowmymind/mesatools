@@ -125,18 +125,27 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
     for f in follow.iter_mut() { f.sort_by_key(|&k| pos[k]); }
     let c = Ctx { extra, b, follow, label, header, pos };
     let mut v = c.node(0);
+    // where catch phrases still to be put in go, and from what pcs on
+    let aims = |label: usize, a: &A| extra.enables.iter().any(|&(k, lo, hi)| {
+        let (p, q) = span(a);
+        p != usize::MAX && p < hi && q >= lo && extra.catches.get(&k).is_some_and(|b| count(b, &A::Goto(label)) > 0)
+    });
     for &(k, lo, hi) in extra.enables.iter().rev() {
         let within = |a: &A| { let (p, q) = span(a); p != usize::MAX && lo <= p && q < hi };
         let part = |a: &A| { let (p, q) = span(a); p != usize::MAX && p < hi && q >= lo };
+        flatten(&mut v, &|a| part(a) && !within(a), &aims);
         let mut body = extra.catches.get(&k).cloned().unwrap_or_default();
         let mut wide = false;
+        // the way out of a block has to be in it
+        let to: Vec<usize> = c.label.iter().enumerate().filter(|l| *l.1 && count(&body, &A::Goto(l.0)) > 0).map(|l| l.0).collect();
+        let inside = |a: &A| within(a) && !matches!(a, A::Block(k, b, _) if to.contains(k) && b.iter().any(|a| has(a, &within)));
         // `DO ENABLE X => LOOP; ...`
         let heads: Vec<usize> = c.header.iter().enumerate().filter(|h| *h.1 && count(&body, &A::Goto(h.0)) > 0).map(|h| h.0).collect();
         if let [h] = heads[..] { if in_loop(&mut v, h, &mut |b| {
             swap(&mut body, &A::Goto(h), &A::Next(h), true);
-            enclose(b, &within, &mut |b| A::Enable(k, vec![A::Catch(k, body.clone())].into_iter().chain(b).collect()));
+            enclose(b, &inside, &mut |b| A::Enable(k, vec![A::Catch(k, body.clone())].into_iter().chain(b).collect()));
         }) { continue; } }
-        enclose(&mut v, &within, &mut |b| { if b.iter().any(|a| part(a) && !within(a) && calls(a, lo, hi)) { wide = true; } A::Enable(k, vec![A::Catch(k, body.clone())].into_iter().chain(b).collect()) });
+        enclose(&mut v, &inside, &mut |b| { if b.iter().any(|a| part(a) && !within(a) && calls(a, lo, hi)) { wide = true; if std::env::var_os("DECOMP_WIDE").is_some() { eprintln!("WIDE {k} {lo:x} {hi:x}"); show(&b, 1); } } A::Enable(k, vec![A::Catch(k, body.clone())].into_iter().chain(b).collect()) });
         if wide { extra.spill.set(true); }
     }
     turns(&mut v, &mut vec![], &c.header);
@@ -799,6 +808,38 @@ pub fn span(a: &A) -> (usize, usize) {
 
 /// Put `wrap` around the statements that satisfy `inside`, in the innermost
 /// list that holds them all.  False when there are none.
+/// Take what comes first and last in the statements `on` says out of them, so
+/// that an ENABLE can end between.
+fn flatten(v: &mut Vec<A>, on: &dyn Fn(&A) -> bool, aims: &dyn Fn(usize, &A) -> bool) {
+    let mut i = 0;
+    while i < v.len() {
+        if !on(&v[i]) { i += 1; continue; }
+        match v[i].clone() {
+            A::Block(k, mut b, x) => {
+                let g = A::Goto(k);
+                let n = b.iter().take_while(|a| count(std::slice::from_ref(a), &g) == 0 && !aims(k, a)).count().min(b.len().saturating_sub(1));
+                let mut new: Vec<A> = b.drain(..n).collect();
+                if !x.is_empty() && !falls(&b) && !x.iter().any(|a| aims(k, a)) { new.push(A::Block(k, b, vec![])); new.extend(x); } else { new.push(A::Block(k, b, x)); }
+                if new.len() > 1 { v.splice(i..=i, new); continue; }
+            }
+            A::If(c, a, b) if !a.is_empty() && !b.is_empty() && (!falls(&a) || !falls(&b)) => {
+                let (c, a, b) = if !falls(&a) { (c, a, b) } else { (not(&c), b, a) };
+                let new = std::iter::once(A::If(c, a, vec![])).chain(b);
+                v.splice(i..=i, new);
+                continue;
+            }
+            _ => {}
+        }
+        match &mut v[i] {
+            A::If(_, a, b) | A::Block(_, a, b) => { flatten(a, on, aims); flatten(b, on, aims); }
+            A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) => flatten(b, on, aims),
+            A::Select(_, arms, d) => { for a in arms { flatten(&mut a.1, on, aims); } flatten(d, on, aims); }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
 pub fn enclose(v: &mut Vec<A>, inside: &dyn Fn(&A) -> bool, wrap: &mut dyn FnMut(Vec<A>) -> A) -> bool {
     let hit: Vec<usize> = v.iter().enumerate().filter(|(_, a)| has(a, inside)).map(|(i, _)| i).collect();
     let (Some(&lo), Some(&hi)) = (hit.first(), hit.last()) else { return false };
