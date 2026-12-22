@@ -345,6 +345,42 @@ fn thrown(v: &[A], w: &A) -> bool {
         _ => false,
     })
 }
+/// A RETURN whose values can be written more than once.
+fn plain(a: &A) -> bool { matches!(a, A::Ret(_, v) if v.iter().all(|e| matches!(&**e, E::K(_) | E::KK(_) | E::Loc { .. } | E::Tmp { .. } | E::Glo { .. }))) }
+
+/// The first and last places in the code of these statements.
+fn extent(v: &[A]) -> Option<(usize, usize)> {
+    v.iter().map(span).filter(|s| s.0 != usize::MAX).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+}
+fn before(a: &[A], b: &[A]) -> bool { matches!((extent(a), extent(b)), (Some(a), Some(b)) if a.0 < b.0) }
+/// Whether `h` lies in the code between the parts of `body`.
+fn among(h: &[A], body: &[A]) -> bool { matches!((extent(h), extent(body)), (Some(h), Some(b)) if b.0 <= h.0 && h.0 < b.1) }
+/// Put `h` where the one `w` is, unless that is in a loop whose EXITs `h` can't have.
+fn splice(v: &mut Vec<A>, w: &A, h: &[A], inner: bool) -> bool {
+    if let Some(i) = v.iter().position(|a| a == w) {
+        if inner && leaves(h) { return false; }
+        v.splice(i..=i, h.iter().cloned());
+        return true;
+    }
+    v.iter_mut().any(|a| match a {
+        A::If(_, a, b) | A::Block(_, a, b) => splice(a, w, h, inner) || splice(b, w, h, inner),
+        A::Loop(_, _, b) => splice(b, w, h, true),
+        A::Scope(_, b) => splice(b, w, h, inner),
+        A::Select(_, arms, d) => arms.iter_mut().any(|a| splice(&mut a.1, w, h, inner)) || splice(d, w, h, inner),
+        _ => false,
+    })
+}
+/// EXITs and LOOPs of loops around these statements.
+fn leaves(v: &[A]) -> bool {
+    v.iter().any(|a| match a {
+        A::Exit(_) | A::Next(_) | A::Loop(..) => true,
+        A::If(_, a, b) | A::Block(_, a, b) => leaves(a) || leaves(b),
+        A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => leaves(b),
+        A::Select(_, arms, d) => arms.iter().any(|a| leaves(&a.1)) || leaves(d),
+        _ => false,
+    })
+}
+
 /// How often each label outside is gone to (not from inner loops).
 fn gotos(v: &[A], m: &mut BTreeMap<usize, usize>, top: bool) {
     let _ = top;
@@ -384,7 +420,14 @@ fn size(v: &[A]) -> usize { v.iter().map(|a| 1 + match a { A::If(_, a, b) | A::B
 
 fn tidy(v: Vec<A>, fresh: &mut usize) -> Vec<A> {
     let mut out: Vec<A> = vec![];
-    for a in chain(v) {
+    let mut v = chain(v);
+    // `{... GO TO L ... EXITS L => NULL}; RETURN[x]`
+    for i in 1..v.len() {
+        if !plain(&v[i]) { continue; }
+        let r = v[i].clone();
+        if let A::Block(l, b, h) = &mut v[i - 1] { let w = A::Goto(*l); if h.is_empty() && count(b, &w) <= 3 && !thrown(b, &w) { swap(b, &w, &r, true); } }
+    }
+    for a in v {
         if !out.is_empty() && !falls(&out) { break; }
         match a {
             A::Block(l, body, h) => {
@@ -396,6 +439,8 @@ fn tidy(v: Vec<A>, fresh: &mut usize) -> Vec<A> {
                 out.extend(body.drain(..k));
                 let total = count(&body, &w);
                 if total == 0 { out.extend(body); continue; }
+                // `IF x THEN {...; RETURN}` in a loop, taken out of it above
+                if count(&body, &w) == 1 && !falls(&h) && !thrown(&body, &w) && among(&h, &body) && splice(&mut body, &w, &h, false) { out.extend(body); continue; }
                 // what comes out of the end of the body goes past the exit
                 let through = falls(&body) && !h.is_empty();
                 // a catch phrase that goes on after its statement
@@ -404,10 +449,25 @@ fn tidy(v: Vec<A>, fresh: &mut usize) -> Vec<A> {
                 if total == 0 { let on = falls(&body); out.extend(body); if on { out.extend(h); } continue; }
                 // there is no RETURN in a catch phrase
                 let caught = matches!(h[..], [A::Ret(..)]) && thrown(&body, &w);
-                if h.len() == 1 && short(&h) && !caught && !falls(&body) && (total == 1 || !matches!(h[0], A::Ret(..) | A::Never)) || total == 1 && false {
+                if h.len() == 1 && short(&h) && !caught && !falls(&body) && (total == 1 || !matches!(h[0], A::Ret(..) | A::Never) || total <= 6 && plain(&h[0])) || total == 1 && false {
                     swap(&mut body, &w, &h[0], true);
                     out.extend(body);
                     continue;
+                }
+                // `DO IF c THEN {...} ELSE GO TO L; ENDLOOP` with other ways out:
+                // the test's is the loop's own, and the others go around the exit part
+                if let ([A::Loop(id, Head::Ever, lb)], true) = (&mut body[..], through) {
+                    let id = *id;
+                    let test = matches!(lb.first(), Some(A::If(_, a, b)) if *a == [w.clone()] && b.is_empty() || lb.len() == 1 && (*b == [w.clone()] || *a == [w.clone()]));
+                    if test && count(lb, &w) == 1 && count(lb, &A::Exit(id)) > 0 {
+                        *fresh += 1;
+                        let m = *fresh;
+                        swap(lb, &A::Exit(id), &A::Goto(m), true);
+                        swap(lb, &w, &A::Exit(id), false);
+                        body.extend(h);
+                        out.push(A::Block(m, body, vec![]));
+                        continue;
+                    }
                 }
                 // out of a loop is EXIT
                 if let [A::Loop(id, head, lb)] = &mut body[..] {
@@ -440,6 +500,8 @@ fn tidy(v: Vec<A>, fresh: &mut usize) -> Vec<A> {
                 let jump = |v: &[A]| v.iter().any(|a| matches!(a, A::Goto(_)));
                 if !b.is_empty() && matches!(a[..], [A::Goto(_)]) && falls(&b) { out.push(A::If(c, a, vec![])); out.extend(b); continue; }
                 if jump(&a) || jump(&b) { out.push(A::If(c, a, b)); continue; }
+                // what the code has first and leaves goes first
+                if !a.is_empty() && !falls(&b) && b.len() > 0 && falls(&a) && before(&b, &a) { out.push(A::If(not(&c), b, vec![])); out.extend(a); continue; }
                 if !b.is_empty() && !falls(&a) && (short(&a) && !short(&b) || falls(&b) && size(&a) <= 4) { out.push(A::If(c, a, vec![])); out.extend(b); continue; }
                 if !b.is_empty() && !falls(&b) && (short(&b) || falls(&a) && size(&b) <= 4) { out.push(A::If(not(&c), b, vec![])); out.extend(a); continue; }
                 out.push(A::If(c, a, b));
@@ -463,7 +525,13 @@ fn tidy(v: Vec<A>, fresh: &mut usize) -> Vec<A> {
                 if matches!(head, Head::Ever) && count(&body, &A::Exit(id)) == 0 {
                     let mut ls: BTreeMap<usize, usize> = BTreeMap::new();
                     gotos(&body, &mut ls, true);
-                    if let Some((&l, _)) = ls.iter().max_by_key(|x| x.1) { swap(&mut body, &A::Goto(l), &A::Exit(id), false); after = Some(l); }
+                    // the test at the head has the loop's own way out
+                    let test = match &body[..] {
+                        [A::If(_, a, b), ..] if b.is_empty() => if let [A::Goto(l)] = a[..] { Some(l) } else { None },
+                        [A::If(_, a, b)] => if let [A::Goto(l)] = b[..] { Some(l) } else if let [A::Goto(l)] = a[..] { Some(l) } else { None },
+                        _ => None,
+                    };
+                    if let Some(l) = test.or_else(|| ls.iter().max_by_key(|x| x.1).map(|x| *x.0)) { swap(&mut body, &A::Goto(l), &A::Exit(id), false); after = Some(l); }
                 }
                 let (head, body, init) = heading(id, head, body, &mut out);
                 if let Some(i) = init { out.truncate(i); }

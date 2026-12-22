@@ -2,7 +2,7 @@
 //! result with the interfaces and switches of the original, and compare the
 //! code of each procedure.
 
-use super::{emit, input, lift};
+use super::{emit, input, lift, like};
 use crate::bcd::Bcd;
 use crate::disasm::{decode, full_len};
 use crate::harness::{self, Index};
@@ -19,7 +19,9 @@ use std::sync::Mutex;
 struct Tally { modules: usize, whole: usize, compiled: usize, same_module: usize, procs: usize, written: usize, same: usize, shape: usize, again: usize, tried: usize }
 
 /// What the test says of one module.
-struct Report { t: Tally, lines: Vec<String>, name: String }
+struct Report { t: Tally, lines: Vec<String>, name: String,
+    /// How like its source each procedure is, in thousandths.
+    like: Vec<usize> }
 
 struct Side { code: Vec<u8>, procs: BTreeMap<String, (usize, usize)>, entries: BTreeMap<usize, String>, names: BTreeMap<String, u32> }
 
@@ -68,7 +70,7 @@ fn listing(s: &Side, p: (usize, usize)) -> Vec<String> {
 
 fn one(index: &Index, path: &Path, work: &Path, show: bool) -> Report {
     let name = path.file_stem().unwrap().to_string_lossy().into_owned();
-    let mut r = Report { t: Tally::default(), lines: vec![], name: name.clone() };
+    let mut r = Report { t: Tally::default(), lines: vec![], name: name.clone(), like: vec![] };
     let Ok(bytes) = std::fs::read(path) else { return r };
     let Some(theirs) = side(&bytes) else { return r };
     let Ok(n) = harness::needs(&bytes) else { return r };
@@ -80,6 +82,14 @@ fn one(index: &Index, path: &Path, work: &Path, show: bool) -> Report {
     r.t.modules = 1;
     let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| emit::module(&u))) { Ok(o) => o, Err(p) => { r.lines.push(format!("PANIC decompiling: {}", harness::panic_text(&*p))); r.t.procs = theirs.procs.len(); return r; } };
     if let Some(d) = std::env::var_os("DECOMP_KEEP") { let _ = std::fs::write(Path::new(&d).join(format!("{name}.mesa")), &out.text); }
+    if let Ok(src) = std::fs::read(path.with_extension("mesa")) {
+        let (a, b) = (like::tokens(&String::from_utf8_lossy(&src)), like::tokens(&out.text));
+        let (p, q) = (like::procs(&a), like::procs(&b));
+        for (n, &(s, e)) in &p {
+            if out.failed.iter().any(|f| f.0 == *n) || e - s > 8000 { continue; }
+            if let Some(&(s2, e2)) = q.get(n) { let k = like::alike(&a[s..e], &b[s2..e2]); if show { r.lines.push(format!("LIKE {n} {k}")); } r.like.push(k); }
+        }
+    }
     r.t.procs = theirs.procs.len();
     r.t.written = r.t.procs - out.failed.len().min(r.t.procs);
     if out.failed.is_empty() { r.t.whole = 1; }
@@ -168,14 +178,22 @@ pub fn run(target: &Path) -> Result<String> {
     all.sort_by_key(|a| a.0);
     let mut o = String::new();
     let mut t = Tally::default();
+    let mut scores: Vec<usize> = vec![];
     for (i, r) in &all {
         let a = &r.t;
         t.modules += a.modules; t.whole += a.whole; t.compiled += a.compiled; t.same_module += a.same_module; t.procs += a.procs; t.written += a.written; t.same += a.same; t.shape += a.shape; t.again += a.again; t.tried += a.tried;
         if a.modules == 0 { continue; }
+        scores.extend(&r.like);
         writeln!(o, "{} ({}): {}/{} procedures the same{}", r.name, files[*i].strip_prefix(&root).unwrap_or(&files[*i]).display(), a.same, a.procs, if a.same_module == 1 { ", code identical" } else if a.compiled == 0 { ", NOT COMPILED" } else { "" })?;
         for l in &r.lines { writeln!(o, "  {l}")?; }
     }
     writeln!(o, "{} modules: {} written whole, {} compile, {} with identical code; {} procedures: {} written, {} compiled again: {} to the same instructions, {} to the same but for operands, {} otherwise to code with the same statements and jumps",
         t.modules, t.whole, t.compiled, t.same_module, t.procs, t.written, t.tried, t.same, t.shape - t.same, t.again)?;
+    if !scores.is_empty() {
+        scores.sort();
+        let n = scores.len();
+        writeln!(o, "against the sources, {n} procedures: {}% of the tokens the same in the middle one, {}% on average; {} at least 90%, {} at least 75%, {} under 50%",
+            scores[n / 2] / 10, scores.iter().sum::<usize>() / n / 10, scores.iter().filter(|&&s| s >= 900).count(), scores.iter().filter(|&&s| s >= 750).count(), scores.iter().filter(|&&s| s < 500).count())?;
+    }
     Ok(o)
 }

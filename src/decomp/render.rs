@@ -414,6 +414,10 @@ impl<'c, 'a> Ren<'c, 'a> {
                     if s.is_num(ta) && k > 0 && k < 15 { return v(format!("{} * {}", self.at(a, 0, MUL), num_text(1 << k)), MUL, ta); }
                     if s.is_num(ta) && !s.is_signed(ta) && k < 0 && k > -15 { return v(format!("{} / {}", self.at(a, 0, MUL), num_text(1 << -k)), MUL, T_CARD); }
                 }
+                if let (2, E::K(k)) = (w, &**b) {
+                    let k = *k as i16;
+                    if s.is_num(ta) && !s.is_signed(ta) && k < 0 && k > -15 { return v(format!("{} / {}", self.long(a, MUL), num_text(1 << -k)), MUL, ta); }
+                }
                 if w == 1 { let f = self.inline("BITSHIFT", "value: UNSPECIFIED, count: INTEGER", "UNSPECIFIED", &[&[0o173]]); return v(format!("{f}[{}, {}]", self.loose(a, 1), self.as_int(b, true, ANY).s), PRIM, T_UNSPEC); }
                 let f = self.inline("DBITSHIFT", "value: LONG UNSPECIFIED, count: INTEGER", "LONG UNSPECIFIED", &[&[0o370, 0o27]]);
                 return v(format!("{f}[{}, {}]", self.loose(a, 2), self.as_int(b, true, ANY).s), PRIM, 0);
