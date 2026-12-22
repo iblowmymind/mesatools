@@ -173,6 +173,13 @@ fn split(name: &str) -> (&str, Option<u32>) {
     (&name[..i], name[i..].parse().ok())
 }
 
+/// The words of the frame an instruction loads or stores: first, count, whether it only stores.
+fn local(i: &Inst) -> Option<(u32, u32, bool)> {
+    let (n, k) = split(&i.name);
+    let (n, k) = match (n, k, i.operands.as_slice()) { (n, Some(k), _) => (n, k), (n, None, [b]) => (n.strip_suffix('B')?, *b as u32), _ => return None };
+    Some(match n { "LL" => (k, 1, false), "LLD" => (k, 2, false), "SL" | "PL" => (k, 1, true), "SLD" | "PLD" => (k, 2, true), "LA" => (k, 1, false), _ => return None })
+}
+
 struct Flow { leaders: BTreeSet<usize>, insts: BTreeMap<usize, Inst> }
 
 fn jump_target(i: &Inst) -> Option<usize> {
@@ -296,12 +303,30 @@ impl<'c, 'a> Lifter<'c, 'a> {
         Err(err)
     }
 
+    /// The arguments of an inline procedure are stored before its block begins:
+    /// take the last store of a word that nothing touches in between, and that
+    /// belongs to no other variable, as one of the block's variable.
+    fn early(&mut self, f: &Flow) {
+        let Some(own) = self.scope.levels.first() else { return };
+        let mut more: Vec<(usize, usize, Field)> = vec![];
+        for (lo, hi, v) in own.iter().filter(|o| o.0 > 0) {
+            let was = more.len();
+            for wd in v.bit / 16..(v.bit + v.bits).div_ceil(16) {
+                let Some((pc, _, _, true)) = f.insts.range(..lo).rev().filter_map(|(&pc, i)| local(i).map(|(w, n, st)| (pc, w, n, st))).find(|&(_, w, n, _)| w <= wd && wd < w + n) else { more.truncate(was); break };
+                if self.scope.var(0, wd, pc).is_some() || hi <= lo { more.truncate(was); break; }
+                more.push((pc, lo - 1, v.clone()));
+            }
+        }
+        if let Some(own) = self.scope.levels.first_mut() { own.extend(more); }
+    }
+
     fn run(&mut self, start: usize, body: u32, extra: &[usize]) -> Result<Proc> {
         let code = &self.cx.u.code;
         // the byte at a procedure's entry pc is its frame size index
         let first = if matches!(self.kind, Kind::Proc(_)) { start + 1 } else { start };
         self.entry = first;
         let f = flow(code, first, extra)?;
+        self.early(&f);
         for i in f.insts.values() {
             let (n, k) = split(&i.name);
             let wd = match (n, k, i.operands.as_slice()) { ("LA", Some(k), _) => k, ("LAB" | "AL0IB", None, [b]) => *b as u32, ("LAW", None, [h, l]) => (*h as u32) << 8 | *l as u32, _ => continue };

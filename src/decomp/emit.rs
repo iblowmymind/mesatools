@@ -165,6 +165,14 @@ impl<'c, 'a> M<'c, 'a> {
             fs.retain(|f| !hoist.contains(&f.sei));
             fs.retain(|f| { let l = only_loop(&t, f.sei); if l { self.r.loop_vars.borrow_mut().insert(f.sei); } !l });
             if fs.is_empty() { continue; }
+            // a name of something around it would hide that
+            for f in &fs {
+                let own = &p.scope.levels[0];
+                let wide = own.iter().filter(|o| o.2.sei == f.sei).map(|o| o.1.saturating_sub(o.0)).max().unwrap_or(0);
+                if f.name.is_empty() || !own.iter().any(|o| o.2.sei != f.sei && o.2.name == f.name && o.1.saturating_sub(o.0) > wide) { continue; }
+                let n = (2..).map(|k| format!("{}{k}", f.name)).find(|n| !own.iter().any(|o| o.2.name == *n)).unwrap();
+                self.r.names.borrow_mut().insert(f.sei, n);
+            }
             if tree::enclose(&mut t, &uses, &mut |b| A::Scope(k, b)) { scopes.push(fs); }
         }
         drop(scopes);
