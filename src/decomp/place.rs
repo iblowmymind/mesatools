@@ -369,6 +369,9 @@ impl<'a> Cx<'a> {
     fn inside_ptr(&self, r: Ty, at: i64, bits: u32, d: &[(X, u32)], want: Ty) -> Option<(Vec<Sel>, Ty)> {
         let s = self.s()?;
         if d.is_empty() && at == 0 && bits == 16 && !self.ends_open(r) && s.bits(r) <= 16 && s.words(r) == 1 && !(want != 0 && s.tag(r) == tc::RECORD && s.assignable(want, self.only_field(r))) { return Some((vec![], r)); }
+        // a value narrower than a word sits at the right of it
+        let tb = s.bits(r);
+        let at = if d.is_empty() && bits < 16 && tb < 16 && tb > 0 && s.words(r) == 1 && !self.ends_open(r) { at - (16 - tb) as i64 } else { at };
         self.inside(r, at, bits, d, want)
     }
     /// A record that ends in a sequence: it is never moved as a whole.

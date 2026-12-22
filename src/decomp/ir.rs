@@ -358,7 +358,7 @@ impl S {
     pub fn exprs(&self) -> Vec<&X> {
         match self {
             // the value first when the destination is simple, else pointer then value
-            S::Set(d, v) => { let mut k = d.kids(); k.push(v); k }
+            S::Set(d, v) => { let mut k = d.kids(); if d.acts() { k.push(v); } else { k.insert(0, v); } k }
             S::Extract(ds, v) => { let mut k = vec![v]; for d in ds.iter().filter_map(|d| d.0.as_ref()) { k.extend(d.kids()); } k }
             S::Do(e) | S::Wait(e, _) | S::Notify(e, _) | S::Lock(e) | S::Unlock(e) => vec![e],
         }
