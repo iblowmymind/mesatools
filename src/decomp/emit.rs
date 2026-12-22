@@ -202,7 +202,7 @@ impl<'c, 'a> M<'c, 'a> {
             t = tree::build(&p.b, &extra);
         }
         tree::chains(self.cx, &mut t);
-        tree::by_strings(&mut t, &mut vec![]);
+        tree::by_strings(&mut t, &|c| levels[0].iter().find(|s| s.1 <= c && c < s.1 + s.2).map_or((0, c), |s| (s.1, c)), &mut vec![]);
         if extra.spill.get() { bail!("statements outside an ENABLE are mixed with those in it") }
         // blocks with declarations; what procedures inside use is declared with them
         let hoist: HashSet<SEIndex> = self.hoisted(b).iter().map(|f| f.sei).collect();

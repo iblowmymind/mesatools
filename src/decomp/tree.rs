@@ -834,16 +834,30 @@ pub fn case(e: &E) -> Option<E> {
 
 /// Put the arms of SELECTs and IFs in the order that their strings have in the
 /// code, which is the order of the source: the jumps don't always tell.
-pub fn by_strings(v: &mut [A], seen: &mut Vec<u32>) {
-    /// The strings that come first in `v`.
-    fn strings(v: &[A], seen: &[u32]) -> Vec<u32> {
+pub fn by_strings(v: &mut Vec<A>, at: &dyn Fn(u32) -> (u32, u32), seen: &mut Vec<(u32, u32)>) {
+    // the strings that come first in `v`, with the group they are loaded with
+    let strings = |v: &[A], seen: &[(u32, u32)]| -> Vec<(u32, u32)> {
         let mut r = vec![];
-        each(v, &mut |e| e.count(&mut |e| if let E::Str { wd, local: true } = e { if !r.contains(wd) && !seen.contains(wd) { r.push(*wd); } }));
+        each(v, &mut |e| e.count(&mut |e| if let E::Str { wd, local: true } = e { let wd = at(*wd); if !r.contains(&wd) && !seen.contains(&wd) { r.push(wd); } }));
         r
-    }
+    };
     /// Pairs in the wrong order, one of each side, when a stands before b.
-    fn wrong(a: &[u32], b: &[u32]) -> usize { b.iter().filter(|x| !a.contains(x)).map(|x| a.iter().filter(|y| *y > x).count()).sum() }
-    for a in v {
+    fn wrong(a: &[(u32, u32)], b: &[(u32, u32)]) -> usize { b.iter().filter(|x| !a.contains(x)).map(|x| a.iter().filter(|y| y.0 == x.0 && y.1 > x.1).count()).sum() }
+    let mut k = 0;
+    while k < v.len() {
+        // `IF c THEN {...; RETURN}; rest` whose rest comes first
+        if let A::If(c, a, b) = &v[k] {
+            if b.is_empty() && !falls(a) && k + 1 < v.len() && !matches!(v[k + 1..], [A::Ret(..)]) {
+                let (p, q) = (strings(a, seen), strings(&v[k + 1..], seen));
+                if wrong(&p, &q) > wrong(&q, &p) {
+                    let (c, a) = (not(c), a.clone());
+                    let rest = v.split_off(k + 1);
+                    v[k] = A::If(c, rest, a);
+                }
+            }
+        }
+        let a = &mut v[k];
+        k += 1;
         match a {
             A::If(c, a, b) => {
                 seen.extend(strings(&[A::Ret(0, vec![c.clone()])], seen));
@@ -851,15 +865,15 @@ pub fn by_strings(v: &mut [A], seen: &mut Vec<u32>) {
                     let (p, q) = (strings(a, seen), strings(b, seen));
                     if wrong(&p, &q) > wrong(&q, &p) { *c = not(c); std::mem::swap(a, b); }
                 }
-                by_strings(a, seen);
-                by_strings(b, seen);
+                by_strings(a, at, seen);
+                by_strings(b, at, seen);
             }
-            A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) => by_strings(b, seen),
+            A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) => by_strings(b, at, seen),
             // (its strings can be its own)
-            A::Catch(_, b) => by_strings(b, &mut vec![]),
-            A::Block(_, a, b) => { by_strings(a, seen); by_strings(b, seen); }
+            A::Catch(_, b) => by_strings(b, at, &mut vec![]),
+            A::Block(_, a, b) => { by_strings(a, at, seen); by_strings(b, at, seen); }
             A::Select(_, arms, d) => {
-                let mut s: Vec<Vec<u32>> = arms.iter().map(|a| strings(&a.1, seen)).collect();
+                let mut s: Vec<Vec<(u32, u32)>> = arms.iter().map(|a| strings(&a.1, seen)).collect();
                 for i in 1..arms.len() {
                     // over arms without strings too
                     let mut k = i;
@@ -870,8 +884,8 @@ pub fn by_strings(v: &mut [A], seen: &mut Vec<u32>) {
                         k = j;
                     }
                 }
-                for a in arms.iter_mut() { by_strings(&mut a.1, seen); }
-                by_strings(d, seen);
+                for a in arms.iter_mut() { by_strings(&mut a.1, at, seen); }
+                by_strings(d, at, seen);
             }
             a => { let n = strings(std::slice::from_ref(a), seen); seen.extend(n); }
         }
