@@ -7,8 +7,8 @@
 //! data.  It does not hold the module's links, entry vector, frame size or
 //! symbols, so `assemble` patches the code of an existing BCD instead of
 //! writing a new one.  That BCD is either given next to the listing, or
-//! rebuilt from the listing itself when `disassemble --full` wrote it: such
-//! a listing ends with the rest of the file, in `--=` lines (see
+//! rebuilt from the listing itself, unless it is a `--code-only` one: a full
+//! listing ends with the rest of the file, in `--=` lines (see
 //! `full_section`).
 //!
 //! Each line is put at the pc it is listed at; nothing is relocated.  The
@@ -397,7 +397,7 @@ fn regions(b: &Bcd) -> BTreeMap<usize, String> {
     r
 }
 
-/// The part `disassemble --full` adds to `listing`: every word of the BCD's
+/// The part `disassemble` adds to `listing` (unless `--code-only`): every word of the BCD's
 /// file the listing's own lines don't give, so the listing alone rebuilds
 /// the BCD.  The first line gives the file's length and CRC; the others are
 /// `--= OFFSET: words`, all in hex, a repeated word as `word*count`, with

@@ -422,25 +422,27 @@ code reachable from the module's entries.
 - An instruction cut off by the end of the code is listed as data.
 - `--octal` listings say so in a `-- operands in octal` line, for `assemble`.
 - Checked against Xerox Lister `.cl` listings.
-- `--full` adds the rest of the BCD after the listing (see `assemble`).
+- The rest of the BCD follows the code in hex, so that `assemble` needs only
+  the listing. `--code-only` leaves it out.
 
 ## assemble
 
 `assemble` turns a listing that `disassemble` wrote back into code. Edit the
 listing (change an instruction, an operand or a data byte), then assemble it
-into the BCD it was made from:
+into a BCD:
 
 ```
 mesatools dis Foo.bcd Foo.dis
-mesatools asm Foo.dis Foo.bcd -o FooPatched.bcd
+mesatools asm Foo.dis -o FooPatched.bcd
 mesatools asm Foo.dis --raw -o Foo.bin     # the code bytes alone
 ```
 
-A listing made with `--full` needs no BCD:
+A code-only listing (`dis --code-only`, or one an older mesatools wrote) also
+needs the BCD it was made from:
 
 ```
-mesatools dis Foo.bcd Foo.dis --full
-mesatools asm Foo.dis -o FooRebuilt.bcd
+mesatools dis Foo.bcd Foo.dis --code-only
+mesatools asm Foo.dis Foo.bcd -o FooPatched.bcd
 ```
 
 - A full listing ends with `--=` lines that hold every word of the file the
@@ -452,11 +454,11 @@ mesatools asm Foo.dis -o FooRebuilt.bcd
 - `assemble` says whether the result is word for word the BCD the listing
   was made from (by the crc) or an edited one. With no BCD to fill gaps
   from, a deleted line is an error.
-- A plain listing can't be turned into a BCD without the original. It lacks
+- A code-only listing can't be turned into a BCD without the original. It lacks
   the interface version stamps, the module's flags and segments, exports and
   symbols, and `assemble` stops rather than make them up.
 
-- A plain listing holds a module's code, but not its links, entry vector, frame
+- A code-only listing holds a module's code, but not its links, entry vector, frame
   size or symbols. So `assemble` writes a copy of the BCD with the new code
   in place. The copy keeps the BCD's version stamp, so its symbols still
   match.
@@ -504,7 +506,7 @@ code (13015 modules, 5170 of them packaged, about 15.8 million instruction
 lines) come back word for word, and all 7839 unpackaged modules (with a
 unique name in their BCD) are rebuilt byte for byte from the listing alone.
 All 4680 BCDs with modules, definitions included, also come back word for
-word from their `--full` listing alone, in decimal and in octal.
+word from their full listing alone, in decimal and in octal.
 
 ## tip and untip
 

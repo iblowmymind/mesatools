@@ -66,9 +66,12 @@ enum Cmd {
         /// Print operands in octal (as the Xerox Lister does)
         #[arg(long)]
         octal: bool,
-        /// Append the rest of the BCD (tables, links, symbols) in hex, so that `assemble` can
-        /// rebuild the .bcd from the listing alone
+        /// Leave out the rest of the BCD (tables, links, symbols), which otherwise follows the
+        /// code in hex so that `assemble` can rebuild the .bcd from the listing alone
         #[arg(long)]
+        code_only: bool,
+        /// Hidden: the default
+        #[arg(long, hide = true, conflicts_with = "code_only")]
         full: bool,
     },
     /// Split a bound configuration BCD into its module BCDs plus the C/Mesa .config that binds them
@@ -210,8 +213,8 @@ time and net/host from the processor ID. To reproduce an existing BCD byte for b
     },
     /// Assemble a disassembly listing (.dis) back into a BCD
     #[command(long_about = "Assemble a disassembly listing (as `disassemble` writes it) back into PrincOps code.\n\n\
-A listing made with `disassemble --full` holds the whole BCD and needs nothing else. A plain listing\n\
-holds a module's code but not its links, entry vector, frame size or symbols, so give the BCD it was\n\
+A listing holds the whole BCD and needs nothing else. One made with `disassemble --code-only`, or by\n\
+an older mesatools, holds a module's code but not its links, entry vector, frame size or symbols, so give the BCD it was\n\
 made from: the code goes into a copy of it, keeping its version stamp. Each line is\n\
 put at the pc it is listed at; nothing moves. The mnemonic and operands are what count (the raw\n\
 byte column only checks that the listing belongs to the BCD); a jump may give its target as\n\
@@ -222,7 +225,7 @@ make it longer, up to the end of its code segment.")]
     Assemble {
         /// The listing (.dis)
         listing: PathBuf,
-        /// The BCD the listing was made from (not needed for a `disassemble --full` listing)
+        /// The BCD the listing was made from (not needed unless the listing holds the code only)
         bcd: Option<PathBuf>,
         /// The output (default: the listing's name with .bcd, or .bin with --raw; never the input BCD,
         /// which becomes NAME.assembled.bcd)
@@ -511,10 +514,10 @@ fn run_assemble(listing: PathBuf, bcd: Option<PathBuf>, output: Option<PathBuf>,
         return Ok(());
     }
     let Some(b) = b else {
-        bail!("{name} is a plain listing: it holds the code, but not the links, imports and exports, entry vectors,\n\
+        bail!("{name} is a code-only listing (from --code-only or an older mesatools): it holds the code, but not the links, imports and exports, entry vectors,\n\
             version stamps or symbols a BCD needs. Either\n  \
             - give the BCD it was made from: assemble {name} ORIGINAL.bcd\n  \
-            - list the BCD again with `disassemble --full`, whose listings assemble on their own\n  \
+            - list the BCD again with `disassemble`, whose listings now assemble on their own\n  \
             - or use --raw for the code bytes alone");
     };
     let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) { (Ok(x), Ok(y)) => x == y, _ => a == b };
@@ -555,7 +558,7 @@ fn run(cmd: Cmd) -> Result<()> {
             print!("{}", info::describe(&b, verbose));
             Ok(())
         }
-        Cmd::Disassemble { bcd, output, symbols, module, octal, full } => {
+        Cmd::Disassemble { bcd, output, symbols, module, octal, code_only, full: _ } => {
             let b = bcd::Bcd::read(&bcd)?;
             let mut syms = Vec::new();
             for s in &symbols {
@@ -566,9 +569,11 @@ fn run(cmd: Cmd) -> Result<()> {
             }
             let opts = disasm::Options { octal, module };
             let mut text = disasm::disassemble(&b, &syms, &opts)?;
-            if full {
-                let rest = asm::full_section(&b, &text)?;
-                text.push_str(&rest);
+            if !code_only {
+                match asm::full_section(&b, &text) {
+                    Ok(rest) => text.push_str(&rest),
+                    Err(e) => eprintln!("warning: the listing holds the code only, and needs the BCD to assemble: {e}"),
+                }
             }
             write_out(&output, &text)
         }
