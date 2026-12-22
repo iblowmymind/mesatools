@@ -649,6 +649,19 @@ fn tidy(v: Vec<A>, fresh: &mut Seen) -> Vec<A> {
                         }
                     }
                 }
+                // `x # 1 AND x = 2 AND c`: a SELECT with nothing to do for 1
+                if b.is_empty() {
+                    fn list(c: &X, l: &mut Vec<X>) { if let E::AndIf(p, q) = &**c { list(p, l); list(q, l); } else { l.push(c.clone()); } }
+                    let mut l = vec![];
+                    list(&c, &mut l);
+                    let k = l.iter().skip(1).position(kept).filter(|&k| k == 0 || l[1..=k].iter().all(kept));
+                    if let (Some(_), Some((v, none)), Some((w, ks))) = (k, tests(&not(&l[0])), l.get(1).and_then(tests)) { if v == w {
+                        let rest = l[2..].iter().cloned().reduce(|p, q| x(E::AndIf(p, q)));
+                        let a = match rest { Some(c) => vec![A::If(c, a, vec![])], None => a };
+                        out.push(A::Select(v, vec![(none, vec![]), (ks, a)], vec![]));
+                        continue;
+                    } }
+                }
                 // `IF c THEN {...; EXIT}; rest`
                 let jump = |v: &[A]| v.iter().any(|a| matches!(a, A::Goto(_)));
                 if !b.is_empty() && matches!(a[..], [A::Goto(_)]) && falls(&b) { out.push(A::If(c, a, vec![])); out.extend(b); continue; }
