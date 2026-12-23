@@ -506,6 +506,7 @@ impl<'a> Cx<'a> {
                     continue;
                 }
                 path.push(Sel::Field(f.name.clone()));
+                if dyn_ok(d) && at == l && bits == f.bits && bits < 16 && (s.bits(f.ty) < bits || s.is_rel(f.ty) && s.bits(f.ty) != bits) { out.push((path.clone(), f.ty)); }
                 self.find(f.ty, at - l, bits, d, path, out, depth + 1);
                 path.pop();
             }

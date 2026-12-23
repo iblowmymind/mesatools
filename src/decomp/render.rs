@@ -218,7 +218,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             }
             E::Loc { .. } | E::Glo { .. } | E::Mem { .. } | E::Bits { .. } | E::Byte { .. } => self.storage(e, want),
             E::Sub { e: x, off, n } => {
-                if let Some(p) = self.cx.place(e, want) { if let Some(t) = self.place_text(&p) { return v(t, PRIM, p.ty); } }
+                if let Some(p) = self.cx.place(e, want) { if let Some(t) = self.place_value(&p) { return v(t, PRIM, p.ty); } }
                 let w = x.words();
                 if w == 2 && *n == 1 {
                     let f = self.half(*off == 0);
@@ -287,6 +287,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             E::Tmp { id, .. } => { let t = self.cx.tmp_ty(*id); v(self.tmp(*id), PRIM, if t != 0 && self.tmp_type(*id) == raw_type(e.words()) { if e.words() == 1 { T_UNSPEC } else { 0 } } else { t }) }
             E::Cond { c, a, b, .. } => {
                 let t = if want != 0 { want } else { self.cx.ty(e) };
+                if let Some(m) = self.size_of(c, a, b) { return m; }
                 if let Some(m) = self.least(c, a, b, want) { return m; }
                 if let Some(k) = super::tree::case(e) { return self.val(&k, want); }
                 V { s: format!("IF {} THEN {} ELSE {}", self.expr(c, T_BOOL), self.way(a, t), self.way(b, t)), p: ANY, ty: t, addr: None, fits: want != 0 }
@@ -549,6 +550,16 @@ impl<'c, 'a> Ren<'c, 'a> {
     fn real(&self, op: Op, a: &X, b: &X) -> V {
         let (sign, p) = match op { Op::Add => ("+", ADD), Op::Sub => ("-", ADD), Op::Mul => ("*", MUL), _ => ("/", MUL) };
         v(format!("{} {sign} {}", self.at(a, T_REAL, p), self.at(b, T_REAL, p + 1)), p, T_REAL)
+    }
+
+    /// `IF a >= 0 THEN a ELSE -a` is ABS[a].
+    fn size_of(&self, c: &X, p: &X, q: &X) -> Option<V> {
+        let E::Bin { op, num: Num::Signed, w, a, b } = &**c else { return None };
+        if !matches!(&**b, E::K(0) | E::KK(0)) || a.acts() { return None; }
+        let (yes, no) = match op { Op::Ge | Op::Gt => (p, q), Op::Lt | Op::Le => (q, p), _ => return None };
+        if yes != a || !matches!(&**no, E::Neg(n) if n == a) { return None; }
+        let x = if *w == 1 { self.as_int(a, true, 1).s } else { self.long(a, 1) };
+        Some(v(format!("ABS[{x}]"), PRIM, if *w == 1 { T_INT } else { 0 }))
     }
 
     /// `IF a < b THEN a ELSE b` is MIN[a, b].
@@ -846,7 +857,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             // a word no variable has
             if bits.is_none() { self.bad(format!("frame word {wd} ({n}) of level {lvl}")); return v(format!("w{lvl}{wd}"), PRIM, 0); }
         }
-        if let Some(p) = self.cx.place(e, want) { if let Some(t) = self.place_text(&p) { return v(t, PRIM, p.ty); } }
+        if let Some(p) = self.cx.place(e, want) { if let Some(t) = self.place_value(&p) { return v(t, PRIM, p.ty); } }
         self.raw(inner, bits, want)
     }
     /// Storage that has no name of its own, through a pointer to words.
@@ -866,7 +877,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 };
                 let Some(p) = self.cx.place(&whole, 0) else { continue };
                 if s.words(p.ty) != 2 || s.tag(p.ty) != tc::LONG { continue; }
-                if let Some(t) = self.place_text(&p) { return v(format!("{}[{t}]", self.half(low)), PRIM, T_UNSPEC); }
+                if let Some(t) = self.place_value(&p) { return v(format!("{}[{t}]", self.half(low)), PRIM, T_UNSPEC); }
             }
         }
         let (target, tty) = match bits {
@@ -918,7 +929,10 @@ impl<'c, 'a> Ren<'c, 'a> {
         v(format!("LOOPHOLE[{}, {t}]", bt.s), PRIM, 0)
     }
     /// A place as text; None when a step can't be written.
-    fn place_text(&self, p: &Place) -> Option<String> {
+    fn place_text(&self, p: &Place) -> Option<String> { self.place_of(p, false) }
+    /// A place whose value is wanted, and not its address.
+    fn place_value(&self, p: &Place) -> Option<String> { self.place_of(p, true) }
+    fn place_of(&self, p: &Place, value: bool) -> Option<String> {
         let s = self.s;
         let mut fresh = true; // the pointer itself, before `^` or `.`
         let mut ptr_long = None;
@@ -992,6 +1006,12 @@ impl<'c, 'a> Ren<'c, 'a> {
                                 ty = *c;
                                 continue;
                             }
+                        }
+                        // one word can be seen as the variant itself
+                        if value && !fresh && s.words(ty) == 1 && matches!(p.sel.get(nth + 1), Some(Sel::Field(_))) {
+                            t = format!("LOOPHOLE[{t}, {ct}]");
+                            ty = *c;
+                            continue;
                         }
                         if !fresh && matches!(p.root, Root::Val(_)) && ptr_long.is_none() { return None; }
                         let global = |id: SEIndex| self.cx.u.long_globals && s.st.ctx_level(s.st.id_ctx(id)) == 1;

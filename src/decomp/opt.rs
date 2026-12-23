@@ -1323,7 +1323,9 @@ fn pull(p: &mut Proc) -> bool {
         if let Some((pc, s)) = p.b[j].s.first().cloned() {
             if s.uses(id) != total { continue; }
             let Some(ids) = more(&|i| s.uses(i)) else { continue };
-            for &q in &pr[j] { p.b[q].s.push((pc, s.clone())); }
+            // (what comes first in the code is told by the ways in)
+            let call = s.exprs().iter().any(|e| e.any(&mut |e| matches!(e, E::Call(_))));
+            for &q in &pr[j] { let at = p.b[q].s.last().map_or(pc, |s| s.0); p.b[q].s.push((if call { pc } else { at }, s.clone())); }
             p.b[j].s.remove(0);
             // each way now has its own copy of the temporary
             for id in ids { split_tmp(p, &pr[j], id); }
