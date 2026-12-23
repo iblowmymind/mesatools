@@ -1549,9 +1549,12 @@ fn for_loop(id: usize, head: &Head, body: &[A], before: &[A]) -> Option<(Head, V
     // [a..b]: the test is at the end
     if let (Some((s, down)), Some(A::If(c, a, e))) = (step(&next), body.last().cloned()) {
         if s == vx && is_exit(&a, id) && e.is_empty() && uses(&body, *tid) == 0 {
+            // (other reasons to leave come before it)
+            let (early, c) = match &*c { E::OrIf(p, q) => (Some(p.clone()), q.clone()), _ => (None, c.clone()) };
             if let E::Bin { op, a, b, .. } = &*c {
                 if *a == vx && matches!((op, down), (Op::Ge | Op::Eq, false) | (Op::Le | Op::Eq, true)) {
                     body.pop();
+                    if let Some(p) = early { body.push(A::If(p, vec![A::Exit(id)], vec![])); }
                     let cond = until_first(&mut body, id);
                     return Some((Head::For { v: vx, a: init.clone(), b: b.clone(), closed: true, down, cond }, body));
                 }
