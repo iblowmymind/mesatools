@@ -157,6 +157,7 @@ fn scope_all(s: &Sym, b: u32, start: usize) -> Scope {
     }
     sc.levels.push(own);
     // the frames around it
+    let catch = s.st.bb_nesting(b) == body::CATCH;
     let mut b = b;
     while b != ROOT_BTI && s.st.bb_nesting(b) != body::OUTER {
         let mut v = vec![];
@@ -165,6 +166,23 @@ fn scope_all(s: &Sym, b: u32, start: usize) -> Scope {
         if p == BT_NULL { break; }
         if p != ROOT_BTI { v.extend(whole(s.vars(s.st.bb_local_ctx(p)))); }
         if s.st.bb_nesting(p) != body::CATCH { v.extend(whole(arg_vars(s, p))); }
+        // inline procedures that a catch phrase calls have theirs in that frame
+        if catch {
+            let named = v.len();
+            let mut stack = sons(s, p);
+            while let Some(c) = stack.pop() {
+                if s.st.bb_kind(c) != body::OTHER { continue; }
+                stack.extend(sons(s, c));
+                if s.st.bb_info_mark(c) != body::EXTERNAL { continue; }
+                let lo = start + s.st.bb_rel_offset(c) as usize;
+                let hi = lo + s.st.bb_bytes(c) as usize;
+                let fs = s.vars(s.st.bb_local_ctx(c));
+                if fs.is_empty() || fs.iter().any(|f| v[..named].iter().any(|(_, _, g)| f.bit < g.bit + g.bits && g.bit < f.bit + f.bits)) { continue; }
+                // (the arguments are stored before it begins)
+                for f in &fs { v.push((start, hi, f.clone())); v.push((lo, hi, f.clone())); }
+                sc.blocks.push((lo, hi, fs));
+            }
+        }
         sc.levels.push(v);
         b = p;
     }

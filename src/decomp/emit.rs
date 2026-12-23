@@ -218,6 +218,8 @@ impl<'c, 'a> M<'c, 'a> {
             let ids: HashSet<SEIndex> = fs.iter().map(|f| f.sei).collect();
             let k = scopes.len();
             let uses = |a: &A| { let mut y = false; tree::each(std::slice::from_ref(a), &mut |e| y |= e.any(&mut |e| matches!(e, E::Loc { v, .. } | E::LA { v, .. } if ids.contains(v)))); y };
+            // it is of a catch phrase's code
+            if !t.iter().any(&uses) { continue; }
             // a FOR's own variable needs no block
             let mut fs = fs;
             fs.retain(|f| !hoist.contains(&f.sei));
@@ -232,9 +234,11 @@ impl<'c, 'a> M<'c, 'a> {
                 self.r.names.borrow_mut().insert(f.sei, n);
             }
             // a block in the body of a loop, whose test is not in it
+            let catch = matches!(kind, Kind::Catch(_));
             let deep = |a: &A| match a {
                 A::Loop(h, _, b) => !uses(&tree::hollow(a)) && p.b.get(*h).is_some_and(|q| q.pc < lo || q.pc >= hi || q.pc == lo && matches!(b.first(), Some(A::S(_, S::Set(d, _))) if matches!(&**d, E::Loc { v, .. } if ids.contains(v)))),
                 A::If(..) | A::Select(..) => !uses(&tree::hollow(a)),
+                A::Block(..) => catch,
                 _ => false,
             };
             if tree::enclose(&mut t, &uses, &deep, &mut |b| A::Scope(k, b)) { scopes.push(fs); }
