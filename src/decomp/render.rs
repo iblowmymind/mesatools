@@ -822,6 +822,8 @@ impl<'c, 'a> Ren<'c, 'a> {
             if ta != 0 && (s.is_num(ta) && s.is_signed(ta)) { return isin(a, x(E::K(0)), b.clone()); }
             // two natural numbers compare as signed ones
             if ta != 0 && s.is_nat(ta) && match &**b { E::K(k) => *k < 0x8000, _ => tb != 0 && s.is_nat(tb) } { return isin(a, x(E::K(0)), b.clone()); }
+            // characters, elements of enumerated types and UNSPECIFIEDs do too
+            if ta != 0 && !s.is_num(ta) && (s.is_unspec(ta) || matches!(s.tag(s.range_root(ta)), tc::BASIC | tc::ENUMERATED)) { return isin(a, x(E::K(0)), b.clone()); }
             // a comparison would work out the longer side first
             if ta != 0 && s.is_num(ta) && at_hand(a) && !at_hand(b) { return isin(a, x(E::K(0)), b.clone()); }
         }
