@@ -703,7 +703,7 @@ impl<'a> Sym<'a> {
 
     /// ` ← NIL` after an id's type, if it has a default.
     /// What `f` finds in the interface that an included id is from.
-    fn abroad<T>(&self, s: SEIndex, f: impl Fn(&Sym, SEIndex) -> T) -> Option<T> {
+    pub fn abroad<T>(&self, s: SEIndex, f: impl Fn(&Sym, SEIndex) -> T) -> Option<T> {
         let c = self.st.id_ctx(s);
         if self.search.is_empty() || !self.ctx_ok(c) || self.st.ctx_tag(c) != ctx_tag::INCLUDED { return None; }
         let m = self.st.ctx_module(c);

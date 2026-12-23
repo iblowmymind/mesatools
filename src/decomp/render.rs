@@ -1018,9 +1018,10 @@ impl<'c, 'a> Ren<'c, 'a> {
                 let l = p.words() == 2;
                 let b = self.val(p, 0);
                 // a field that far into a record, so that the code is the same
-                if *off > 0 && off + n < 4096 && (bits.is_some() || tty == 0 || tty == T_UNSPEC || s.bits(tty) >= 16) {
+                let small = !(bits.is_some() || tty == 0 || tty == T_UNSPEC || s.bits(tty) >= 16);
+                if *off > 0 && off + n < 4096 {
                     let name: String = target.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(|w| { let mut c = w.chars(); let h = c.next().unwrap(); let t: String = c.collect(); format!("{}{}", h.to_uppercase(), if t.chars().all(|c| c.is_uppercase()) { t.to_lowercase() } else { t }) }).collect();
-                    let t = self.type_op(&format!("At{off}{name}"), format!("RECORD [a: ARRAY [0..{off}) OF CARDINAL, f: {target}]"));
+                    let t = self.type_op(&format!("At{off}{name}"), if small { format!("MACHINE DEPENDENT RECORD [a(0): ARRAY [0..{off}) OF CARDINAL, f({off}:0..15): {target}]") } else { format!("RECORD [a: ARRAY [0..{off}) OF CARDINAL, f: {target}]") });
                     return v(format!("LOOPHOLE[{}, {}POINTER TO {t}].f{}", b.s, if l { "LONG " } else { "" }, if bits.is_some() { ".f" } else { "" }), PRIM, tty);
                 }
                 let b = if *off == 0 { b.s } else if b.ty != 0 && s.referent(b.ty).is_some() { format!("{} + {off}", paren(&b, ADD)) } else { format!("LOOPHOLE[{}, {}CARDINAL] + {off}", b.s, if l { "LONG " } else { "" }) };
@@ -1123,7 +1124,15 @@ impl<'c, 'a> Ren<'c, 'a> {
                 }
                 Sel::Variant(c) => {
                     let known = self.cx.variants.borrow().iter().rev().find(|v| v.0 == t && v.2 == *c && !v.1.is_empty()).map(|v| v.1.clone());
+                    // (every field of an OVERLAID part is there without a test)
+                    let bare = || {
+                        let Some(Sel::Field(n)) = p.sel.get(nth + 1) else { return false };
+                        let Some(un) = s.fields(ty).into_iter().rfind(|f| s.tag(f.ty) == tc::UNION).map(|f| s.under(f.ty)) else { return false };
+                        let arms = s.ids(s.st.union_case_ctx(un));
+                        s.st.union_overlaid(un) && arms.contains(c) && !n.is_empty() && { let k = s.st.union_case_ctx(un); in_arms(s, k, n) == 1 && s.abroad(*c, |t, i| in_arms(t, t.st.id_ctx(i), n)).unwrap_or(1) == 1 }
+                    };
                     if let Some(n) = known { t = n; }
+                    else if bare() { ty = *c; continue; }
                     else if s.st.id_info(*c) != 0 && s.under(ty) == s.under(*c) {}
                     else {
                         // seen as the variant through a pointer
@@ -2729,6 +2738,12 @@ fn linear(e: &X) -> Option<(X, i32, i32)> {
     })
 }
 fn tmp_part(e: &X) -> Option<(X, u32)> { match &**e { E::Tmp { .. } => Some((e.clone(), 0)), E::Sub { e, off, n: 1 } if matches!(&**e, E::Tmp { .. }) => Some((e.clone(), *off)), _ => None } }
+/// How many fields named `n` the arms of a variant part have.
+fn in_arms(s: &Sym, arms: crate::mesac::symtab::CTXIndex, n: &str) -> usize {
+    s.ids(arms).into_iter().map(|a| s.under(a)).filter(|&r| r != 0 && s.st.cons_tag(r) == tc::RECORD).map(|r| {
+        s.vars(s.st.rec_field_ctx(r)).iter().map(|f| if s.tag(f.ty) == tc::UNION { in_arms(s, s.st.union_case_ctx(s.under(f.ty)), n) } else { (f.name == n) as usize }).sum::<usize>()
+    }).sum()
+}
 fn room(e: &X) -> Option<u32> { match &**e { E::Room(n) => Some(*n), E::Lp(p) => room(p), _ => None } }
 
 pub const T_LOCK: Ty = 59;
