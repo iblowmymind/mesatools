@@ -56,8 +56,9 @@ pub fn run(cx: &Cx, p: &mut Proc, first: bool) {
 /// Stores through the same pointer that the ends of several ways share, a
 /// record's last fields: back into each of the ways.
 pub fn joins(cx: &Cx, p: &mut Proc) {
+    let all = super::opt::preds(&p.b);
     for j in 1..p.b.len() {
-        let pr = super::opt::preds(&p.b)[j].clone();
+        let pr = all[j].clone();
         if pr.len() < 2 || pr.len() > 8 || pr.contains(&j) || p.b.iter().any(|b| b.x.contains(&j)) { continue; }
         let Some(t) = p.b[j].s.first().and_then(|s| cx.rows.borrow().get(&s.0).map(|r| r.p.clone())) else { continue };
         if !matches!(&*t, E::Tmp { .. }) { continue; }

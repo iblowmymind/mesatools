@@ -7,62 +7,82 @@ use crate::mesac::symops::BitAddress;
 use crate::mesac::symtab::*;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 pub type Ty = SEIndex;
 
 pub struct Sym<'a> {
     pub st: &'a SymTab,
     /// Module table entry to the name the DIRECTORY gives it.
-    alias: BTreeMap<MDIndex, String>,
+    alias: Rc<BTreeMap<MDIndex, String>>,
     /// The type LONG STRING (0: the module doesn't have it).
     pub long_string: Ty,
     /// Import context to the name of the import.
-    import_names: BTreeMap<CTXIndex, String>,
+    import_names: Rc<BTreeMap<CTXIndex, String>>,
     /// Modules the text names (they go in the DIRECTORY).
     pub used: RefCell<BTreeSet<String>>,
     /// Modules of which the text names a private item (they go in SHARES).
     pub shares: RefCell<BTreeSet<String>>,
     /// Names declared in the module's outer block, which hide nothing else.
-    globals: BTreeMap<String, SEIndex>,
+    globals: Rc<BTreeMap<String, SEIndex>>,
     /// Modules that go by another name in the text, and theirs: OPENs.
-    pub opened: Vec<(String, String)>,
+    pub opened: Rc<Vec<(String, String)>>,
     /// Where interfaces' BCDs may be, and those looked up.
     pub search: Vec<std::path::PathBuf>,
-    others: RefCell<BTreeMap<MDIndex, Option<std::rc::Rc<SymTab>>>>,
+    pub others: Rc<RefCell<Others>>,
+    /// The imports by the number of their link.
+    links: std::cell::OnceCell<std::collections::HashMap<usize, SEIndex>>,
     /// The names in an included context, in their interface's order.
     orders: RefCell<BTreeMap<CTXIndex, Vec<String>>>,
     /// For an interface's own symbols: what the module that uses it calls it.
     home: Option<String>,
 }
 
+/// The interfaces that a module uses, as far as they were looked up.
+#[derive(Default)]
+pub struct Others {
+    tables: BTreeMap<MDIndex, Option<Rc<Other>>>,
+    /// Included ids to what they are in their interface.
+    ids: std::collections::HashMap<SEIndex, Option<SEIndex>>,
+}
+pub struct Other { st: SymTab, names: Names }
+impl Other { pub fn sym(&self) -> Sym<'_> { Sym::with(&self.st, self.names.clone()) } }
+/// What `Sym::new` finds out about a symbol table.
+#[derive(Clone)]
+struct Names { alias: Rc<BTreeMap<MDIndex, String>>, import_names: Rc<BTreeMap<CTXIndex, String>>, globals: Rc<BTreeMap<String, SEIndex>>, opened: Rc<Vec<(String, String)>>, long_string: Ty }
+
 /// One id of a context that has storage.
 #[derive(Clone, Debug)]
 pub struct Field { pub sei: SEIndex, pub name: String, pub bit: u32, pub bits: u32, pub ty: Ty }
 
 impl<'a> Sym<'a> {
+    fn with(st: &'a SymTab, n: Names) -> Sym<'a> {
+        Sym { st, alias: n.alias, import_names: n.import_names, used: Default::default(), shares: Default::default(), globals: n.globals, long_string: n.long_string, opened: n.opened, search: vec![], others: Default::default(), links: Default::default(), orders: Default::default(), home: None }
+    }
+    fn names(&self) -> Names { Names { alias: self.alias.clone(), import_names: self.import_names.clone(), globals: self.globals.clone(), opened: self.opened.clone(), long_string: self.long_string } }
     pub fn new(st: &'a SymTab) -> Sym<'a> {
-        let mut s = Sym { st, alias: BTreeMap::new(), import_names: BTreeMap::new(), used: Default::default(), shares: Default::default(), globals: BTreeMap::new(), long_string: 0, opened: vec![], search: vec![], others: Default::default(), orders: Default::default(), home: None };
+        let mut s = Sym::with(st, Names { alias: Default::default(), import_names: Default::default(), globals: Default::default(), opened: Default::default(), long_string: 0 });
         if st.header.len() > sth::IMPORT_CTX as usize {
             for id in s.ids(sth_directory_ctx(&st.header)) {
                 let u = s.under(st.id_type(id));
                 if u == 0 || st.cons_tag(u) != tc::DEFINITION { continue; }
                 let c = st.def_ctx(u);
-                if s.ctx_ok(c) && st.ctx_tag(c) == ctx_tag::INCLUDED { s.alias.insert(st.ctx_module(c), s.id(id)); }
+                if s.ctx_ok(c) && st.ctx_tag(c) == ctx_tag::INCLUDED { { let n = s.id(id); Rc::make_mut(&mut s.alias).insert(st.ctx_module(c), n); } }
             }
             for id in s.ids(st.header[sth::IMPORT_CTX as usize] as u32) {
                 let u = s.under(st.id_type(id));
-                if u != 0 && st.cons_tag(u) == tc::DEFINITION { let c = st.def_ctx(u); s.import_names.insert(c, s.id(id)); }
+                if u != 0 && st.cons_tag(u) == tc::DEFINITION { let c = st.def_ctx(u); { let n = s.id(id); Rc::make_mut(&mut s.import_names).insert(c, n); } }
                 else if u != 0 && st.cons_tag(u) == tc::TRANSFER { }
             }
-            for id in s.ids(s.outer_ctx()) { s.globals.insert(s.id(id), id); }
+            for id in s.ids(s.outer_ctx()) { let n = s.id(id); Rc::make_mut(&mut s.globals).insert(n, id); }
             // a module whose name something of this one hides goes by another
             let taken: BTreeSet<String> = s.globals.keys().chain(s.alias.values()).chain(s.import_names.values()).cloned().collect();
             let own: Vec<String> = s.alias.values().filter(|n| s.globals.contains_key(*n)).cloned().collect();
             for n in own {
                 let mut new = format!("{n}Defs");
                 while taken.contains(&new) { new.push('x'); }
-                for a in s.alias.values_mut() { if *a == n { *a = new.clone(); } }
-                if !s.opened.iter().any(|o| o.0 == new) { s.opened.push((new, n)); }
+                for a in Rc::make_mut(&mut s.alias).values_mut() { if *a == n { *a = new.clone(); } }
+                if !s.opened.iter().any(|o| o.0 == new) { Rc::make_mut(&mut s.opened).push((new, n)); }
             }
             // LONG STRING, if the module has it
             let mut t = SE_NULL + 1;
@@ -74,6 +94,17 @@ impl<'a> Sym<'a> {
             }
         }
         s
+    }
+    /// A pointer type to record `r`, 0 if the module has none.
+    pub fn pointer_to(&self, r: Ty, long: bool) -> Ty {
+        let (st, r) = (&self.st, self.under(r));
+        let (mut t, top) = (SE_NULL + 1, st.a.top[alloc::SE]);
+        while t + 1 < top {
+            if !st.se_is_cons(t) { t += st.id_size(t).max(1); continue; }
+            if matches!(st.cons_tag(t), tc::LONG | tc::REF) && self.referent(t).is_some_and(|(q, _)| self.under(q) == r) && (st.cons_tag(t) == tc::LONG) == long { return t; }
+            t += st.cons_size(t).max(1);
+        }
+        0
     }
     pub fn outer_ctx(&self) -> CTXIndex { self.st.header.get(sth::OUTER_CTX as usize).copied().unwrap_or(0) as u32 }
     pub fn import_ctx(&self) -> CTXIndex { self.st.header.get(sth::IMPORT_CTX as usize).copied().unwrap_or(0) as u32 }
@@ -414,13 +445,18 @@ impl<'a> Sym<'a> {
     }
     /// The import that has link `n`.
     pub fn link_id(&self, n: usize) -> Option<SEIndex> {
-        for &c in self.import_names.keys() {
-            for s in self.ids(c) {
-                if self.st.id_link_space(s) && !self.st.id_constant(s) && BitAddress::from_unspec(self.st.id_value(s)).wd as usize == n * 2 { return Some(s); }
+        self.links.get_or_init(|| {
+            let mut m = std::collections::HashMap::new();
+            // a module imported as a whole comes last
+            for c in self.import_names.keys().copied().chain([self.import_ctx()]) {
+                for s in self.ids(c) {
+                    if !self.st.id_link_space(s) || self.st.id_constant(s) { continue; }
+                    let wd = BitAddress::from_unspec(self.st.id_value(s)).wd as usize;
+                    if wd % 2 == 0 { m.entry(wd / 2).or_insert(s); }
+                }
             }
-        }
-        // a module imported as a whole
-        self.ids(self.import_ctx()).into_iter().find(|&s| self.st.id_link_space(s) && !self.st.id_constant(s) && BitAddress::from_unspec(self.st.id_value(s)).wd as usize == n * 2)
+            m
+        }).get(&n).copied()
     }
     pub fn global(&self, name: &str) -> Option<SEIndex> { self.globals.get(name).copied() }
     /// An id named `name` in the outer context of an included module, if the
@@ -657,7 +693,7 @@ impl<'a> Sym<'a> {
 
     /// The interfaces in the DIRECTORY that can be found: their names here,
     /// their own names and their symbols.
-    pub fn interfaces(&self) -> Vec<(String, String, std::rc::Rc<SymTab>)> {
+    pub fn interfaces(&self) -> Vec<(String, String, Rc<Other>)> {
         self.alias.iter().filter_map(|(&m, n)| Some((n.clone(), self.st.ht_name(self.st.md_module_id(m)), self.other(m)?))).collect()
     }
     pub fn includes(&self, n: &str) -> bool { self.alias.keys().any(|&m| self.st.ht_name(self.st.md_module_id(m)) == n) }
@@ -686,7 +722,7 @@ impl<'a> Sym<'a> {
         let (&m, n) = self.alias.iter().find(|(&m, _)| self.st.ht_name(self.st.md_module_id(m)) == module)?;
         if !(1..self.st.ht_len).any(|h| self.st.ht_name(h) == name) { return None; }
         let o = self.other(m)?;
-        let t = Sym::new(&o);
+        let t = o.sym();
         if !t.ids(t.outer_ctx()).into_iter().any(|i| t.id(i) == name) { return None; }
         self.used.borrow_mut().insert(n.clone());
         Some(format!("{n}.{name}"))
@@ -700,8 +736,12 @@ impl<'a> Sym<'a> {
         let c = if self.ctx_ok(c) && self.st.ctx_tag(c) == ctx_tag::IMPORTED { self.st.ctx_include_link(c) } else { c };
         Some(format!("{}.{}", self.real_module(c)?, self.id(i)))
     }
-    fn other(&self, m: MDIndex) -> Option<std::rc::Rc<SymTab>> {
-        self.others.borrow_mut().entry(m).or_insert_with(|| super::input::interface(&self.search, &self.st.ht_name(self.st.md_file_id(m)), { let w = self.st.md_stamp(m).to_words(); crate::bcd::Stamp([w[0], w[1], w[2]]) }).map(std::rc::Rc::new)).clone()
+    fn other(&self, m: MDIndex) -> Option<Rc<Other>> {
+        if let Some(o) = self.others.borrow().tables.get(&m) { return o.clone(); }
+        let w = self.st.md_stamp(m).to_words();
+        let o = super::input::interface(&self.search, &self.st.ht_name(self.st.md_file_id(m)), crate::bcd::Stamp([w[0], w[1], w[2]])).map(|st| { let names = Sym::new(&st).names(); Rc::new(Other { st, names }) });
+        self.others.borrow_mut().tables.insert(m, o.clone());
+        o
     }
 
     /// ` ← NIL` after an id's type, if it has a default.
@@ -711,10 +751,15 @@ impl<'a> Sym<'a> {
         if self.search.is_empty() || !self.ctx_ok(c) || self.st.ctx_tag(c) != ctx_tag::INCLUDED { return None; }
         let m = self.st.ctx_module(c);
         let o = self.other(m)?;
-        let mut t = Sym::new(&o);
+        let mut t = o.sym();
         t.home = Some(self.module_name(m));
-        let n = self.id(s);
-        let i = t.ids(self.st.ctx_map(c)).into_iter().find(|&i| t.id(i) == n)?;
+        let known = self.others.borrow().ids.get(&s).copied();
+        let i = known.unwrap_or_else(|| {
+            let n = self.id(s);
+            let i = t.ids(self.st.ctx_map(c)).into_iter().find(|&i| t.id(i) == n);
+            self.others.borrow_mut().ids.insert(s, i);
+            i
+        })?;
         Some(f(&t, i))
     }
     /// Whether `NULL` is among the values a default gives (None: no default).
@@ -828,7 +873,8 @@ impl<'a> Sym<'a> {
                 nn::LENGTHEN if matches!(st.son(n, 1).kind(), L::Subtree(m) if m != 0 && st.tn_name(m) == nn::NIL) => vec![0; self.words(ty) as usize],
                 nn::ALL if self.tag(ty) == tc::ARRAY => {
                     let c = st.arr_component_type(self.under(ty));
-                    let w = if self.words(c) == 0 { return None } else { self.tree_words(st.son(n, 2), c, d + 1)? };
+                    let w = if self.words(c) == 0 { return None } else { self.tree_words(st.son(n, st.son_count(n).max(1)), c, d + 1)? };
+                    if self.st.arr_packed(self.under(ty)) && w.iter().any(|&w| w != 0) { return None; }
                     if self.words(ty) as usize % w.len() != 0 { return None; }
                     w.iter().copied().cycle().take(self.words(ty) as usize).collect()
                 }

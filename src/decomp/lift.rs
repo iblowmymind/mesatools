@@ -38,6 +38,9 @@ pub struct Proc {
     pub entry_lock: Option<X>,
     /// Loc words of string literals: (word in the frame, word in the code).
     pub strings: Vec<(u32, u32, u32)>,
+    /// Variables of INLINE procedures whose value is written as an argument:
+    /// at which pc, of which procedure and parameter.
+    pub given: Vec<(usize, u32, usize, X)>,
     pub start: usize,
     pub end: usize,
 }
@@ -55,6 +58,8 @@ pub struct Lifter<'c, 'a> {
     body: u32,
     scope: Scope,
     has_link: bool,
+    /// Instructions that have been dealt with.
+    skip: BTreeSet<usize>,
     st: Vec<Slot>,
     sp: usize,
     /// The slot whose value the block found on the stack.
@@ -360,7 +365,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
             let mut apart = vec![];
             loop {
                 let param = cx.new_tmp(n.max(1), 0);
-                let mut l = Lifter { cx, kind, body, scope: sc.clone(), has_link: matches!(kind, Kind::Catch(_)), st: vec![], sp: 0, again: None, tested: false, stored: (false, false), last: vec![], kept: None, apart: apart.clone(), start, out: vec![], pc: start, taken: BTreeSet::new(), param, nparams: n, entry: start, results: nr };
+                let mut l = Lifter { cx, kind, body, scope: sc.clone(), has_link: matches!(kind, Kind::Catch(_)), skip: BTreeSet::new(), st: vec![], sp: 0, again: None, tested: false, stored: (false, false), last: vec![], kept: None, apart: apart.clone(), start, out: vec![], pc: start, taken: BTreeSet::new(), param, nparams: n, entry: start, results: nr };
                 match l.run(start, body, extra) {
                     Ok(p) => return Ok(p),
                     Err(_) if l.apart.len() > apart.len() => { cx.next_tmp.set(mark); apart = l.apart; }
@@ -583,7 +588,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
         let _ = pos;
         let end = f.insts.iter().next_back().map_or(first, |(p, i)| p + i.len);
         let E::Tmp { id, .. } = &*self.param else { unreachable!() };
-        Ok(Proc { kind: self.kind, b, body, scope: self.scope.clone(), params: self.nparams, param_tmp: *id, results: self.results.unwrap_or(0), entry_lock: None, strings: vec![], start, end })
+        Ok(Proc { kind: self.kind, b, body, scope: self.scope.clone(), params: self.nparams, param_tmp: *id, results: self.results.unwrap_or(0), entry_lock: None, strings: vec![], given: vec![], start, end })
     }
 
     // ------------------------------------------------------ the stack
@@ -612,7 +617,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
             for (d, at) in self.last.clone() {
                 let v = &self.st[self.sp].e;
                 let bare = matches!(&**v, E::K(_) | E::KK(_) | E::Tmp { .. }) || matches!(&**v, E::Sub { e, .. } if *e == self.param);
-                if at == self.sp && d.words() as usize == n && bare && (matches!(&*d, E::Loc { v: 1.., .. } | E::Glo { .. }) || matches!((&*d, &**v), (E::Mem { p, .. }, E::Tmp { .. }) if matches!(&**p, E::Loc { .. } | E::Glo { .. } | E::LA { .. }))) { for k in 0..n { self.st[self.sp + k] = Slot { e: d.clone(), k: k as u32, n: n as u32, at: self.pc }; } }
+                if at == self.sp && d.words() as usize == n && bare && (matches!(&*d, E::Loc { v: 1.., .. } | E::Glo { .. }) || matches!((&*d, &**v), (E::Mem { p, .. }, E::Tmp { .. } | E::K(_) | E::KK(_)) if matches!(&**p, E::Loc { .. } | E::Glo { .. } | E::LA { .. }))) { for k in 0..n { self.st[self.sp + k] = Slot { e: d.clone(), k: k as u32, n: n as u32, at: self.pc }; } }
             }
         }
         self.sp += n;
@@ -1028,6 +1033,17 @@ impl<'c, 'a> Lifter<'c, 'a> {
                 let n = if k > 0o41 { 0 } else { widths(true).map_or_else(|| self.guess(f, self.pc + 2), |w| w.iter().sum()) };
                 self.finish(Callee::Sys(k32), args, n, 0, Some(f))?;
             }
+            // an array of constant strings: where each is, from the first
+            0o50 => {
+                let (dest, base, n, c) = (self.pop(1)?, self.pop(1)?, self.pop(1)?, self.pop(1)?);
+                let (E::K(n), E::K(c)) = (&*n, &*c) else { bail!("strings that aren't constants") };
+                let v = (0..*n as usize).map(|i| {
+                    let t = word(&self.cx.u.code, *c as usize + i)? as u32;
+                    match &*base { E::LA { lvl: 0, wd, .. } => Some(x(E::LA { lvl: 0, wd: wd + t, v: 0 })), E::GA { wd, .. } => Some(x(E::GA { wd: wd + t, long: false })), _ => None }
+                }).collect::<Option<Vec<X>>>().ok_or_else(|| anyhow!("strings with no place"))?;
+                let to = self.deref(dest, 0, *n as u32);
+                self.emit(S::Set(x(to), if v.len() == 1 { v[0].clone() } else { x(E::Cat(v)) }));
+            }
             0o46 | 0o47 => { self.finish(Callee::Sys(k32), vec![], 0, 0, Some(f))?; }
             0o52 => {
                 let d = self.pop(2)?;
@@ -1064,6 +1080,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
     }
 
     fn inst(&mut self, i: &Inst, f: &Flow) -> Result<()> {
+        if self.skip.contains(&i.pc) { return Ok(()); }
         if let Some(k) = konst(i) { self.push(x(E::K(k))); return Ok(()); }
         let ops = i.operands.as_slice();
         let a = ops.first().copied().unwrap_or(0);
@@ -1101,7 +1118,20 @@ impl<'c, 'a> Lifter<'c, 'a> {
             "RKI" => { let e = self.deref(x(E::Link(n)), 0, 1); self.push(x(e)); }
             "RKDI" => { let e = self.deref(x(E::Link(n)), 0, 2); self.push(x(e)); }
             // the caller's frame, recovered from above the parameters
-            "LK" => self.has_link = true,
+            "LK" => {
+                self.has_link = true;
+                // a frame so large that what it takes to get to its start is subtracted in two steps
+                if n == 255 {
+                    let next: Vec<(usize, &str)> = f.insts.range(i.pc + 1..).take(4).map(|(p, i)| (*p, &i.name[..])).collect();
+                    let k = match next.iter().map(|x| x.1).collect::<Vec<_>>()[..] {
+                        ["LL0", "ADDSB", "PL0" | "SL0", ..] => 3,
+                        ["LL0", n, "SUB", "PL0" | "SL0"] if n.starts_with("LI") => 4,
+                        _ => 0,
+                    };
+                    self.skip.extend(next[..k].iter().map(|x| x.0));
+                    if k > 0 && next[k - 1].1 == "PL0" { let e = self.loc(0, 1); self.push(x(e)); }
+                }
+            }
             "DESC" => {
                 // a signal's descriptor has its number, a procedure's its pc
                 // (the main body, at 8 or so, is nobody's procedure)
@@ -1205,7 +1235,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
             "SHIFTSB" => { let l = self.pop(1)?; self.push(x(E::Bin { op: Op::Shift, num: Num::Unsigned, w: 1, a: l, b: x(E::K(a as i8 as i16 as u16)) })); }
             "LID" => self.push(x(E::KK(0))),
             "LP" => { let p = self.pop(1)?; self.push(x(E::Lp(p))); }
-            "BNDCK" => { self.pop(1)?; }
+            "BNDCK" => { if let E::K(1..) = &*self.pop(1)? { self.cx.u.checks.set(true); } }
             "EFC" => { self.call(Callee::Link(n), i.pc + i.len, Some(f))?; }
             "LFC" => {
                 let e = self.cx.u.entries.iter().position(|&p| p == w16 as usize).ok_or_else(|| anyhow!("a call to {w16:#x}, which is no entry"))?;
@@ -1372,6 +1402,8 @@ impl<'c, 'a> Lifter<'c, 'a> {
                 // two blocks of a known length compared
                 if let (0o50 | 0o51, E::K(c @ 1..)) = (a, args.get(1).map_or(&E::MsgPtr, |v| &**v)) {
                     let c = *c as u32;
+                    // (the constant's place can have been kept while the other side was stored)
+                    if a == 0o51 && c <= 12 { if let E::Tmp { .. } | E::Loc { lvl: 0, v: 0, .. } = &*args[0] { if let Some(k) = self.out.iter().rev().find_map(|(_, s)| match s { S::Set(d, v) if *d == args[0] => Some(v.clone()), _ => None }) { args[0] = k; } } }
                     let p = if a == 0o50 { Some(self.deref(args[0].clone(), 0, c)) } else if let E::K(w) = &*args[0] { Some(E::Code { wd: *w as u32, i: None, n: c }) } else { None };
                     if let Some(p) = p {
                         let q = self.deref(args[2].clone(), 0, c);

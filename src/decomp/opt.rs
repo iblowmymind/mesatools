@@ -27,7 +27,7 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
     halves(cx, p);
     let mut first = true;
     for _ in 0..200 {
-        let mut again = dead(p) | or_errors(p);
+        let mut again = dead(p) | narrows(p) | or_errors(p);
         // `v ← 1; IF v` rather than `v ← 1; IF 1`
         if first { again |= copies(p); }
         first = false;
@@ -103,8 +103,9 @@ fn halves(cx: &Cx, p: &mut Proc) {
 /// The several results of one call or another, taken after both: after each.
 fn tails(cx: &Cx, p: &mut Proc) {
     if cx.sym.is_none() { return; }
+    let mut all = preds(&p.b);
     for j in 0..p.b.len() {
-        let pr = &preds(&p.b)[j];
+        let pr = &all[j];
         if pr.len() < 2 || pr.len() > 6 || pr.contains(&j) { continue; }
         let mut id = None;
         let ok = pr.iter().all(|&i| {
@@ -127,6 +128,7 @@ fn tails(cx: &Cx, p: &mut Proc) {
             if ret { p.b[i].t = b.t.clone(); }
         }
         p.b[j].s.drain(..n);
+        if ret { all = preds(&p.b); }
     }
 }
 
@@ -608,6 +610,53 @@ fn locks(cx: &Cx, p: &mut Proc) {
 
 fn visit(b: &Block, f: &mut dyn FnMut(&X)) { for (_, s) in &b.s { for e in s.exprs() { f(e); } } for e in b.t.exprs() { f(e); } }
 
+/// A place in the frame for the descriptors of several nested procedures, one
+/// after the other, as a place for each.
+pub fn places(p: &mut Proc) {
+    let slot = |s: &S| if let S::Set(d, v) = s { if let E::Loc { lvl: 0, wd, n, v: 0 } = &**d { return Some((*wd, *n, if let (E::PDesc(k), 2) = (&**v, *n) { Some(*k) } else { None })); } None } else { None };
+    let mut all: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    for (_, s) in p.b.iter().flat_map(|b| &b.s) { if let Some((wd, _, Some(k))) = slot(s) { all.entry(wd).or_default().insert(k); } }
+    let pr = preds(&p.b);
+    let live = reach(&p.b);
+    for (wd, ks) in all {
+        if ks.len() < 2 { continue; }
+        // (as a descriptor, its address has a zero after it)
+        let (mut all, mut pairs) = (0, 0);
+        for b in &p.b {
+            visit(b, &mut |e| e.count(&mut |e| match e {
+                E::LA { lvl: 0, wd: w, v: 0 } if *w == wd => all += 1,
+                E::Cat(v) => pairs += v.windows(2).filter(|v| matches!((&*v[0], &*v[1]), (E::LA { lvl: 0, wd: w, v: 0 }, E::K(0)) if *w == wd)).count(),
+                _ => {}
+            }));
+        }
+        if pairs == 0 || pairs != all { continue; }
+        let new = |k: u32| wd + 0x1000 * (1 + ks.iter().position(|q| *q == k).unwrap() as u32);
+        // what is there: nothing yet, one of them, or something else
+        #[derive(Clone, Copy, PartialEq)]
+        enum Has { No, One(u32), Other }
+        let step = |h: Has, s: &S| match slot(s) { Some((w, _, Some(k))) if w == wd => Has::One(k), Some((w, n, _)) if w < wd + 2 && wd < w + n => Has::Other, _ => h };
+        let mut out = vec![Has::No; p.b.len()];
+        let start = |out: &[Has], i: usize| pr[i].iter().filter(|q| live[**q]).fold(Has::No, |h, &q| match (h, out[q]) { (Has::No, o) | (o, Has::No) => o, (a, b) if a == b => a, _ => Has::Other });
+        for _ in 0..p.b.len() + 1 {
+            let mut ch = false;
+            for i in 0..p.b.len() { let o = p.b[i].s.iter().fold(start(&out, i), |h, s| step(h, &s.1)); if o != out[i] { out[i] = o; ch = true; } }
+            if !ch { break; }
+        }
+        fn put(e: &X, wd: u32, to: u32) -> X { if let E::LA { lvl: 0, wd: w, v: 0 } = &**e { if *w == wd { return x(E::LA { lvl: 0, wd: to, v: 0 }); } } x(e.map(&mut |k| put(k, wd, to))) }
+        for i in 0..p.b.len() {
+            if !live[i] { continue; }
+            let mut h = start(&out, i);
+            let b = &mut p.b[i];
+            for (_, s) in b.s.iter_mut() {
+                if let Has::One(k) = h { *s = s.map(&mut |e| put(e, wd, new(k))); }
+                h = step(h, s);
+                if let (Some((w, _, Some(k))), S::Set(d, _)) = (slot(s), &mut *s) { if w == wd { *d = x(E::Loc { lvl: 0, wd: new(k), n: 2, v: 0 }); } }
+            }
+            if let Has::One(k) = h { b.t = b.t.map(&mut |e| put(e, wd, new(k))); }
+        }
+    }
+}
+
 /// Unnamed frame words, which the compiler reuses, as one temporary for each
 /// set of assignments and uses that belong together.
 fn webs(cx: &Cx, p: &mut Proc) -> Result<()> {
@@ -792,8 +841,8 @@ fn params(cx: &Cx, p: &mut Proc) {
     }
 }
 
-fn counts(p: &Proc) -> (HashMap<u32, u32>, HashMap<u32, u32>) {
-    let (mut u, mut d) = (HashMap::new(), HashMap::new());
+fn counts(p: &Proc) -> (Counts, Counts) {
+    let (mut u, mut d) = (Counts::default(), Counts::default());
     let live = reach(&p.b);
     for (i, b) in p.b.iter().enumerate() {
         if !live[i] { continue; }
@@ -1296,6 +1345,83 @@ fn map_ptr(s: &X, id: u32) -> X {
     x(E::Set(d, v.clone()))
 }
 
+/// `NARROW[p]`: `IF p # NIL AND p.tag # k THEN fault`, with `p` used after it.
+fn narrows(p: &mut Proc) -> bool {
+    let mut ch = false;
+    let (pr, live) = (preds(&p.b), reach(&p.b));
+    let eq = |c: &X, yes: usize, no: usize| -> Option<(X, X, usize, usize)> {
+        let E::Bin { op, a, b, .. } = &**c else { return None };
+        match op { Op::Eq => Some((a.clone(), b.clone(), yes, no)), Op::Ne => Some((a.clone(), b.clone(), no, yes)), _ => None }
+    };
+    for f in 0..p.b.len() {
+        if !live[f] || !matches!(p.b[f].t, T::Never) { continue; }
+        let [(_, S::Do(call))] = &p.b[f].s[..] else { continue };
+        let E::Call(fault) = &**call else { continue };
+        if fault.to != Callee::Sys(0o47) { continue; }
+        let from = |j: usize| -> Option<usize> { let mut v = pr[j].iter().filter(|q| live[**q]); let q = *v.next()?; v.next().is_none().then_some(q) };
+        let Some(b) = from(f) else { continue };
+        if !p.b[b].s.is_empty() { continue; }
+        let Some(a) = from(b) else { continue };
+        let (T::If(c, y, n), T::If(d, y2, n2)) = (&p.b[a].t, &p.b[b].t) else { continue };
+        let (Some((v, nil, ok, b2)), Some((tag, k, ok2, f2))) = (eq(c, *y, *n), eq(d, *y2, *n2)) else { continue };
+        if ok != ok2 || b2 != b || f2 != f || !matches!(&*nil, E::K(0) | E::KK(0)) || pr[ok].iter().any(|&q| live[q] && q != a && q != b) { continue; }
+        let E::K(_) = &*k else { continue };
+        let (m, pos, size) = match &*tag { E::Bits { e, pos, size } => (e.clone(), *pos, *size), _ => (tag.clone(), 0, 16) };
+        let E::Mem { p: w, off, n: 1 } = &*m else { continue };
+        let args = |e: X| vec![e, k.clone(), x(E::K((*off * 16 + pos) as u16)), x(E::K(size as u16))];
+        let made = |e: X| x(E::Call(Rc::new(Call { args: args(e), to: Callee::Sys(SYS_NARROW), n: v.words(), ..(**fault).clone() })));
+        let st = &p.b[a].s;
+        let mut new = None;
+        if let E::Tmp { .. } = &*v {
+            // the value, and a copy of it for the test
+            let copy = *w != v;
+            let at = st.len().wrapping_sub(1 + copy as usize);
+            let fine = !copy || matches!(st.last(), Some((_, S::Set(d, e))) if d == w && *e == v);
+            if let (true, Some((pc, S::Set(d, e)))) = (fine, st.get(at)) {
+                if *d == v { let mut s = st[..at].to_vec(); s.push((*pc, S::Set(d.clone(), made(e.clone())))); new = Some((s, None)); }
+            }
+        } else if *w == v {
+            // the first use after the test is of the value tested
+            let mut done = false;
+            let mut put = |e: &X| -> X {
+                fn go(e: &X, v: &X, to: &X, done: &mut bool) -> X {
+                    if *done { return e.clone(); }
+                    if e == v { *done = true; return to.clone(); }
+                    x(e.map(&mut |i| go(i, v, to, done)))
+                }
+                go(e, &v, &made(v.clone()), &mut done)
+            };
+            let mut s: Vec<(usize, S)> = vec![];
+            let mut wrong = false;
+            let mut left = p.b[ok].s.iter();
+            for (pc, q) in left.by_ref() {
+                // the variable is stored first
+                let q2 = match q {
+                    S::Set(d, e) if *d == v => { let e2 = put(e); wrong = e2 == *e; S::Set(d.clone(), e2) }
+                    q => q.map(&mut put),
+                };
+                let hit = wrong || q2 != *q;
+                s.push((*pc, q2));
+                if hit { break; }
+            }
+            if wrong { continue; }
+            s.extend(left.cloned());
+            let same = s == p.b[ok].s;
+            let t = if same { let t = p.b[ok].t.map(&mut put); if t == p.b[ok].t { continue; } t } else { p.b[ok].t.clone() };
+            new = Some((st.clone(), Some((s, t))));
+        }
+        let Some((s, then)) = new else { continue };
+        let out = p.b[f].x.clone();
+        p.b[a].s = s;
+        p.b[a].t = T::Jump(ok);
+        let to = if then.is_some() { ok } else { a };
+        for o in out { if !p.b[to].x.contains(&o) { p.b[to].x.push(o); } }
+        if let Some((s, t)) = then { p.b[ok].s = s; p.b[ok].t = t; }
+        ch = true;
+        break;
+    }
+    ch
+}
 /// Jumps to jumps, and blocks with one way in and one way out.
 fn thread(p: &mut Proc) -> bool {
     let mut ch = false;
@@ -1553,7 +1679,6 @@ fn pull(p: &mut Proc) -> bool {
         if ts.iter().any(|q| q.as_ref() != Some(&t)) || pr[j].contains(&j) { continue; }
         let E::Tmp { id, .. } = &*t else { continue };
         let id = *id;
-        let total = u.get(&id).copied().unwrap_or(0);
         // not into a loop: that is its FOR
         if loop_head(&p.b, j) { continue; }
         if p.b.iter().any(|b| b.x.contains(&j)) { continue; }
@@ -1562,10 +1687,12 @@ fn pull(p: &mut Proc) -> bool {
         let mut all = run(pr[j][0]);
         for &q in &pr[j][1..] { let r = run(q); all.retain(|i| r.contains(i)); }
         all.retain(|&i| i != id);
-        let more = |uses: &dyn Fn(u32) -> u32| -> Option<Vec<u32>> { let mut v = vec![id]; for &i in &all { let n = uses(i); if n > 0 { if u.get(&i) != Some(&n) { return None; } v.push(i); } } Some(v) };
+        // (the same temporary can be another value elsewhere)
+        let done = |i: u32, n: u32, from: Option<usize>| u.get(&i).copied().unwrap_or(0) == n || !wanted(&p.b, j, from, i);
+        let more = |from: Option<usize>, uses: &dyn Fn(u32) -> u32| -> Option<Vec<u32>> { let mut v = vec![id]; for &i in &all { let n = uses(i); if n > 0 { if !done(i, n, from) { return None; } v.push(i); } } Some(v) };
         if let Some((pc, s)) = p.b[j].s.first().cloned() {
-            if s.uses(id) != total { continue; }
-            let Some(ids) = more(&|i| s.uses(i)) else { continue };
+            if s.uses(id) == 0 || !done(id, s.uses(id), Some(1)) { continue; }
+            let Some(ids) = more(Some(1), &|i| s.uses(i)) else { continue };
             // (what comes first in the code is told by the ways in)
             let call = s.exprs().iter().any(|e| e.any(&mut |e| matches!(e, E::Call(_))));
             for &q in &pr[j] { let at = p.b[q].s.last().map_or(pc, |s| s.0); p.b[q].s.push((if call { pc } else { at }, s.clone())); }
@@ -1575,13 +1702,33 @@ fn pull(p: &mut Proc) -> bool {
             return true;
         }
         let n: u32 = p.b[j].t.exprs().iter().map(|e| e.uses_tmp(id)).sum();
-        if n != total { continue; }
+        if n == 0 || !done(id, n, None) { continue; }
         let t = p.b[j].t.clone();
-        let Some(ids) = more(&|i| t.exprs().iter().map(|e| e.uses_tmp(i)).sum()) else { continue };
+        let Some(ids) = more(None, &|i| t.exprs().iter().map(|e| e.uses_tmp(i)).sum()) else { continue };
         let way = p.b[j].way;
         for &q in &pr[j] { p.b[q].t = t.clone(); p.b[q].way = way; }
         for id in ids { split_tmp(p, &pr[j], id); }
         return true;
+    }
+    false
+}
+/// Whether temporary `id` is used after statement `from` of block `j` (after
+/// its end, for None) without being set again.
+fn wanted(b: &[Block], j: usize, from: Option<usize>, id: u32) -> bool {
+    // (true: it is used; false: it is set)
+    let look = |k: usize, at: usize| -> Option<bool> {
+        for (_, s) in b[k].s.iter().skip(at) {
+            if s.uses(id) > 0 { return Some(true); }
+            if matches!(s, S::Set(t, _) if matches!(&**t, E::Tmp { id: i, .. } if *i == id)) { return Some(false); }
+        }
+        b[k].t.exprs().iter().any(|e| e.uses_tmp(id) > 0).then_some(true)
+    };
+    if let Some(at) = from { if let Some(y) = look(j, at) { return y; } }
+    let mut seen = vec![false; b.len()];
+    let mut st: Vec<usize> = b[j].t.succs().into_iter().chain(b[j].x.iter().copied()).collect();
+    while let Some(k) = st.pop() {
+        if std::mem::replace(&mut seen[k], true) { continue; }
+        match look(k, 0) { Some(true) => return true, Some(false) => {} None => { st.extend(b[k].t.succs()); st.extend(b[k].x.iter()); } }
     }
     false
 }

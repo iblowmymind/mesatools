@@ -213,6 +213,19 @@ impl<'a> Cx<'a> {
         if q != 0 && s.is_num(q) { return if matches!(a, E::K(_)) && s.is_nat(q) { T_INT } else { T_CARD }; }
         T_UNSPEC
     }
+    /// What `NARROW[p]` points to, and the type of such a pointer (0 if the
+    /// module has none).
+    pub fn narrowed(&self, c: &Call) -> Option<(SEIndex, Ty)> {
+        let (s, [p, tag, at, size]) = (self.s()?, &c.args[..]) else { return None };
+        let (E::K(tag), E::K(at), E::K(size)) = (&**tag, &**at, &**size) else { return None };
+        let (r, _) = s.referent(self.ty(p))?;
+        let un = s.union_of(r)?;
+        let t = s.st.union_tag_sei(un);
+        let a = crate::mesac::symops::BitAddress::from_unspec(s.st.id_value(t));
+        if a.wd * 16 + a.bd != *at as u32 || s.st.id_info(t) != *size as u32 { return None; }
+        let v = s.case_for(un, *tag as u32)?;
+        Some((v, s.pointer_to(v, p.words() == 2)))
+    }
     pub fn result_ty(&self, c: &Call) -> Ty {
         let Some(s) = self.s() else { return 0 };
         match &c.to {
@@ -220,6 +233,7 @@ impl<'a> Cx<'a> {
             Callee::Sys(k) => match *k {
                 0o41 | 0o40 => c.args.last().map_or(0, |d| self.one_result(self.ty(d))),
                 SYS_NEW => c.args.get(2).map_or(0, |_| 0),
+                SYS_NARROW => self.narrowed(c).map_or(0, |n| if n.1 != 0 { n.1 } else { self.ty(&c.args[0]) }),
                 _ => 0,
             },
             Callee::Value(v) if matches!(&**v, E::Call(j) if j.to == Callee::Sys(0o53)) => {
@@ -594,3 +608,8 @@ impl<'a> Cx<'a> {
 /// Zone operations, as system calls of our own: NEW (zone, size, stores) and FREE (zone, pointer).
 pub const SYS_NEW: u32 = 0x100;
 pub const SYS_FREE: u32 = 0x101;
+/// `NARROW[p]`: the pointer, the value of the tag, and the bits the tag is at.
+pub const SYS_NARROW: u32 = 0x102;
+/// A constant that is worked out only after INLINE procedures are put in:
+/// the size of something, or an address.
+pub const SYS_LATE: u32 = 0x103;

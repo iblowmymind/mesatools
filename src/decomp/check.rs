@@ -35,22 +35,44 @@ impl Side {
         if let Some(g) = self.globals.iter().find(|g| g.0 <= n && n < g.0 + g.1.max(1)) { return format!("{}+{}", g.2, n - g.0); }
         let Some(&(at, wd, count)) = self.strings.iter().find(|s| s.0 <= n && n < s.0 + s.2) else { return format!("?{n}") };
         let word = |k: u32| lift::word(&self.code, (wd + k) as usize).unwrap_or(0);
-        let k = n - at;
-        let words = (2 + (word(k + 1) as u32).div_ceil(2)).min(count - k);
-        format!("[{}]", (k..k + words).map(|k| format!("{:x}", word(k))).collect::<Vec<_>>().join(" "))
+        // the string that word is in: its text may be meant, not all of it
+        let (mut k, to) = (0, n - at);
+        let long = |k: u32| (2 + (word(k + 1) as u32).div_ceil(2)).min(count - k);
+        while k + long(k) <= to { k += long(k); }
+        format!("[{}]{}", (k..k + long(k)).map(|k| format!("{:x}", word(k))).collect::<Vec<_>>().join(" "), if to > k { format!("+{}", to - k) } else { String::new() })
     }
 }
 
 /// How far the places of links and globals are from the original's, and how
 /// many procedures have other bytes for it.
 pub fn misplaced(theirs: &Side, ours: &Side) -> usize {
-    let order = |s: &Side| -> Vec<String> {
-        let mut g: Vec<_> = s.globals.iter().map(|g| (g.0, &g.2)).collect();
-        g.sort();
-        s.links.values().map(|l| format!("link {l}")).chain(g.into_iter().map(|g| g.1.clone())).collect()
-    };
     let other = theirs.procs.iter().filter(|(p, &at)| ours.procs.get(*p).is_none_or(|&us| listing(theirs, at) != listing(ours, us))).count();
     super::ways::apart(&order(theirs), &order(ours), 400) + other
+}
+
+/// The links and globals in the order of their places.
+fn order(s: &Side) -> Vec<String> {
+    let mut g: Vec<_> = s.globals.iter().map(|g| (g.0, &g.2)).collect();
+    g.sort();
+    s.links.values().map(|l| format!("link {l}")).chain(g.into_iter().map(|g| g.1.clone())).collect()
+}
+
+/// How often each procedure uses the links and globals that are out of
+/// order, by entry index.
+pub fn concerned(theirs: &Side, ours: &Side) -> std::collections::HashMap<u32, usize> {
+    let (a, b) = (order(theirs), order(ours));
+    // the longest run of them that is in order
+    let mut t = vec![vec![0u16; b.len() + 1]; a.len() + 1];
+    for i in (0..a.len()).rev() { for j in (0..b.len()).rev() { t[i][j] = if a[i] == b[j] { t[i + 1][j + 1] + 1 } else { t[i + 1][j].max(t[i][j + 1]) }; } }
+    let (mut i, mut j) = (0, 0);
+    let mut moved = std::collections::HashSet::new();
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] { i += 1; j += 1; } else if t[i + 1][j] >= t[i][j + 1] { moved.insert(a[i].trim_start_matches("link ")); i += 1; } else { moved.insert(b[j].trim_start_matches("link ")); j += 1; }
+    }
+    ours.procs.iter().filter_map(|(p, &at)| {
+        let n = meaning(ours, at, false).iter().filter(|l| l.split_once(' ').is_some_and(|(_, w)| moved.contains(w.split('+').next().unwrap_or(w)))).count();
+        Some((*ours.names.get(p)?, n))
+    }).collect()
 }
 
 pub fn side(bytes: &[u8]) -> Option<Side> {

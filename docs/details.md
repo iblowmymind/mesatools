@@ -529,6 +529,8 @@ mesatools decompile Config.bcd -m Foo -s Foo.symbols
   symbols still have the names the source used, so where the interface's BCD
   can be found (see `-I`), `decompile` compiles each of those procedures by
   itself and looks for the code it makes: `Space.PageFromLongPointer[p]`.
+  An argument written `2 * CARDINAL.SIZE` is a constant that the original's
+  compiler kept in a variable, which it does for one worked out late.
   INLINE procedures that it can't recognise, and the module's own, appear as
   the code they became.
 - `Bits2To7`, `Words3`, `LowHalf`, `BITAND` and the like are declared at the
@@ -550,7 +552,9 @@ mesatools decompile Config.bcd -m Foo -s Foo.symbols
   procedure's code with the original. For a procedure whose code differs, it
   tries other ways of writing the same thing (a RETURN or an ELSE, a statement
   after an IF or in its arms, a record as one value or part by part,
-  `h.Get[x]` or `Interface.Get[h, x]`, and about 25 more), and keeps one when the code gets closer to the original's. Then it tries
+  `h.Get[x]` or `Interface.Get[h, x]`, statements that several paths share
+  written once or in each, `a < b` or `a IN [0..b)`, and about 35 more), and
+  keeps one when the code gets closer to the original's. Then it tries
   some of them again to get the module's links and globals into the
   original's order, which depends on how often the source names each. At the end it says
   how many procedures give the original's code. A procedure that doesn't

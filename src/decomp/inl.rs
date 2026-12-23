@@ -7,7 +7,7 @@
 use super::input::{self, Unit};
 use super::ir::*;
 use super::lift::{Kind, Lifter};
-use super::place::Cx;
+use super::place::{Cx, SYS_FREE};
 use super::sym::*;
 use crate::bcd::Bcd;
 use crate::mesac::symtab::*;
@@ -30,6 +30,12 @@ pub struct Inline {
     /// Its statements and results, with a temporary `HOLE + n` for parameter n.
     pub s: Vec<S>,
     pub ret: Vec<X>,
+    /// Variables of its own, which are the temporaries after the parameters.
+    locals: Vec<String>,
+    /// The names of all its variables.
+    names: BTreeSet<String>,
+    /// Parameters that it changes, which are variables of its own then.
+    changed: Vec<usize>,
     /// The condition for its statements, and whether they are for when it's true.
     pub only: Option<(X, bool)>,
     pub weight: i32,
@@ -67,7 +73,7 @@ pub fn find(u: &Unit, s: &Sym) -> (Vec<Inline>, Vec<Cast>) {
     let all = s.interfaces();
     for (module, real, o) in &all {
         if !s.imported(module) { continue; }
-        let mut t = Sym::new(o);
+        let mut t = o.sym();
         t.set_home(real);
         let names = s.using(real);
         let over = all.iter().filter(|a| a.1 != *real && t.includes(&a.1)).count();
@@ -92,15 +98,22 @@ pub fn find(u: &Unit, s: &Sym) -> (Vec<Inline>, Vec<Cast>) {
     let mut out = vec![];
     let mut casts = vec![];
     for (t, body) in compiled(u, tries, s) {
-        let Some((st, ret, only)) = body else { continue };
+        let Some((st, ret, only, locals, names)) = body else { continue };
         let (mut weight, mut holes) = (0, BTreeSet::new());
         for e in st.iter().flat_map(|s| s.exprs()).chain(ret.iter()).chain(only.iter().map(|o| &o.0)) { e.count(&mut |e| { match e { E::Tmp { id, .. } if *id >= HOLE => { holes.insert(*id - HOLE); } E::Tmp { .. } => weight -= 1000, E::K(_) | E::KK(_) | E::Cat(_) | E::Sub { .. } | E::Lp(_) | E::Lint(_) => {} _ => weight += 1 } }); }
         if let ([], [r], None, Some(c)) = (&st[..], &ret[..], &only, t.cast) { if matches!(&**r, E::Tmp { id: HOLE, .. }) { casts.push(c); continue; } }
         // one that does nothing, or not with all it is given, can't be told
-        if weight <= 0 || holes.len() != t.params.len() || t.results.len() > 1 { continue; }
+        if weight <= 0 || holes.len() != t.params.len() + locals.len() || t.results.len() > 1 { continue; }
         // calls of one procedure with the same arguments are that procedure's
         if let ([S::Do(e)], []) | ([], [e]) = (&st[..], &ret[..]) { if weight == 1 && only.is_none() && matches!(&**e, E::Call(c) if c.args.iter().all(|a| matches!(&**a, E::Tmp { .. }))) { continue; } }
-        out.push(Inline { module: t.module, name: t.name, params: t.params, results: t.results, s: st, ret, only, weight, over: t.over, private: t.private });
+        let mut changed = vec![];
+        for s in &st {
+            let mut hole = |e: &E| if let E::Tmp { id, .. } = e { if (HOLE..HOLE + t.params.len() as u32).contains(id) { changed.push((id - HOLE) as usize); } };
+            if let S::Set(d, _) = s { hole(d); if let E::Sub { e, .. } = &**d { hole(e); } }
+            for e in s.exprs() { e.count(&mut |e| if let E::Call(c) = e { if c.to == Callee::Sys(SYS_FREE) && c.args.len() == 3 { hole(&c.args[1]); } }); }
+        }
+        if !changed.is_empty() && only.is_some() { continue; }
+        out.push(Inline { module: t.module, name: t.name, params: t.params, results: t.results, s: st, ret, locals, names, changed, only, weight, over: t.over, private: t.private });
     }
     // of two that do the same, that of the interface which has it from the other
     out.sort_by_key(|i| (std::cmp::Reverse(i.weight), std::cmp::Reverse(i.over)));
@@ -119,7 +132,7 @@ fn here(s: &Sym, t: &Sym, real: &str, ty: Ty) -> Ty {
     [T_BOOL, T_CHAR, T_INT, T_CARD, T_UNSPEC, T_REAL, T_STRING].into_iter().find(|&k| u != 0 && t.under(k) == u).unwrap_or(0)
 }
 
-type Body = Option<(Vec<S>, Vec<X>, Option<(X, bool)>)>;
+type Body = Option<(Vec<S>, Vec<X>, Option<(X, bool)>, Vec<String>, BTreeSet<String>)>;
 
 /// Compile the procedures' calls, and lift them.
 fn compiled(u: &Unit, mut v: Vec<Try>, s: &Sym) -> Vec<(Try, Body)> {
@@ -143,7 +156,7 @@ fn compiled(u: &Unit, mut v: Vec<Try>, s: &Sym) -> Vec<(Try, Body)> {
         let src = super::check::source_bytes(&text);
         let c = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::mesac::compile(&src, &opts)));
         let (obj, log) = match c { Ok(Ok(o)) => (o.object, o.log), Ok(Err(e)) => (None, format!("{e:#}")), Err(_) => (None, String::new()) };
-        if let Some(b) = obj { let l = lifted(&b, v.len(), s); out.extend(v.into_iter().zip(l)); break; }
+        if let Some(b) = obj { let l = lifted(&b, &v, s); out.extend(v.into_iter().zip(l)); break; }
         // leave out what doesn't compile
         let mut bad: BTreeSet<usize> = BTreeSet::new();
         for w in log.split("at P").skip(1) { if let Some(k) = w.split_once('x').and_then(|k| k.0.parse().ok()) { bad.insert(k); } }
@@ -154,7 +167,8 @@ fn compiled(u: &Unit, mut v: Vec<Try>, s: &Sym) -> Vec<(Try, Body)> {
     out
 }
 
-fn lifted(obj: &[u8], n: usize, s: &Sym) -> Vec<Body> {
+fn lifted(obj: &[u8], tries: &[Try], s: &Sym) -> Vec<Body> {
+    let n = tries.len();
     let none = || (0..n).map(|_| None).collect();
     let Ok(b) = Bcd::parse(&to_words(obj)) else { return none() };
     let Some((_, Ok(u))) = input::from_bcd(&b, "", &[], None).into_iter().next() else { return none() };
@@ -181,24 +195,59 @@ fn lifted(obj: &[u8], n: usize, s: &Sym) -> Vec<Body> {
         };
         let params = y.args(st.id_type(id), false)?;
         let at: Vec<u32> = params.iter().map(|f| y.word_of(f.sei)).collect();
-        let ok = std::cell::Cell::new(true);
-        let pat = |e: &X| pattern(e, &params, &at, &links, &ok);
-        let r = (b.s.iter().map(|s| s.1.map(&mut |e| pat(e))).collect(), ret.iter().map(pat).collect(), only.map(|(c, y)| (pat(c), y)));
-        ok.get().then_some(r)
+        // its own variables, and the parameters where they are kept first
+        let own: Vec<Field> = super::lift::all_blocks(&y, body).into_iter().flat_map(|b| y.vars(st.bb_local_ctx(b))).filter(|f| f.bits > 0 && f.bits % 16 == 0 && f.bit % 16 == 0).collect();
+        let names = own.iter().map(|f| f.name.clone()).chain(tries[k].params.iter().chain(&tries[k].results).map(|p| p.name.clone())).collect();
+        let mut inner = Inner { own: vec![], copies: HashMap::new(), params: &params, at: &at, links: &links, ok: std::cell::Cell::new(true) };
+        let mut st = &b.s[..];
+        if only.is_none() {
+            while let Some((_, S::Set(d, v))) = st.first() {
+                let (E::Loc { lvl: 0, v: d, .. }, E::Loc { lvl: 0, v, .. }) = (&**d, &**v) else { break };
+                let (Some(f), Some(i)) = (own.iter().find(|f| f.sei == *d), params.iter().position(|p| p.sei == *v)) else { break };
+                if f.name != tries[k].params[i].name || f.bits != params[i].bits || inner.copies.contains_key(d) { break; }
+                inner.copies.insert(*d, (i, f.bit / 16));
+                st = &st[1..];
+            }
+            if st.iter().any(|s| matches!(&s.1, S::Set(d, _) if matches!(&**d, E::Loc { v, .. } if inner.copies.contains_key(v)))) { return None; }
+        }
+        inner.own = own.into_iter().filter(|f| !inner.copies.contains_key(&f.sei)).filter(|f| {
+            let mut y = false;
+            for e in st.iter().flat_map(|s| s.1.exprs()).chain(ret.iter()) { e.count(&mut |e| y |= matches!(e, E::Loc { v, .. } if *v == f.sei)); }
+            y
+        }).collect();
+        let pat = |e: &X| pattern(e, &inner);
+        let r = (st.iter().map(|s| if let S::Set(d, v) = &s.1 { S::Set(pat(d), pat(v)) } else { s.1.map(&mut |e| pat(e)) }).collect(), ret.iter().map(pat).collect(), only.map(|(c, y)| (pat(c), y)), inner.own.iter().map(|f| f.name.clone()).collect(), names);
+        inner.ok.get().then_some(r)
     }).collect()
 }
 
+/// What is known of an INLINE procedure compiled alone.
+struct Inner<'a> {
+    /// Variables of its own.
+    own: Vec<Field>,
+    /// Variables that parameters are copied to: which, and the first word.
+    copies: HashMap<u32, (usize, u32)>,
+    params: &'a [Field],
+    /// Where the parameters are.
+    at: &'a [u32],
+    links: &'a HashMap<u32, u32>,
+    ok: std::cell::Cell<bool>,
+}
+
 /// An expression of the procedure compiled alone, as a pattern.
-fn pattern(e: &X, params: &[Field], at: &[u32], links: &HashMap<u32, u32>, ok: &std::cell::Cell<bool>) -> X {
+fn pattern(e: &X, y: &Inner) -> X {
+    let (links, ok) = (y.links, &y.ok);
     let link = |n: u32| links.get(&n).copied().unwrap_or_else(|| { ok.set(false); 0 });
     match &**e {
         E::Loc { lvl: 0, wd, n, v } if *v != 0 => {
-            let Some((i, f)) = params.iter().enumerate().find(|p| p.1.sei == *v) else { ok.set(false); return e.clone() };
-            let w = f.bits / 16;
+            let (i, first, bits) = if let Some(i) = y.params.iter().position(|p| p.sei == *v) { (i, y.at.get(i).copied().unwrap_or(0), y.params[i].bits) }
+                else if let Some(&(i, first)) = y.copies.get(v) { (i, first, y.params[i].bits) }
+                else if let Some(i) = y.own.iter().position(|p| p.sei == *v) { (i + y.params.len(), y.own[i].bit / 16, y.own[i].bits) }
+                else { ok.set(false); return e.clone() };
+            let w = bits / 16;
             let h = x(E::Tmp { id: HOLE + i as u32, n: w });
             if *n == w { return h; }
             // the parameters are one after the other in the frame
-            let first = at.get(i).copied().unwrap_or(0);
             if *wd < first || wd + n > first + w { ok.set(false); return e.clone(); }
             x(E::Sub { e: h, off: wd - first, n: *n })
         }
@@ -208,11 +257,11 @@ fn pattern(e: &X, params: &[Field], at: &[u32], links: &HashMap<u32, u32>, ok: &
             let mut c = (**c).clone();
             c.pc = 0;
             if c.catch.is_some() { ok.set(false); }
-            c.args = c.args.iter().map(|a| pattern(a, params, at, links, ok)).collect();
-            c.to = match &c.to { Callee::Link(n) => Callee::Link(link(*n)), Callee::Entry(_) => { ok.set(false); c.to.clone() } Callee::Value(v) => Callee::Value(pattern(v, params, at, links, ok)), t => t.clone() };
+            c.args = c.args.iter().map(|a| pattern(a, y)).collect();
+            c.to = match &c.to { Callee::Link(n) => Callee::Link(link(*n)), Callee::Entry(_) => { ok.set(false); c.to.clone() } Callee::Value(v) => Callee::Value(pattern(v, y)), t => t.clone() };
             x(E::Call(Rc::new(c)))
         }
-        _ => x(e.map(&mut |k| pattern(k, params, at, links, ok))),
+        _ => x(e.map(&mut |k| pattern(k, y))),
     }
 }
 
@@ -229,35 +278,45 @@ pub fn calls(cx: &Cx, p: &mut super::lift::Proc) {
             let Some((only, when)) = &i.only else { continue };
             let (y, n) = if *when { (y, n) } else { (n, y) };
             if p.b[y].t != T::Jump(n) || pr[y].len() != 1 || p.b[y].s.len() != i.s.len() { continue; }
-            let mut m = vec![None; i.params.len()];
+            let mut m = vec![None; i.params.len() + i.locals.len()];
             if !unify(only, &c, &mut m) || !i.s.iter().zip(&p.b[y].s).all(|(a, b)| statement(a, &b.1, &mut m)) { continue; }
             let pc = pc_of(&p.b[y].s.iter().flat_map(|s| s.1.exprs()).collect::<Vec<_>>());
             let end = p.b[y].s.last().map_or(p.b[q].pc, |s| s.0);
-            let Some(e) = call(k as u32, m, 0, pc) else { continue };
+            let Some(e) = call(cx, k as u32, m, 0, pc) else { continue };
             p.b[q].s.push((end, S::Do(e)));
             p.b[q].t = T::Jump(n);
             break;
         }
     }
+    let mut all = HashMap::new();
+    for b in &p.b { for e in b.s.iter().flat_map(|s| parts(&s.1)).chain(b.t.exprs()) { mentions(e, &mut all); } }
     for b in p.b.iter_mut() {
         // those that are statements
         for (k, i) in cx.inlines.iter().enumerate().filter(|i| !i.1.s.is_empty() && i.1.only.is_none()) {
             let mut at = 0;
             while at + i.s.len() <= b.s.len() {
-                let mut m = vec![None; i.params.len()];
+                let mut m = vec![None; i.params.len() + i.locals.len()];
                 let n = i.s.len();
                 if !i.s.iter().zip(&b.s[at..at + n]).all(|(p, s)| statement(p, &s.1, &mut m)) { at += 1; continue; }
+                // (just stored there)
+                if i.changed.iter().any(|&k| !m[k].as_ref().is_some_and(|v| matches!(&**v, E::Loc { v: 1.., .. }) && cx.sym.is_some_and(|s| matches!(&**v, E::Loc { v, .. } if s.id(*v) == i.params[k].name && all.get(v) == Some(&2))) && b.s[at.saturating_sub(2)..at].iter().any(|s| matches!(&s.1, S::Set(d, _) if d == v)))) { at += 1; continue; }
+                if !i.locals.is_empty() {
+                    let mut here = HashMap::new();
+                    for e in b.s[at..at + n].iter().flat_map(|s| parts(&s.1)) { mentions(e, &mut here); }
+                    if i.ret.len() == 1 { for e in b.s.get(at + n).map_or(b.t.exprs(), |s| parts(&s.1)) { mentions(e, &mut here); } }
+                    if !own(cx, i, &m, &here, &all) { at += 1; continue; }
+                }
                 let end = b.s[at + n - 1].0;
                 let pc = pc_of(&b.s[at..at + n].iter().flat_map(|s| s.1.exprs()).collect::<Vec<_>>());
                 match &i.ret[..] {
                     [] => {
-                        let Some(c) = call(k as u32, m, 0, pc) else { at += 1; continue };
+                        let Some(c) = call(cx, k as u32, m, 0, pc) else { at += 1; continue };
                         b.s.splice(at..at + n, [(end, S::Do(c))]);
                     }
                     // its value is in the statement after
                     [r] => {
                         let mut hit = None;
-                        let mut f = |e: &X| -> X { let v = value(r, e, &mut hit, &|m2| { let mut m = m.clone(); let y = unify(r, m2, &mut m); (y && m.iter().all(|a| a.is_some())).then_some(m) }); v.map_or(e.clone(), |m| call(k as u32, m, r.words(), pc).unwrap_or(e.clone())) };
+                        let mut f = |e: &X| -> X { let v = value(r, e, &mut hit, &|m2| { let mut m = m.clone(); let y = unify(r, m2, &mut m); (y && m.iter().all(|a| a.is_some())).then_some(m) }); v.map_or(e.clone(), |m| call(cx, k as u32, m, r.words(), pc).unwrap_or(e.clone())) };
                         if let Some((_, s)) = b.s.get(at + n) { let t = s.map(&mut f); if t.exprs().iter().any(|e| e.any(&mut |e| matches!(e, E::Call(c) if c.to == Callee::Inline(k as u32)))) { let pc = b.s[at + n].0; b.s.splice(at..at + n + 1, [(pc, t)]); } }
                         else { let t = b.t.map(&mut f); if t.exprs().iter().any(|e| e.any(&mut |e| matches!(e, E::Call(c) if c.to == Callee::Inline(k as u32)))) { b.t = t; b.s.truncate(at); } }
                     }
@@ -269,7 +328,81 @@ pub fn calls(cx: &Cx, p: &mut super::lift::Proc) {
         for (_, s) in b.s.iter_mut() { *s = s.map(&mut |e| expr(cx, e)); }
         b.t = b.t.map(&mut |e| expr(cx, e));
     }
+    given(cx, p);
     super::opt::types(cx, p);
+}
+
+/// The expressions of a statement, with the variable it sets.
+fn parts(s: &S) -> Vec<&X> { let mut v = s.exprs(); if let S::Set(d, _) = s { if let E::Loc { .. } = &**d { v.push(d); } } v }
+/// How often each variable is named.
+fn mentions(e: &X, m: &mut HashMap<u32, u32>) { e.count(&mut |e| if let E::Loc { v, .. } | E::LA { v, .. } = e { if *v != 0 { *m.entry(*v).or_default() += 1; } }); }
+
+/// Whether what stands for an INLINE's own variables has their names and is
+/// nowhere else.
+fn own(cx: &Cx, i: &Inline, m: &[Option<X>], here: &HashMap<u32, u32>, all: &HashMap<u32, u32>) -> bool {
+    let Some(s) = cx.sym else { return false };
+    m[i.params.len()..].iter().zip(&i.locals).all(|(v, name)| matches!(v.as_deref(), Some(E::Loc { lvl: 0, v, .. }) if *v != 0 && s.id(*v) == *name && here.get(v) == all.get(v)))
+}
+
+/// An INLINE's arguments that are first stored in its parameters.
+fn given(cx: &Cx, p: &mut super::lift::Proc) {
+    let Some(s) = cx.sym else { return };
+    let mut all = HashMap::new();
+    for b in &p.b { for e in b.s.iter().flat_map(|s| parts(&s.1)).chain(b.t.exprs()) { mentions(e, &mut all); } }
+    // (they are in a block of their own)
+    let blocks: Vec<Vec<(u32, String)>> = p.scope.blocks.iter().map(|b| b.2.iter().map(|f| (f.sei, f.name.clone())).collect()).collect();
+    let mut kept = vec![];
+    for b in p.b.iter_mut() {
+        let mut at = b.s.len();
+        while at > 0 {
+            at -= 1;
+            // (a record can be stored part by part)
+            let Some((from, d, v)) = stored(s, &b.s[..=at], &all) else { continue };
+            let E::Loc { v: var, .. } = &*d else { continue };
+            let Some(block) = blocks.iter().find(|b| b.iter().any(|f| f.0 == *var)) else { continue };
+            let name = s.id(*var);
+            let hit = std::cell::Cell::new(None);
+            fn put(e: &X, f: &dyn Fn(&E) -> Option<X>) -> X { if let Some(v) = f(e) { return v; } x(e.map(&mut |k| put(k, f))) }
+            let f = |e: &E| -> Option<X> {
+                let E::Call(c) = e else { return None };
+                let Callee::Inline(k) = c.to else { return None };
+                if !block.iter().all(|f| cx.inlines[k as usize].names.contains(&f.1)) { return None; }
+                let j = cx.inlines[k as usize].params.iter().zip(&c.args).position(|(p, a)| p.name == name && *a == d)?;
+                hit.set(Some((k, j)));
+                let mut c = (**c).clone();
+                c.args[j] = v.clone();
+                Some(x(E::Call(Rc::new(c))))
+            };
+            let pc = match b.s.get_mut(at + 1) { Some(s) => { let t = s.1.map(&mut |e| put(e, &f)); if hit.get().is_some() { s.1 = t; } s.0 } None => { let t = b.t.map(&mut |e| put(e, &f)); if hit.get().is_some() { b.t = t; } b.pc } };
+            if let Some((k, j)) = hit.get() {
+                kept.push((pc, k, j, d.clone()));
+                b.s.drain(from..=at);
+                at = from;
+            }
+        }
+    }
+    p.given.extend(kept);
+}
+
+/// The variable that the last statements store, its value, and the first of
+/// them, if it is named once more and no more.
+fn stored(s: &Sym, st: &[(usize, S)], all: &HashMap<u32, u32>) -> Option<(usize, X, X)> {
+    let part = |k: usize| if let S::Set(d, v) = &st[k].1 { if let E::Loc { lvl: 0, wd, n, v: var @ 1.. } = &**d { return Some((*wd, *n, *var, v.clone())); } None } else { None };
+    let last = st.len() - 1;
+    let (mut wd, mut n, var, v) = part(last)?;
+    let words = s.words(s.st.id_type(var));
+    let mut from = last;
+    let mut vals = vec![v];
+    while n < words && from > 0 {
+        let (w, k, o, v) = part(from - 1)?;
+        if o != var || w + k != wd { return None; }
+        from -= 1;
+        (wd, n) = (w, n + k);
+        vals.insert(0, v);
+    }
+    if n != words || all.get(&var) != Some(&(vals.len() as u32 + 1)) { return None; }
+    let v = if let [v] = &vals[..] { v.clone() } else { x(E::Cat(vals)) };
+    Some((from, x(E::Loc { lvl: 0, wd, n, v: var }), v))
 }
 
 /// The first place in `e` that `r` is.
@@ -281,7 +414,8 @@ fn value(_r: &X, e: &X, hit: &mut Option<()>, f: &dyn Fn(&X) -> Option<Vec<Optio
 }
 
 /// (`pc`: where the first call in its code is, which says what ENABLE it is in)
-fn call(k: u32, m: Vec<Option<X>>, n: u32, pc: u32) -> Option<X> {
+fn call(cx: &Cx, k: u32, mut m: Vec<Option<X>>, n: u32, pc: u32) -> Option<X> {
+    m.truncate(cx.inlines[k as usize].params.len());
     let args: Vec<X> = m.into_iter().collect::<Option<_>>()?;
     Some(x(E::Call(Rc::new(Call { to: Callee::Inline(k), args, n, catch: None, pc }))))
 }
@@ -291,10 +425,10 @@ fn expr(cx: &Cx, e: &X) -> X {
     for (k, i) in cx.inlines.iter().enumerate() {
         let ([], [r]) = (&i.s[..], &i.ret[..]) else { continue };
         if std::mem::discriminant(&**r) != std::mem::discriminant(&**e) { continue; }
-        let mut m = vec![None; i.params.len()];
+        let mut m = vec![None; i.params.len() + i.locals.len()];
         if !unify(r, e, &mut m) || !sure(cx, i, &m) { continue; }
         let m = m.into_iter().map(|a| a.map(|a| expr(cx, &a))).collect();
-        if let Some(c) = call(k as u32, m, r.words(), pc_of(&[e])) { return c; }
+        if let Some(c) = call(cx, k as u32, m, r.words(), pc_of(&[e])) { return c; }
     }
     x(e.map(&mut |k| expr(cx, k)))
 }
@@ -341,6 +475,8 @@ fn unify(p: &X, e: &X, m: &mut Vec<Option<X>>) -> bool {
             };
             bind(id - HOLE, v)
         }
+        // (a constant string's length)
+        (E::Mem { p: a, off, n }, E::Mem { p: b, off: o, n: k }) if matches!(&**b, E::Str { .. }) && a.words() == 2 => off == o && n == k && unify(a, &x(E::Lp(b.clone())), m),
         (E::Call(a), E::Call(b)) => {
             if a.n != b.n || b.catch.is_some() || a.args.len() != b.args.len() { return false; }
             match (&a.to, &b.to) { (Callee::Value(f), Callee::Value(g)) => if !unify(f, g, m) { return false; }, (f, g) => if f != g { return false; } }

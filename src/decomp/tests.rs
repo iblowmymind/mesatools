@@ -169,3 +169,41 @@ fn other_ways() {
     let (o, same, of) = super::ways::checked(&u, &first).unwrap();
     assert_eq!((same, of), (4, 4), "{}", o.text);
 }
+
+/// NARROW, constant variables, a range test that works out its left side
+/// first, a comparison with TRUE, and one value stored twice.
+#[test]
+fn values_and_tests() {
+    const TEXT: &str = "Test: PROGRAM = BEGIN
+  Shape: TYPE = RECORD [next: LONG POINTER TO Shape, size: CARDINAL, kind: SELECT tag: * FROM
+    dot => [at: CARDINAL], line => [from, to: LONG CARDINAL] ENDCASE];
+  Dot: TYPE = LONG POINTER TO dot Shape;
+  first: LONG POINTER TO Shape ← NIL;
+  on: BOOLEAN ← FALSE;
+  total: LONG CARDINAL ← 0;
+  AsDot: PROCEDURE [s: LONG POINTER TO Shape] RETURNS [Dot] = {
+    RETURN[NARROW[s, Dot]];
+    };
+  Add: PROCEDURE [s: LONG POINTER TO Shape] = {
+    n: CARDINAL = s.size;
+    FOR i: CARDINAL IN [0..n) DO total ← total + i; ENDLOOP;
+    };
+  Inside: PROCEDURE [i: CARDINAL, s: LONG POINTER TO Shape] RETURNS [BOOLEAN] = {
+    RETURN[i IN [0..s.next.size) AND on = TRUE];
+    };
+  Clear: PROCEDURE [s: LONG POINTER TO line Shape] = {
+    s.from ← s.to ← 0;
+    };
+  Big: PROCEDURE RETURNS [n: CARDINAL] = {
+    SELECT total FROM < 100000 => n ← 1; ENDCASE => n ← 2;
+    };
+  Add[AsDot[first]];
+  END.
+";
+    let first = compile(TEXT);
+    let b = Bcd::parse(&to_words(&first)).unwrap();
+    let u = input::from_bcd(&b, "Test.bcd", &[], None).remove(0).1.unwrap();
+    let (o, same, of) = super::ways::checked(&u, &first).unwrap();
+    assert_eq!((same, of), (6, 6), "{}", o.text);
+    for t in ["NARROW[s, ", "n: CARDINAL = s.size", " IN [0..", "on = TRUE", "s.from ← (s.to ← "] { assert!(o.text.contains(t), "no {t}:\n{}", o.text); }
+}

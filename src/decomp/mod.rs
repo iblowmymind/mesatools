@@ -2,6 +2,7 @@
 
 pub mod big;
 pub mod check;
+mod copies;
 pub mod like;
 pub mod emit;
 pub mod inl;

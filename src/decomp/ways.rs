@@ -4,12 +4,12 @@
 //! again, and a procedure that comes out different is written in other ways,
 //! until one gives the original's instructions.
 
-use super::check::{meaning, misplaced, side, source_bytes, Side};
+use super::check::{concerned, meaning, misplaced, side, source_bytes, Side};
 use super::emit::{self, Output};
 use super::input::Unit;
 use super::ir::*;
 use super::tree::{Head, A};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// How to write a procedure: each a kind of change, and the place where it is
 /// made (from 1 in the order of the statements; 0 is everywhere).
@@ -17,6 +17,22 @@ pub type Way = Vec<(Kind, u16)>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
+    /// `a + 2 + b`, or `b + 2 + a`, for `a + b + 2`.
+    Between,
+    /// `a IN [0..b)` for `a < b`.
+    Within,
+    /// The EXITS of a block in the other order.
+    Exits,
+    /// `SELECT v FROM a => ; ENDCASE => e; RETURN` for `SELECT v FROM a => RETURN; ENDCASE; e`,
+    /// where e doesn't end.
+    Last,
+    /// `p ← a; f[p]` for `f[a]`, of an INLINE procedure f that has a variable for p.
+    Args,
+    /// `2 * CARDINAL.SIZE` for `2`, an argument of an INLINE procedure, which keeps
+    /// it in a variable then.
+    Late,
+    /// `VAL[x]` or only `x` for `LOOPHOLE[x, T]`, where ranges are checked.
+    Ranged,
     /// RETURN in an arm at the procedure's end.
     Returns,
     /// `IF (v ← a) = b` for `v ← a; IF v = b`.
@@ -83,37 +99,59 @@ pub enum Kind {
     Across,
     /// The other way round.
     Shared,
+    /// `x; UNTIL c DO a; x ENDLOOP` for `DO x; IF c THEN EXIT; a ENDLOOP` (copies.rs).
+    Primed,
+    /// `x; LOOP` or `x; RETURN` for a jump to where the loop or the procedure ends with x.
+    Copied,
+    /// Both.
+    Both,
+    /// `RETURN[r]` for a RETURN that gives the result r.
+    Named,
 }
 use Kind::*;
 /// The order they are tried in.
-const ALL: [Kind; 32] = [Built, Filled, Loose, Chosen, Parted, United, Given, Stored, Length, Made, Temps, Extracts, Limit, Guard, First, Tails, Rest, Apart, Across, Shared, Inside, Before, Statements, Joined, Returns, NoSeq, Said, Selects, Tests, Turned, Swapped, OtherArm];
+const ALL: [Kind; 40] = [Late, Args, Ranged, Exits, Last, Built, Filled, Loose, Chosen, Parted, United, Given, Stored, Length, Made, Temps, Extracts, Limit, Guard, First, Tails, Rest, Apart, Across, Shared, Inside, Before, Statements, Joined, Returns, NoSeq, Said, Named, Selects, Tests, Turned, Swapped, Between, Within, OtherArm];
+const COPIES: [Kind; 3] = [Both, Primed, Copied];
 /// Places tried one by one.
 const PLACES: u16 = 10;
 
 /// Those that change what is named how often, and may leave the code the same.
-const PLAIN: [Kind; 16] = [Dotted, Said, Parted, United, Chosen, Tails, Rest, Apart, Across, Shared, Returns, Guard, Joined, Statements, Temps, Inside];
+const PLAIN: [Kind; 17] = [Dotted, Said, Named, Parted, United, Chosen, Tails, Rest, Apart, Across, Shared, Returns, Guard, Joined, Statements, Temps, Inside];
 /// Those of them that are tried in every module.
-const MOST: [Kind; 6] = [Dotted, Said, Parted, United, Tails, Rest];
+const MOST: [Kind; 10] = [Dotted, Said, Parted, United, Tails, Rest, Copied, Statements, Joined, Shared];
 /// Procedures with other code that a module may have for all of that to be tried.
 const LEFT: usize = 4;
 /// How often that is tried where a module has more of them.
-const TRIES: usize = 60;
+const TRIES: usize = 150;
+
+/// A statement's pc, an INLINE procedure, a parameter, and its variable.
+pub type Argument = (usize, u32, usize, X);
 
 /// The places met in a procedure where a kind of change can be made.
-struct Sites { at: u16, seen: u16 }
-impl Sites { fn here(&mut self) -> bool { self.seen += 1; self.at == 0 || self.at == self.seen } }
+pub struct Sites { at: u16, seen: u16 }
+impl Sites {
+    pub fn new(at: u16) -> Sites { Sites { at, seen: 0 } }
+    pub fn seen(&self) -> u16 { self.seen }
+    pub fn here(&mut self) -> bool { self.seen += 1; if self.at & BUT != 0 { self.seen > PLACES || self.at >> (self.seen - 1) & 1 == 0 } else { self.at == 0 || self.at == self.seen } } }
+/// All places but those whose bits are set.
+const BUT: u16 = 1 << 15;
+/// The way whose places are to be counted, if that isn't the last.
+pub const COUNT: u16 = 1 << 14;
 
 /// Whether a way says so everywhere.
 pub fn has(way: &Way, k: Kind) -> bool { way.contains(&(k, 0)) }
 
 /// Change the statements of a procedure in the ways `way` says.  `seen` gets
 /// how many places there were for the last.
-pub fn apply(way: &Way, t: Vec<A>, results: &std::collections::BTreeSet<u32>, r: &super::render::Ren, seen: &mut u16) -> Vec<A> {
-    let mut t = t;
+pub fn apply(way: &Way, t: Vec<A>, results: &std::collections::BTreeSet<u32>, r: &super::render::Ren, kept: &[Argument], seen: &mut u16) -> Vec<A> {
+    let (mut t, mut told) = (t, false);
     for &(k, at) in way {
         let mut s = Sites { at, seen: 0 };
         match k {
-            Returns | Said | Limit | Dotted => continue,
+            Ranged | Returns | Said | Named | Limit | Dotted | Primed | Copied | Both => continue,
+            Args => args(&mut t, kept, &mut s),
+            Late => t = super::tree::map(&t, &mut |e| late(e, &mut s)),
+            Last => last(&mut t, &mut s),
             Length => length(&mut t, &mut s),
             Extracts => extracts(&mut t, &mut s),
             Tails => tails(&mut t, false, &mut s),
@@ -134,18 +172,44 @@ pub fn apply(way: &Way, t: Vec<A>, results: &std::collections::BTreeSet<u32>, r:
             Given => given(&mut t, results, &mut s),
             Joined => joined(&mut t, &mut s),
             Before => before(&mut t, &mut s),
-            Selects => selects(&mut t, &mut s),
+            Selects => { selects(&mut t, &mut s); t = super::tree::map(&t, &mut |e| select_value(e, &mut s)); }
             Tests => tests(&mut t, &mut s),
             Statements => statements(&mut t, &mut s),
             NoSeq => no_seq(&mut t, &mut s),
             Inside => inside(&mut t, &mut s),
             OtherArm => other_arm(&mut t, &mut s),
             Turned | Swapped => t = super::tree::map(&t, &mut |e| turned(e, k == Swapped, &mut s)),
+            Within => t = super::tree::map(&t, &mut |e| within(e, &mut s)),
+            Between => t = super::tree::map(&t, &mut |e| between(e, &mut s)),
+            Exits => exits(&mut t, &mut s),
             First => t = super::tree::map(&t, &mut |e| first(e, &mut s)),
         }
-        *seen = s.seen;
+        if !told { *seen = s.seen; }
+        told |= at & COUNT != 0;
     }
     t
+}
+
+/// The outermost procedure that each is in.
+fn tops(u: &Unit) -> HashMap<u32, u32> {
+    use super::lift;
+    use crate::mesac::symtab::{body, BT_NULL};
+    let Some(st) = u.syms.as_ref() else { return HashMap::new() };
+    let s = super::sym::Sym::new(st);
+    let mut m = HashMap::new();
+    for b in lift::bodies(&s) {
+        if st.bb_kind(b) != body::CALLABLE || st.bb_inline(b) || st.bb_nesting(b) == body::CATCH { continue; }
+        let mut t = b;
+        while st.bb_nesting(t) != body::OUTER && lift::outer(&s, t) != BT_NULL { t = lift::outer(&s, t); }
+        m.insert(st.bb_entry_index(b), st.bb_entry_index(t));
+    }
+    m
+}
+/// How far the procedures inside each and it are together.
+fn families(top: &HashMap<u32, u32>, now: &BTreeMap<u32, usize>) -> BTreeMap<u32, usize> {
+    let mut m = BTreeMap::new();
+    for (e, n) in now { let k = m.entry(top[e]).or_insert(0usize); *k = k.saturating_add(*n); }
+    m
 }
 
 fn each_list(a: &mut A, f: &mut dyn FnMut(&mut Vec<A>)) {
@@ -161,14 +225,25 @@ fn each_list(a: &mut A, f: &mut dyn FnMut(&mut Vec<A>)) {
 fn statements(v: &mut Vec<A>, s: &mut Sites) {
     for a in v.iter_mut() {
         if let A::S(pc, S::Set(d, e)) = a {
-            if let (E::Cond { c, a: p, b: q, .. }, E::Loc { .. } | E::Glo { .. }) = (&**e, &**d) { if s.here() {
+            if let (E::Cond { c, a: p, b: q, .. }, E::Loc { .. } | E::Glo { .. } | E::Mem { .. } | E::Bits { .. }) = (&**e, &**d) { if !d.acts() && s.here() {
                 let arm = |e: &X| vec![if is_error(e) { A::S(*pc, S::Do(e.clone())) } else { A::S(*pc, S::Set(d.clone(), e.clone())) }];
                 *a = A::If(c.clone(), arm(p), arm(q));
             } }
-            else if let (E::Case { on: Some(on), arms, other, .. }, E::Loc { .. } | E::Glo { .. }) = (&**e, &**d) { if s.here() {
+            else if let (E::Case { on: Some(on), arms, other, .. }, E::Loc { .. } | E::Glo { .. } | E::Mem { .. } | E::Bits { .. }) = (&**e, &**d) { if !d.acts() && s.here() {
                 let arm = |e: &X| vec![if is_error(e) { A::S(*pc, S::Do(e.clone())) } else { A::S(*pc, S::Set(d.clone(), e.clone())) }];
                 *a = A::Select(on.clone(), arms.iter().map(|k| (k.0.clone(), arm(&k.1))).collect(), arm(other));
             } }
+        }
+        if let A::Ret(pc, r) = a {
+            if let [e] = &r[..] {
+                let pc = *pc;
+                let arm = |e: &X| vec![if is_error(e) { A::S(pc, S::Do(e.clone())) } else { A::Ret(pc, vec![e.clone()]) }];
+                match &**e {
+                    E::Cond { c, a: p, b: q, .. } => if s.here() { *a = A::If(c.clone(), arm(p), arm(q)); }
+                    E::Case { on: Some(on), arms, other, .. } => if s.here() { *a = A::Select(on.clone(), arms.iter().map(|k| (k.0.clone(), arm(&k.1))).collect(), arm(other)); }
+                    _ => {}
+                }
+            }
         }
         each_list(a, &mut |v| statements(v, s));
     }
@@ -562,6 +637,71 @@ fn first(e: &X, s: &mut Sites) -> X {
     x(E::Bin { op: Op::Add, num: *num, w: 2, a: b.clone(), b: a.clone() })
 }
 
+/// `a IN [0..b)` for `a < b`, whose code works out a first.
+fn within(e: &X, s: &mut Sites) -> X {
+    let e = x(e.map(&mut |k| within(k, s)));
+    let E::Bin { op, num, w: 1, a, b } = &*e else { return e };
+    if num.plain() != Num::Unsigned || !matches!(op, Op::Lt | Op::Le | Op::Gt | Op::Ge) { return e; }
+    let part = |op, a: &X, b: &X| x(E::Bin { op, num: Num::Unsigned, w: 1, a: a.clone(), b: b.clone() });
+    let zero = x(E::K(0));
+    let range = |op: Op, a: &X, b: &X| match op {
+        Op::Lt | Op::Le => x(E::AndIf(part(Op::Ge, a, &zero), part(op, a, b))),
+        _ => x(E::OrIf(part(Op::Lt, a, &zero), part(op, a, b))),
+    };
+    let fits = |a: &X| !a.acts() && !matches!(&**a, E::K(_));
+    if fits(a) && s.here() { return range(*op, a, b); }
+    if fits(b) && s.here() { return range(match op { Op::Lt => Op::Gt, Op::Le => Op::Ge, Op::Gt => Op::Lt, _ => Op::Le }, b, a); }
+    e
+}
+
+fn between(e: &X, s: &mut Sites) -> X {
+    let e = x(e.map(&mut |k| between(k, s)));
+    let fixed = |e: &X| matches!(&**e, E::K(_) | E::KK(_));
+    let sum = |a: &X, b: &X, num: Num, w: u32| x(E::Bin { op: Op::Add, num, w, a: a.clone(), b: b.clone() });
+    let E::Bin { op: Op::Add, num, w, a, b: k } = &*e else { return e };
+    let E::Bin { op: Op::Add, a, b, .. } = &**a else { return e };
+    if !fixed(k) || fixed(a) || fixed(b) || a.words() != b.words() { return e; }
+    let (one, two) = (s.here(), s.here());
+    if one { sum(&sum(a, k, *num, *w), b, *num, *w) } else if two { sum(&sum(b, k, *num, *w), a, *num, *w) } else { e }
+}
+
+/// `{{a EXITS p => b} EXITS q => c}` with q inside.
+fn exits(v: &mut Vec<A>, s: &mut Sites) {
+    for a in v.iter_mut() {
+        each_list(a, &mut |v| exits(v, s));
+        let A::Block(q, b, c) = a else { continue };
+        if let [A::Block(p, _, d)] = &mut b[..] {
+            if s.here() { std::mem::swap(q, p); std::mem::swap(c, d); }
+            continue;
+        }
+        // `{{{a EXITS p => NULL}; b} EXITS q => c}`, where a doesn't come to its end
+        let Some((i, p)) = (0..b.len().saturating_sub(1)).find_map(|i| last_exit(&mut b[i], false).map(|p| (i, p))) else { continue };
+        let to = |v: &[A], l: usize| super::tree::count(v, &A::Goto(l)) > 0;
+        if to(&b[i + 1..], *q) || to(c, p) || !s.here() { continue; }
+        let rest = b.split_off(i + 1);
+        last_exit(&mut b[i], true);
+        if let Some(A::Block(usize::MAX, ..)) = b.last() { if let Some(A::Block(_, c, _)) = b.pop() { b.extend(c); } }
+        *a = A::Block(p, vec![A::Block(*q, std::mem::take(b), std::mem::take(c))], rest);
+    }
+}
+/// The label at the end of a statement that only leads to what follows it, if
+/// that is the only way there.  With `take` its block is left out.
+fn last_exit(a: &mut A, take: bool) -> Option<usize> {
+    match a {
+        A::Block(p, b, c) if c.is_empty() && !super::tree::falls(b) => {
+            let p = *p;
+            if take { let b = std::mem::take(b); *a = if b.len() == 1 { b.into_iter().next().unwrap() } else { A::Block(usize::MAX, b, vec![]) }; }
+            Some(p)
+        }
+        A::Enable(_, b) | A::Scope(_, b) => {
+            let k = last_exit(b.last_mut()?, take)?;
+            if take { if let Some(A::Block(usize::MAX, ..)) = b.last() { if let Some(A::Block(_, c, _)) = b.pop() { b.extend(c); } } }
+            Some(k)
+        }
+        _ => None,
+    }
+}
+
 /// `p ← z.NEW[T[3]]; p.length ← 3`: only the first.
 fn length(v: &mut Vec<A>, s: &mut Sites) {
     let mut i = 0;
@@ -598,6 +738,60 @@ fn temps(v: &mut Vec<A>, n: &BTreeMap<u32, u32>, s: &mut Sites) {
         v[i + 1] = new;
         v.remove(i);
     }
+}
+
+/// An INLINE's argument stored first in its own variable.
+fn args(v: &mut Vec<A>, given: &[Argument], s: &mut Sites) {
+    let mut i = 0;
+    while i < v.len() {
+        each_list(&mut v[i], &mut |v| args(v, given, s));
+        let at = match &v[i] { A::S(pc, _) | A::Ret(pc, _) => Some(*pc), A::If(..) | A::Select(..) => None, _ => { i += 1; continue } };
+        for (pc, k, j, d) in given.iter().rev() {
+            if at.is_some_and(|a| a != *pc) { continue; }
+            let mut hit = None;
+            let new = {
+                let mut f = |e: &X| take(e, *k, *j, d, &mut hit);
+                match &v[i] {
+                    A::S(pc, s) => A::S(*pc, s.map(&mut f)),
+                    A::Ret(pc, r) => A::Ret(*pc, r.iter().map(f).collect()),
+                    A::If(c, a, b) => A::If(f(c), a.clone(), b.clone()),
+                    A::Select(c, arms, o) => A::Select(f(c), arms.clone(), o.clone()),
+                    a => a.clone(),
+                }
+            };
+            let Some(y) = hit else { continue };
+            if !s.here() { continue; }
+            v[i] = new;
+            v.insert(i, A::S(*pc, S::Set(d.clone(), y)));
+            i += 1;
+        }
+        i += 1;
+    }
+}
+/// Constant arguments of INLINE procedures, as something that is constant only later.
+fn late(e: &X, s: &mut Sites) -> X {
+    let e = x(e.map(&mut |k| late(k, s)));
+    let E::Call(c) = &*e else { return e };
+    if !matches!(c.to, Callee::Inline(_)) || !c.args.iter().any(|a| matches!(&**a, E::K(_))) { return e; }
+    let mut c = (**c).clone();
+    for a in c.args.iter_mut() {
+        if !matches!(&**a, E::K(1..)) || !s.here() { continue; }
+        *a = x(E::Call(std::rc::Rc::new(super::ir::Call { to: Callee::Sys(super::place::SYS_LATE), args: vec![a.clone()], n: 1, catch: None, pc: c.pc })));
+    }
+    x(E::Call(std::rc::Rc::new(c)))
+}
+/// `e` with `d` for the argument `j` of the first call of INLINE procedure `k`,
+/// which `hit` gets.
+fn take(e: &X, k: u32, j: usize, d: &X, hit: &mut Option<X>) -> X {
+    if hit.is_some() { return e.clone(); }
+    if let E::Call(c) = &**e {
+        if c.to == Callee::Inline(k) && c.args.get(j).is_some_and(|a| a != d && a.words() == d.words()) {
+            let mut c = (**c).clone();
+            *hit = Some(std::mem::replace(&mut c.args[j], d.clone()));
+            return x(E::Call(std::rc::Rc::new(c)));
+        }
+    }
+    x(e.map(&mut |q| take(q, k, j, d, hit)))
 }
 
 /// `IF c THEN RETURN[a]; RETURN[b]` as `RETURN[IF c THEN a ELSE b]`.
@@ -657,11 +851,47 @@ fn selects(v: &mut Vec<A>, s: &mut Sites) {
     for a in v.iter_mut() {
         each_list(a, &mut |v| selects(v, s));
         let A::If(c, p, q) = a else { continue };
-        let Some((on, ks)) = super::tree::tests(c) else { continue };
+        let Some((on, ks)) = picked(c) else { continue };
         if !s.here() { continue; }
         let (mut arms, mut other) = (vec![(ks, std::mem::take(p))], std::mem::take(q));
         if let [A::Select(o, more, d)] = &mut other[..] { if *o == on { arms.append(more); other = std::mem::take(d); } }
         *a = A::Select(on, arms, other);
+    }
+}
+
+/// The value a condition tests, and how, also where that is of two words.
+fn picked(c: &X) -> Option<(X, Vec<X>)> {
+    super::tree::tests(c).or_else(|| match &**c {
+        E::Bin { op, w: 2, a, b, .. } if op.is_rel() && *op != Op::Ne && !a.acts() && !b.acts() => Some((a.clone(), vec![super::tree::with_value(c, &x(E::K(0)))])),
+        _ => None,
+    })
+}
+/// The same for `IF v = a THEN p ELSE q`, a value.
+fn select_value(e: &X, s: &mut Sites) -> X {
+    let e = x(e.map(&mut |k| select_value(k, s)));
+    let E::Cond { c, a, b, n } = &*e else { return e };
+    let Some((on, ks)) = picked(c) else { return e };
+    if !s.here() { return e; }
+    x(E::Case { on: Some(on), arms: vec![(ks, a.clone())], other: b.clone(), n: *n })
+}
+
+/// A RETURN in the only arm of a SELECT that comes to one, after the SELECT,
+/// and what followed the SELECT in the ENDCASE.
+fn last(v: &mut Vec<A>, s: &mut Sites) {
+    for a in v.iter_mut() { each_list(a, &mut |v| last(v, s)); }
+    use super::tree::falls;
+    for i in 0..v.len() {
+        let A::Select(_, arms, other) = &v[i] else { continue };
+        let returns: Vec<usize> = arms.iter().enumerate().filter(|(_, a)| matches!(a.1.last(), Some(A::Ret(..)))).map(|(k, _)| k).collect();
+        let [k] = returns[..] else { continue };
+        if !arms.iter().enumerate().all(|(j, a)| j == k || !falls(&a.1)) { continue; }
+        if !(other.is_empty() && i + 1 < v.len() && !falls(v) || !other.is_empty() && !falls(other) && i + 1 == v.len()) || matches!(v.last(), Some(A::Ret(..))) || matches!(other.last(), Some(A::Ret(..))) || !s.here() { continue; }
+        let after = v.split_off(i + 1);
+        let A::Select(_, arms, other) = &mut v[i] else { unreachable!() };
+        other.extend(after);
+        let r = arms[k].1.pop().unwrap();
+        v.push(r);
+        return;
     }
 }
 
@@ -753,7 +983,7 @@ fn turned(e: &X, sums: bool, s: &mut Sites) -> X {
 /// How far two listings are apart: lines to take out and put in, at most `max`.
 pub fn apart(a: &[String], b: &[String], max: usize) -> usize {
     let mut n: HashMap<&str, u32> = HashMap::new();
-    let mut num = |l: &'_ [String]| -> Vec<u32> { l.iter().map(|_| 0).collect::<Vec<u32>>() };
+    let num = |l: &'_ [String]| -> Vec<u32> { l.iter().map(|_| 0).collect::<Vec<u32>>() };
     let (mut p, mut q) = (num(a), num(b));
     for (i, s) in a.iter().enumerate() { let k = n.len() as u32; p[i] = *n.entry(s).or_insert(k); }
     for (i, s) in b.iter().enumerate() { let k = n.len() as u32; q[i] = *n.entry(s).or_insert(k); }
@@ -900,35 +1130,96 @@ pub fn module(u: &Unit, original: &[u8], compile: &dyn Fn(Vec<u8>) -> Result<Vec
         }
         if !found { u.left.borrow_mut().insert(e, why); }
     }
+    // where variables are depends on what procedures inside say, too
+    let top: HashMap<u32, u32> = tops(u);
     let count = |e: &u32| u.places.borrow().get(e).copied().unwrap_or(0);
-    for kind in ALL {
-        // how many places each procedure has for it
-        let mut places: HashMap<u32, u16> = HashMap::new();
-        for at in 0..=PLACES {
-            // (one value is better to read than its parts)
-            let better = at == 0 && matches!(kind, Built | Filled);
-            let todo: Vec<u32> = now.iter().filter(|k| (*k.1 > 0 || better) && *k.1 < usize::MAX && (at == 0 || places.get(k.0).is_some_and(|&n| n > 1 && n >= at)) && !ways.get(k.0).is_some_and(|w| w.contains(&(kind, 0)))).map(|k| *k.0).collect();
-            if todo.is_empty() { break; }
-            // those that no longer compile are looked for by halves
-            let mut parts = vec![(todo, 0)];
-            while let Some((part, depth)) = parts.pop() {
+    let search = |kinds: &[Kind], only: Option<&BTreeSet<u32>>, ways: &mut HashMap<u32, Way>, now: &mut BTreeMap<u32, usize>, best: &mut Output| {
+        for &kind in kinds {
+            // how many places each procedure has for it
+            let mut places: HashMap<u32, u16> = HashMap::new();
+            for at in 0..=PLACES {
+                // (one value is better to read than its parts)
+                let better = at == 0 && matches!(kind, Built | Filled);
+                let far = families(&top, now);
+                let todo: Vec<u32> = now.iter().filter(|k| only.is_none_or(|o| o.contains(k.0)) && (*k.1 > 0 || better || far.get(&top[k.0]).is_some_and(|n| *n > 0)) && *k.1 < usize::MAX && (at == 0 || places.get(k.0).is_some_and(|&n| n > 1 && n >= at)) && !ways.get(k.0).is_some_and(|w| w.contains(&(kind, 0)))).map(|k| *k.0).collect();
+                if todo.is_empty() { break; }
+                // those that no longer compile are looked for by halves
+                let mut parts = vec![(todo, 0)];
+                while let Some((part, depth)) = parts.pop() {
+                    let mut trial = ways.clone();
+                    for e in &part { trial.entry(*e).or_default().push((kind, at)); }
+                    let o = with(&trial);
+                    if at == 0 { for e in &part { places.insert(*e, count(e)); } }
+                    if o.text == best.text { continue; }
+                    let Some(new) = look(&o) else {
+                        if part.len() > 1 && depth < 3 { let (a, b) = part.split_at(part.len() / 2); parts.push((a.to_vec(), depth + 1)); parts.push((b.to_vec(), depth + 1)); }
+                        continue;
+                    };
+                    let after = families(&top, &new);
+                    let good: Vec<u32> = part.iter().copied().filter(|e| { let n = new.get(e).copied().unwrap_or(usize::MAX); n < now[e] || n == now[e] && after.get(&top[e]) < far.get(&top[e]) && places.get(e).is_some_and(|&n| n > 0) || better && n == now[e] && places.get(e).is_some_and(|&n| n > 0) }).collect();
+                    if good.is_empty() { continue; }
+                    if std::env::var_os("DECOMP_WAYS").is_some() { for e in &good { eprintln!("WAY {} {e} {kind:?} {at} {} {}", u.name, now[e], new[e]); } }
+                    let was = ways.clone();
+                    for e in &good { ways.entry(*e).or_default().push((kind, at)); }
+                    if good.len() == part.len() { *best = o; *now = new; continue; }
+                    let o = with(ways);
+                    match look(&o) { Some(n) => { *now = n; *best = o; } None => *ways = was }
+                }
+            }
+        }
+    };
+    search(&ALL, None, &mut ways, &mut now, &mut best);
+    // from the start again, with copies of what several paths share first
+    let mut before: HashMap<u32, Way> = HashMap::new();
+    let again: BTreeSet<u32> = now.iter().filter(|n| *n.1 > 0 && *n.1 < usize::MAX).map(|n| *n.0).collect();
+    if !again.is_empty() {
+        let mut other = ways.clone();
+        for e in &again { other.remove(e); }
+        let o = with(&other);
+        if let Some(mut then) = look(&o) {
+            let mut o = o;
+            search(&COPIES, Some(&again), &mut other, &mut then, &mut o);
+            let some: BTreeSet<u32> = again.iter().copied().filter(|e| other.contains_key(e)).collect();
+            if !some.is_empty() {
+                search(&ALL, Some(&some), &mut other, &mut then, &mut o);
                 let mut trial = ways.clone();
-                for e in &part { trial.entry(*e).or_default().push((kind, at)); }
-                let o = with(&trial);
-                if at == 0 { for e in &part { places.insert(*e, count(e)); } }
-                if o.text == best.text { continue; }
-                let Some(new) = look(&o) else {
-                    if part.len() > 1 && depth < 3 { let (a, b) = part.split_at(part.len() / 2); parts.push((a.to_vec(), depth + 1)); parts.push((b.to_vec(), depth + 1)); }
-                    continue;
-                };
-                let good: Vec<u32> = part.iter().copied().filter(|e| { let n = new.get(e).copied().unwrap_or(usize::MAX); n < now[e] || better && n == now[e] && places.get(e).is_some_and(|&n| n > 0) }).collect();
-                if good.is_empty() { continue; }
-                if std::env::var_os("DECOMP_WAYS").is_some() { for e in &good { eprintln!("WAY {} {e} {kind:?} {at} {} {}", u.name, now[e], new[e]); } }
-                let was = ways.clone();
-                for e in &good { ways.entry(*e).or_default().push((kind, at)); }
-                if good.len() == part.len() { best = o; now = new; continue; }
-                let o = with(&ways);
-                match look(&o) { Some(n) => { now = n; best = o; } None => ways = was }
+                let good: Vec<u32> = some.into_iter().filter(|e| then[e] < now[e]).collect();
+                for e in &good { before.insert(*e, ways.get(e).cloned().unwrap_or_default()); trial.insert(*e, other[e].clone()); }
+                if std::env::var_os("DECOMP_WAYS").is_some() { for e in &good { eprintln!("AGAIN {} {e} {} {} {:?}", u.name, now[e], then[e], other[e]); } }
+                if !good.is_empty() { let o = with(&trial); if let Some(n) = look(&o) { (now, best, ways) = (n, o, trial); } }
+            }
+        }
+    }
+    // and now where they didn't help before
+    search(&COPIES, None, &mut ways, &mut now, &mut best);
+    // what is said twice in all places may be needed in only some of them
+    for kind in [Both, Copied, Primed, Tails, Rest, Parted, Statements, Swapped, Turned, OtherArm, Inside, Selects, Across, Apart, Built, Filled, Loose, Named] {
+        // (of two that are as good the one that says less)
+        let less = !matches!(kind, Both | Copied | Primed | Tails | Rest | Parted | Statements);
+        let mut done: BTreeSet<u32> = BTreeSet::new();
+        for k in 0..PLACES {
+            let mut trial = ways.clone();
+            let mut part = vec![];
+            for (e, w) in trial.iter_mut() {
+                if done.contains(e) || !now.get(e).is_some_and(|n| *n < usize::MAX && (*n > 0 || !less)) { continue; }
+                if let Some(x) = w.iter_mut().find(|x| x.0 == kind && (x.1 == 0 || x.1 & BUT != 0)) { x.1 |= BUT | COUNT | 1 << k; part.push(*e); }
+            }
+            if part.is_empty() { break; }
+            let o = with(&trial);
+            part.retain(|e| if count(e) <= k { done.insert(*e); false } else { true });
+            for (_, w) in trial.iter_mut() { for x in w { x.1 &= !COUNT; } }
+            if part.is_empty() { break; }
+            let Some(new) = look(&o) else { continue };
+            if std::env::var_os("DECOMP_WAYS").is_some() { for e in &part { eprintln!("TRY {} {e} {kind:?} {k} {} {:?}", u.name, now[e], new.get(e)); } }
+            part.retain(|e| new.get(e).is_some_and(|n| *n < now[e] || !less && *n == now[e]));
+            if part.is_empty() { continue; }
+            let mut next = ways.clone();
+            for e in &part { next.insert(*e, trial[e].clone()); }
+            let o = with(&next);
+            if let Some(n) = look(&o) {
+                if n.iter().any(|(e, d)| now.get(e).is_some_and(|w| d > w)) { continue; }
+                if std::env::var_os("DECOMP_WAYS").is_some() { for e in &part { eprintln!("BUT {} {e} {kind:?} {k} {} {}", u.name, now[e], n[e]); } }
+                (now, best, ways) = (n, o, next);
             }
         }
     }
@@ -942,7 +1233,7 @@ pub fn module(u: &Unit, original: &[u8], compile: &dyn Fn(Vec<u8>) -> Result<Vec
             if o.text == best.text { return false; }
             tries.set(tries.get().saturating_sub(1));
             let Some((m, d)) = look(&o) else { return false };
-            if m >= *off || now.iter().any(|(e, was)| *was < usize::MAX && d.get(e).is_none_or(|d| d > was)) { return false; }
+            if m >= *off || now.iter().any(|(e, was)| *was < usize::MAX && d.get(e).is_none_or(|d| d > was && (*was == 0 || *d == usize::MAX))) { return false; }
             if std::env::var_os("DECOMP_WAYS").is_some() { eprintln!("PLACED {} {what} {off} {m}", u.name); }
             (*off, *best, *ways) = (m, o, trial);
             for (e, d) in d { if now.get(&e).is_some_and(|n| *n < usize::MAX) { now.insert(e, d); } }
@@ -953,7 +1244,11 @@ pub fn module(u: &Unit, original: &[u8], compile: &dyn Fn(Vec<u8>) -> Result<Vec
             let mut trial = ways.clone();
             for e in now.keys() { trial.entry(*e).or_default().push((kind, 0)); }
             let o = with(&trial);
-            let places: Vec<(u32, u16)> = now.iter().filter(|k| *k.1 == 0 || kind == Dotted).map(|k| (*k.0, count(k.0))).filter(|k| k.1 > 0).collect();
+            let mut places: Vec<(u32, u16)> = now.iter().filter(|k| *k.1 < usize::MAX).map(|k| (*k.0, count(k.0))).filter(|k| k.1 > 0).collect();
+            // those that say most of what is in the wrong place come first
+            if let Some(n) = compile(source_bytes(&best.text)).ok().and_then(|b| side(&b)).map(|s| concerned(&theirs, &s)) {
+                places.sort_by_key(|p| std::cmp::Reverse(n.get(&p.0).copied().unwrap_or(0)));
+            }
             // in all of them if they are many, or else in one after the other
             if places.len() > 8 && fine(o, trial, &mut off, &mut best, &mut ways, &mut now, format!("all {kind:?}")) { continue; }
             for (e, n) in places {
@@ -965,6 +1260,16 @@ pub fn module(u: &Unit, original: &[u8], compile: &dyn Fn(Vec<u8>) -> Result<Vec
                     if fine(o, trial, &mut off, &mut best, &mut ways, &mut now, format!("{e} {kind:?} {at}")) && at == 0 { break; }
                 }
             }
+        }
+        // closer by itself can be further for the others
+        for (e, w) in before {
+            if off == 0 || now.get(&e) == Some(&0) { continue; }
+            let mut trial = ways.clone();
+            trial.insert(e, w);
+            let o = with(&trial);
+            let d = now.insert(e, usize::MAX - 1);
+            if fine(o, trial, &mut off, &mut best, &mut ways, &mut now, format!("{e} as before")) { continue; }
+            if let Some(d) = d { now.insert(e, d); }
         }
         // some of what was done before may not be needed
         let mut tries = TRIES;

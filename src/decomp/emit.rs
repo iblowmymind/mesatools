@@ -59,6 +59,26 @@ pub struct Kept {
     inlines: Option<(Vec<super::inl::Inline>, Vec<super::inl::Cast>)>,
     /// By entry index and all that the text depends on.
     procs: HashMap<String, Rc<One>>,
+    /// Procedures without catch phrases before their statements are made.
+    lifted: HashMap<(u32, bool), Rc<Lifted>>,
+    /// What each procedure does (`Output::texts`).
+    flats: HashMap<(u32, bool), String>,
+    others: Rc<std::cell::RefCell<super::sym::Others>>,
+}
+/// A procedure's blocks, which are the same however it is written, and what
+/// making them left behind.
+struct Lifted {
+    p: Proc,
+    levels: Vec<Strings>,
+    tmps: Vec<(u32, super::place::Tmp)>,
+    next_tmp: u32,
+    chained: Vec<usize>,
+    rows: Vec<(usize, super::rows::Row)>,
+    nested: Vec<((u32, u32), u32)>,
+    frame: Vec<Vec<Field>>,
+    shape: Option<(u32, u32)>,
+    shared: Option<BTreeSet<u32>>,
+    gstrings: Strings,
 }
 struct One {
     value: Rc<dyn std::any::Any>,
@@ -85,6 +105,7 @@ pub fn module(u: &Unit) -> Output {
     let st = match &u.syms { Some(s) => s, None => { own = super::nosym::table(u); &own } };
     let mut s = Sym::new(st);
     s.search = u.search.clone();
+    s.others = u.kept.borrow().others.clone();
     let mut cx = Cx::new(u, u.syms.as_ref().map(|_| &s));
     if u.syms.is_some() {
         let known = u.kept.borrow().inlines.clone();
@@ -173,14 +194,47 @@ fn far_strings(p: &mut Proc, outer: &[Strings]) {
 }
 
 impl<'c, 'a> M<'c, 'a> {
+    fn keep_lifted(&self, e: u32, p: &Proc, levels: &[Strings], first: u32, before: usize) {
+        let cx = self.cx;
+        let mine = |pc: &usize| p.start <= *pc && *pc <= p.end;
+        let l = Lifted {
+            p: p.clone(),
+            levels: levels.to_vec(),
+            tmps: cx.tmps.borrow().iter().filter(|t| *t.0 >= first).map(|(i, t)| (*i, t.clone())).collect(),
+            next_tmp: cx.next_tmp.get(),
+            chained: cx.chained.borrow().iter().copied().filter(mine).collect(),
+            rows: cx.rows.borrow().iter().filter(|r| mine(r.0)).map(|(k, r)| (*k, r.clone())).collect(),
+            nested: cx.nested.borrow().iter().map(|(k, e)| (*k, *e)).collect(),
+            frame: cx.frame.borrow().clone(),
+            shape: cx.shapes.borrow().get(&e).copied(),
+            shared: super::ir::all_shared(),
+            gstrings: self.gstrings.borrow()[before..].to_vec(),
+        };
+        self.u.kept.borrow_mut().lifted.insert((e, cx.apart.get()), Rc::new(l));
+    }
+    fn relift(&self, k: &Lifted) {
+        let cx = self.cx;
+        cx.tmps.borrow_mut().extend(k.tmps.iter().cloned());
+        cx.next_tmp.set(cx.next_tmp.get().max(k.next_tmp));
+        cx.chained.borrow_mut().extend(k.chained.iter().copied());
+        cx.rows.borrow_mut().extend(k.rows.iter().cloned());
+        cx.nested.borrow_mut().extend(k.nested.iter().copied());
+        cx.frame.replace(k.frame.clone());
+        if let (Kind::Proc(e), Some(s)) = (k.p.kind, k.shape) { cx.shapes.borrow_mut().insert(e, s); }
+        super::ir::set_shared(k.shared.clone());
+        self.gstrings.borrow_mut().extend(k.gstrings.iter().copied());
+    }
     /// Lift a body and the catch phrases in it, inner ones first.  Returns
     /// its statements; jumps out of catch phrases to the levels around it
     /// are left as Leave with one level less.
     fn body(&self, kind: Kind, start: usize, b: u32, depth: u32, outer: &[Strings]) -> Result<(Vec<A>, Proc)> {
         if depth > 8 { bail!("catch phrases nested too deep") }
         if let Kind::Proc(e) = kind { *self.cx.way.borrow_mut() = self.u.ways.borrow().get(&e).cloned().unwrap_or_default(); self.cx.asked.borrow_mut().clear(); self.cx.entry.set(e); }
-        let mut p = Lifter::lift(self.cx, kind, start, b, &[])?;
-        let levels = self.literals(&mut p, outer);
+        let known = match kind { Kind::Proc(e) if self.cx.sym.is_some() => self.u.kept.borrow().lifted.get(&(e, self.cx.apart.get())).cloned(), _ => None };
+        if let Some(k) = &known { self.relift(k); }
+        let (first, before) = (self.cx.next_tmp.get(), self.gstrings.borrow().len());
+        let mut p = match &known { Some(k) => k.p.clone(), None => Lifter::lift(self.cx, kind, start, b, &[])? };
+        let levels = match &known { Some(k) => k.levels.clone(), None => self.literals(&mut p, outer) };
         // its catch phrases
         let mut ks: BTreeSet<u32> = BTreeSet::new();
         let find = |p: &Proc, ks: &mut BTreeSet<u32>| {
@@ -232,10 +286,14 @@ impl<'c, 'a> M<'c, 'a> {
                 p.b[i].x = xs.into_iter().collect();
             }
         }
-        super::opt::run(self.cx, &mut p)?;
-        super::opt::reduce(&mut p);
-        super::inl::calls(self.cx, &mut p);
-        far_strings(&mut p, outer);
+        if known.is_none() {
+            super::opt::run(self.cx, &mut p)?;
+            super::opt::reduce(&mut p);
+            super::inl::calls(self.cx, &mut p);
+            far_strings(&mut p, outer);
+            if let (Kind::Proc(e), true, true) = (kind, ks.is_empty(), self.cx.sym.is_some()) { self.keep_lifted(e, &p, &levels, first, before); }
+        }
+        let copies = if let Kind::Proc(_) = kind { super::copies::copies(&self.cx.way.borrow(), &mut p.b) } else { None };
         if let Kind::Catch(k) = kind { self.caught.borrow_mut().insert(k, p.clone()); }
         let extra = Extra { catches: phrases, enables: en.iter().map(|e| (e.catch, e.lo, e.hi)).collect(), results: lift::result_vars(self.s, b).into_iter().map(|f| f.sei).collect(), spill: Default::default(), way: self.cx.way.borrow().clone() };
         let mut t = tree::build(&p.b, &extra);
@@ -248,8 +306,8 @@ impl<'c, 'a> M<'c, 'a> {
         tree::chains(self.cx, &mut t);
         if let (Kind::Proc(e), false) = (kind, extra.way.is_empty()) {
             let mut n = 0;
-            t = super::ways::apply(&extra.way, t, &extra.results, &self.r, &mut n);
-            self.u.places.borrow_mut().insert(e, n);
+            t = super::ways::apply(&extra.way, t, &extra.results, &self.r, &p.given, &mut n);
+            self.u.places.borrow_mut().insert(e, copies.unwrap_or(n));
         }
         tree::by_strings(&mut t, &|c| levels[0].iter().find(|s| s.1 <= c && c < s.1 + s.2).map_or((0, c), |s| (s.1, c)), &mut vec![]);
         tree::pair_locks(&mut t);
@@ -296,6 +354,8 @@ impl<'c, 'a> M<'c, 'a> {
             let catch = matches!(kind, Kind::Catch(_));
             let deep = |a: &A| match a {
                 A::Loop(h, _, b) => !uses(&tree::hollow(a)) && p.b.get(*h).is_some_and(|q| q.pc < lo || q.pc >= hi || q.pc == lo && matches!(b.first(), Some(A::S(_, S::Set(d, _))) if matches!(&**d, E::Loc { v, .. } if ids.contains(v)))),
+                // (a condition with a call in the block's code is in the block)
+                A::If(c, ..) if block != 0 && c.any(&mut |e| matches!(e, E::Call(c) if c.pc as usize > lo && (c.pc as usize) < hi)) => false,
                 A::If(..) | A::Select(..) => !uses(&tree::hollow(a)),
                 // (larger blocks come first)
                 A::Scope(..) => true,
@@ -363,7 +423,24 @@ impl<'c, 'a> M<'c, 'a> {
                 }
             }
         }
+        // the same in the global frame
+        let mut rooms: Vec<(u32, u32)> = vec![];
+        for b in p.b.iter_mut() {
+            b.s.retain(|(_, s)| match s {
+                S::Set(d, v) => match (&**d, &**v) { (E::Glo { wd, n: 2 }, E::KK(k)) if k & 0xFFFF == 0 && *k != 0 && !self.cx.globals.iter().any(|g| g.bit < (wd + 2) * 16 && wd * 16 < g.bit + g.bits.max(1)) => { rooms.push((*wd, k >> 16)); false } _ => true },
+                _ => true,
+            });
+        }
+        if !rooms.is_empty() {
+            for (_, s) in p.b.iter_mut().flat_map(|b| b.s.iter_mut()) {
+                let S::Set(d, v) = s else { continue };
+                let (l, q) = if let E::Lp(q) = &**v { (true, q) } else { (false, &*v) };
+                let E::GA { wd, long } = &**q else { continue };
+                if let Some(r) = rooms.iter().find(|r| r.0 == *wd) { let e = x(E::Room(r.1)); *s = S::Set(d.clone(), if l || *long { x(E::Lp(e)) } else { e }); }
+            }
+        }
         // a nested procedure's value: its descriptor in the frame
+        super::opt::places(p);
         let mut descs: HashMap<u32, Option<X>> = HashMap::new();
         for b in p.b.iter() { for (_, s) in &b.s { if let S::Set(d, v) = s { if let E::Loc { lvl: 0, wd, n: 2, v: 0 } = &**d { let e = descs.entry(*wd).or_insert_with(|| matches!(&**v, E::PDesc(_)).then(|| v.clone())); if e.as_ref() != Some(v) { *e = None; } } } } }
         descs.retain(|_, v| v.is_some());
@@ -400,11 +477,27 @@ impl<'c, 'a> M<'c, 'a> {
         levels.extend(outer.iter().cloned());
         let g = self.gstrings.borrow();
         if g.is_empty() && levels.iter().all(|l| l.is_empty()) { return levels; }
-        let find = |l: &Strings, wd: u32| l.iter().find(|s| s.0 <= wd && wd < s.0 + s.2).map(|s| s.1 + wd - s.0);
+        // the string there, and which word of it
+        let find = |l: &Strings, wd: u32| l.iter().find(|s| s.0 <= wd && wd < s.0 + s.2).map(|s| {
+            let (mut k, at) = (s.1, s.1 + wd - s.0);
+            while let Some(t) = u.string(k as usize) { let n = 2 + (t.len() as u32).div_ceil(2); if at < k + n { return (k, at - k); } k += n; }
+            (at, 0)
+        });
         fn go(e: &X, f: &dyn Fn(&E) -> Option<E>) -> X { if let Some(r) = f(e) { return x(r); } if !e.any(&mut |k| f(k).is_some()) { return e.clone(); } x(e.map(&mut |k| go(k, f))) }
+        // `string.text`, and `string.length` where the string is a constant
+        let near = |(wd, k): (u32, u32), local: bool, long: bool| {
+            let s = E::Str { wd, local };
+            let s = if long { E::Lp(x(s)) } else { s };
+            if k == 0 { s } else { E::Bin { op: Op::Add, num: Num::Any, w: if long { 2 } else { 1 }, a: x(s), b: x(E::K(k as u16)) } }
+        };
+        let own = |lvl: u32, wd: u32| levels.get(lvl as usize).and_then(|l| find(l, wd));
+        let word = |(wd, off): (u32, u32), local: bool| E::Mem { p: x(E::Str { wd, local }), off, n: 1 };
         let f = |e: &E| -> Option<E> { match e {
-            E::LA { lvl, wd, v: 0 } => levels.get(*lvl as usize).and_then(|l| find(l, *wd)).map(|wd| E::Str { wd, local: true }),
-            E::GA { wd, long } => find(&g, *wd).map(|wd| { let s = E::Str { wd, local: false }; if *long { E::Lp(x(s)) } else { s } }),
+            E::Lp(q) => if let E::LA { lvl, wd, v: 0 } = &**q { own(*lvl, *wd).map(|k| near(k, true, true)) } else { None },
+            E::LA { lvl, wd, v: 0 } => own(*lvl, *wd).map(|k| near(k, true, false)),
+            E::GA { wd, long } => find(&g, *wd).map(|k| near(k, false, *long)),
+            E::Loc { lvl, wd, n: 1, v: 0 } => own(*lvl, *wd).filter(|k| k.1 == 0).map(|k| word(k, true)),
+            E::Glo { wd, n: 1 } => find(&g, *wd).filter(|k| k.1 == 0).map(|k| word(k, false)),
             _ => None,
         } };
         for b in p.b.iter_mut() {
@@ -416,11 +509,16 @@ impl<'c, 'a> M<'c, 'a> {
 
     /// Keep what a procedure does, for comparing it with another compilation.
     fn flat(&mut self, e: u32, p: &Proc) {
+        // (the same however it is written)
+        let k = (e, self.cx.apart.get());
+        let known = self.u.kept.borrow().flats.get(&k).cloned();
+        if let Some(t) = known { self.r.catches.replace(HashMap::new()); self.texts.insert(e, t); return; }
         self.r.catches.replace(HashMap::new());
         let ops = self.cx.ops.borrow().clone();
         let mut t = self.r.flat(p);
         for c in self.caught.borrow().values() { t += "catch\n"; t += &self.r.flat(c); }
         self.cx.ops.replace(ops);
+        if self.cx.sym.is_some() { self.u.kept.borrow_mut().flats.insert(k, t.clone()); }
         self.texts.insert(e, t);
     }
     /// Variables of blocks that have procedures inside them.
@@ -593,12 +691,19 @@ impl<'c, 'a> M<'c, 'a> {
             let x = self.r.expr(&mem(l, 0, 1), super::render::T_LOCK);
             if v != 0 { self.locks = Some((x, s.id(v), s.type_text(s.st.id_type(v)))); } else if x != "LOCK" && !x.contains("LOOPHOLE") { self.locks = Some((x, String::new(), String::new())); }
         }
-        let (decls, rest) = self.r.with_inits(&locals, &t);
+        // (the first values are in an ENABLE of the whole procedure)
+        let within = match &t[..] { [A::Enable(k, b), r @ ..] if matches!(r, [] | [A::Ret(..)]) && !self.r.names_any(&locals, &self.r.enable_text(*k, ind)) => Some((*k, [super::render::without_phrase(b), r].concat())), _ => None };
+        let (decls, rest) = match &within { Some((_, b)) => self.r.with_inits(&locals, b), None => self.r.with_inits(&locals, &t) };
         out.extend(decls.into_iter().map(|d| format!("{pad}{d};")));
         out.extend(s.group(tmps(&outside(&t)).keys().filter(|id| !self.r.loop_tmps.borrow().contains(id)).map(|&id| (self.r.tmp(id), self.r.tmp_decl(id))).collect()).into_iter().map(|d| format!("{pad}{d};")));
         out.extend(nested);
-        let mut enable = None;
+        let mut enable = within.map(|w| w.0);
         let rest: Vec<A> = match &rest[..] { [A::Enable(k, b)] => { enable = Some(*k); b.to_vec() } [A::Enable(k, b), r @ A::Ret(..)] => { enable = Some(*k); let mut b = b.clone(); b.push(r.clone()); b } r => r.to_vec() };
+        // (the RETURN at the end is asked for as the others are)
+        let named = { let r = self.r.results.borrow(); !r.is_empty() && r.iter().all(|f| !f.name.is_empty()) };
+        let mut rest = rest;
+        let end = 0xffffff;
+        if named && tree::falls(&rest) && self.cx.asks(super::ways::Kind::Named, &x(E::KK(end))) { rest.push(A::Ret(end as usize, vec![])); }
         // whether any of the variables declared so far are in `text`
         let uses = |out: &[String], text: &str| {
             let words: HashSet<&str> = text.split(|c: char| !c.is_alphanumeric()).collect();

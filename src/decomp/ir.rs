@@ -152,12 +152,24 @@ pub struct Block {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Way { #[default] Unknown, Falls, Leaves }
 
+/// How often each temporary is used or set.
+pub type Counts = std::collections::HashMap<u32, u32, std::hash::BuildHasherDefault<IdHash>>;
+/// Temporaries are numbered one after the other: that spreads well enough.
+#[derive(Default)]
+pub struct IdHash(u64);
+impl std::hash::Hasher for IdHash {
+    fn finish(&self) -> u64 { self.0 }
+    fn write(&mut self, b: &[u8]) { for &k in b { self.0 = (self.0 ^ k as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15); } }
+    fn write_u32(&mut self, n: u32) { self.0 = (n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15); }
+}
+
 thread_local! {
     /// Frame words that others can reach while the procedure at hand runs
     /// (None: any).
     static SHARED: std::cell::RefCell<Option<std::collections::BTreeSet<u32>>> = const { std::cell::RefCell::new(None) };
 }
 pub fn set_shared(v: Option<std::collections::BTreeSet<u32>>) { SHARED.with(|s| *s.borrow_mut() = v); }
+pub fn all_shared() -> Option<std::collections::BTreeSet<u32>> { SHARED.with(|s| s.borrow().clone()) }
 pub fn shared(wd: u32, n: u32) -> bool { SHARED.with(|s| s.borrow().as_ref().is_none_or(|t| t.range(wd..wd + n.max(1)).next().is_some())) }
 
 /// An instruction that only computes.

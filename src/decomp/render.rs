@@ -219,8 +219,21 @@ impl<'c, 'a> Ren<'c, 'a> {
         // a short address, or a small number, lengthened first
         let short = matches!(x.addr, Some((_, false))) && !x.s.starts_with("LONG[") || x.ty == 0 && !x.s.is_empty() && x.s.bytes().all(|c| c.is_ascii_digit() || b" +*".contains(&c)) && !x.s.contains("65536");
         let x = if short && self.s.words(want) == 2 { V { s: format!("LONG[{}]", x.s), p: PRIM, ..x } } else { x };
+        if x.addr.is_none() && self.s.words(want) == 1 && self.ranged(want) && self.checked(&x.s) {
+            if !self.s.is_num(want) { return fit(format!("VAL[{}]", x.s), PRIM, want); }
+            if x.ty != 0 && self.s.is_num(x.ty) { return V { ty: want, fits: true, ..x }; }
+        }
         if self.transient(want) { return fit(format!("LOOPHOLE[{}]", x.s), PRIM, want); }
         fit(format!("LOOPHOLE[{}, {}]", x.s, self.s.type_text(want)), PRIM, want)
+    }
+    /// Whether a value of type `t` is one of a range.
+    fn ranged(&self, t: Ty) -> bool { self.s.is_num(t) || self.s.is_char(t) || matches!(self.s.tag(self.s.range_root(t)), tc::ENUMERATED) }
+    /// Whether to write `x`, of another type than what is wanted, so that the
+    /// compiler checks its range: only where some value's range is checked.
+    fn checked(&self, x: &str) -> bool {
+        if !self.cx.u.checks.get() { return false; }
+        let h = x.bytes().fold(0x811c9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x01000193));
+        self.cx.asks(super::ways::Kind::Ranged, &super::ir::x(E::KK(h)))
     }
 
     fn num_words(&self, n: u32) -> String { raw_type(n) }
@@ -560,7 +573,7 @@ impl<'c, 'a> Ren<'c, 'a> {
         let x = self.val(e, 0);
         let ok = x.ty != 0 && (s.is_num(x.ty) && s.words(x.ty) == 1 && (s.is_nat(x.ty) || s.is_signed(x.ty) == signed) || s.is_unspec(x.ty));
         let t = if signed { T_INT } else { T_CARD };
-        if ok { V { s: paren(&x, p), ..x } } else { fit(format!("LOOPHOLE[{}, {}]", x.s, s.type_text(t)), PRIM, t) }
+        if ok || x.ty != 0 && s.is_num(x.ty) && s.words(x.ty) == 1 && self.checked(&x.s) { V { s: paren(&x, p), ..x } } else { fit(format!("LOOPHOLE[{}, {}]", x.s, s.type_text(t)), PRIM, t) }
     }
 
     /// A word to be made long: one with no type would have to be long itself.
@@ -806,6 +819,7 @@ impl<'c, 'a> Ren<'c, 'a> {
         if num == Num::Real { return fit(format!("{} {sign} {}", self.at(a, T_REAL, REL + 1), self.at(b, T_REAL, REL + 1)), REL, T_BOOL); }
         let (mut ta, tb) = (self.cx.ty(a), self.cx.ty(b));
         if let (Op::Eq | Op::Ne, E::K(k @ (0 | 1))) = (op, &**b) {
+            if s.is_bool(ta) && *k == 1 { return fit(format!("{} {sign} TRUE", self.at(a, T_BOOL, REL + 1)), REL, T_BOOL); }
             if s.is_bool(ta) { return if (op == Op::Ne) == (*k == 0) { let x = self.val(a, T_BOOL); V { ty: T_BOOL, ..x } } else { fit(format!("NOT {}", self.at(a, T_BOOL, NOT)), NOT, T_BOOL) }; }
         }
         if w == 2 && (s.is_num(ta) || s.is_num(tb) || ta == 0 && tb == 0) {
@@ -872,7 +886,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             // two natural numbers compare as signed ones
             if ta != 0 && s.is_nat(ta) && match &**b { E::K(k) => *k < 0x8000, _ => tb != 0 && s.is_nat(tb) } { return isin(a, x(E::K(0)), b.clone()); }
             // characters, elements of enumerated types and UNSPECIFIEDs do too
-            if ta != 0 && !s.is_num(ta) && (s.is_unspec(ta) || matches!(s.tag(s.range_root(ta)), tc::BASIC | tc::ENUMERATED)) { return isin(a, x(E::K(0)), b.clone()); }
+            if ta != 0 && (s.is_unspec(ta) || !s.is_num(ta) && matches!(s.tag(s.range_root(ta)), tc::BASIC | tc::ENUMERATED)) { return isin(a, x(E::K(0)), b.clone()); }
             // a comparison would work out the longer side first
             if ta != 0 && s.is_num(ta) && at_hand(a) && !at_hand(b) { return isin(a, x(E::K(0)), b.clone()); }
         }
@@ -1119,7 +1133,8 @@ impl<'c, 'a> Ren<'c, 'a> {
         let is_ptr = matches!(p.root, Root::Ptr(_));
         if !is_ptr { fresh = false; }
         // (a literal takes no index)
-        if t.starts_with('"') { t = format!("LOOPHOLE[{t}, {}]", if ptr_long == Some(true) { "LONG STRING" } else { "STRING" }); }
+        if t.starts_with('"') && matches!(p.sel.first(), Some(Sel::Field(_))) { t = format!("({t})"); }
+        else if t.starts_with('"') { t = format!("LOOPHOLE[{t}, {}]", if ptr_long == Some(true) { "LONG STRING" } else { "STRING" }); }
         if is_ptr && p.sel.is_empty() { return Some(format!("{t}^")); }
         for (nth, sel) in p.sel.iter().enumerate() {
             match sel {
@@ -1185,7 +1200,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                             }
                         }
                         // one word can be seen as the variant itself
-                        if value && !fresh && s.words(ty) == 1 && matches!(p.sel.get(nth + 1), Some(Sel::Field(_))) {
+                        if value && !fresh && (s.words(ty) == 1 || s.words(ty) == 2 && s.words(*c) == 2 && matches!(p.root, Root::Var(_))) && matches!(p.sel.get(nth + 1), Some(Sel::Field(_))) {
                             t = format!("LOOPHOLE[{t}, {ct}]");
                             ty = *c;
                             continue;
@@ -1820,6 +1835,18 @@ impl<'c, 'a> Ren<'c, 'a> {
                         None => { let t = self.type_op("WordSequence", "RECORD [SEQUENCE COMPUTED CARDINAL OF UNSPECIFIED]".into()); v(format!("{z}.NEW[{t}[{}]{}]", self.as_int(&c.args[1], false, ANY).s, catch), PRIM, 0) }
                     }
                 }
+                SYS_LATE => {
+                    if s.referent(want).is_some() { return v(format!("@LOOPHOLE[{}, POINTER TO UNSPECIFIED]^", self.expr(&c.args[0], 0)), UNARY, 0); }
+                    if want != 0 && !s.is_num(want) { return self.val(&c.args[0], want); }
+                    let E::K(k) = &*c.args[0] else { return self.val(&c.args[0], want) };
+                    if *k == 1 { v("CARDINAL.SIZE", PRIM, T_CARD) } else { v(format!("{} * CARDINAL.SIZE", num(*k)), MUL, T_CARD) }
+                }
+                SYS_NARROW => {
+                    let e = self.expr(&c.args[0], 0);
+                    let Some((r, t)) = self.cx.narrowed(c) else { self.bad("a NARROW of unknown type"); return v(format!("NARROW[{e}{catch}]"), PRIM, 0) };
+                    let text = if t != 0 { s.type_text(t) } else { format!("{}POINTER TO {}", if c.n == 2 { "LONG " } else { "" }, s.type_text(r)) };
+                    v(format!("NARROW[{e}, {text}{catch}]"), PRIM, if t != 0 { t } else { self.cx.ty(&c.args[0]) })
+                }
                 SYS_FREE => {
                     let z = self.at(&c.args[0], 0, PRIM);
                     let p = self.expr(&c.args[1], 0);
@@ -2215,7 +2242,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             A::Goto(l) => one(format!("GO TO L{l}")),
             A::Exit(l) => { if self.inner.get() != *l { self.bad("EXIT of an outer loop"); } one("EXIT".into()) }
             A::Next(l) => { if self.inner.get() != *l { self.bad("LOOP of an outer loop"); } one("LOOP".into()) }
-            A::Ret(_, r) => {
+            A::Ret(pc, r) => {
                 let rs = self.results.borrow().clone();
                 let named = !rs.is_empty() && rs.iter().all(|f| !f.name.is_empty());
                 let same = named && {
@@ -2225,6 +2252,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                     let all = Rc::new(all);
                     rs.iter().all(|f| { let w = self.s.words(f.ty); let k = at; at += w; at <= n && matches!(sub_e(all.clone(), k, w), E::Loc { v, lvl: 0, n: m, .. } if (v == f.sei || self.own_results.borrow().contains(&v) && self.s.id(v) == f.name) && m == w) }) && at == n
                 };
+                if named && (r.is_empty() || same) && self.cx.asks(super::ways::Kind::Named, &x(E::KK(*pc as u32))) { return one(format!("RETURN[{}]", rs.iter().map(|f| f.name.clone()).collect::<Vec<_>>().join(", "))); }
                 if r.is_empty() || same { return if last { vec![] } else { one("RETURN".into()) }; }
                 if let ([e], true) = (&r[..], rs.len() > 1 && self.cx.sym.is_some()) {
                     let fs = self.results_of(e);
@@ -2283,7 +2311,15 @@ impl<'c, 'a> Ren<'c, 'a> {
                 let procs = procs.unwrap_or_default();
                 let fs: Vec<Field> = fs.into_iter().filter(|f| !self.loop_vars.borrow().contains(&f.sei) && (all || uses_var(b, f.sei) > 0)).collect();
                 if fs.is_empty() && procs.is_empty() { return self.block(b, ind, last); }
-                let mut v = vec![format!("{pad}BEGIN")];
+                // an ENABLE of all of it is outside the declarations
+                let (first, b) = match &b[..] {
+                    [A::Enable(k, e)] => {
+                        let c = self.enable_text(*k, ind);
+                        if self.names_any(&fs, &c) { (format!("{pad}BEGIN"), &b[..]) } else { (format!("{pad}BEGIN ENABLE {c};"), without_phrase(e)) }
+                    }
+                    _ => (format!("{pad}BEGIN"), &b[..]),
+                };
+                let mut v = vec![first];
                 let (decls, rest) = self.with_inits(&fs, b);
                 v.extend(decls.into_iter().map(|d| format!("{pad}{d};")));
                 for (at, text) in procs { let more = "  ".repeat(ind.saturating_sub(at)); v.extend(text.into_iter().map(|l| if l.is_empty() { l } else { more.clone() + &l.replace('\n', &format!("\n{more}")) })); }
@@ -2292,6 +2328,12 @@ impl<'c, 'a> Ren<'c, 'a> {
                 v
             }
         }
+    }
+
+    /// Whether the text has the name of any of the variables.
+    pub fn names_any(&self, fs: &[Field], text: &str) -> bool {
+        let names: Vec<String> = fs.iter().map(|f| self.id(f.sei)).collect();
+        text.split(|c: char| !c.is_alphanumeric()).any(|w| names.iter().any(|n| n == w))
     }
 
     pub fn enable_text(&self, k: u32, ind: usize) -> String {
@@ -2389,7 +2431,7 @@ impl<'c, 'a> Ren<'c, 'a> {
         let part = |a: &A| match a {
             A::S(_, S::Set(d, x)) => match &**d {
                 E::Loc { lvl: 0, wd, n, v } if *v != 0 => Some((*wd, *n, *v, x.clone())),
-                E::Mem { p, off, n } => if let E::LA { lvl: 0, wd, v } = &**p { if *v != 0 && *off >= 0 { Some((*wd + *off as u32, *n, *v, x.clone())) } else { None } } else { None },
+                E::Mem { p, off, n } => if let E::LA { lvl: 0, wd, v } = &**p { if *v != 0 { Some((*wd + *off as u32, *n, *v, x.clone())) } else { None } } else { None },
                 E::Glo { wd, n, .. } => match self.cx.place(d, 0) { Some(Place { root: Root::Var(id), .. }) => Some((*wd, *n, id, x.clone())), _ => None },
                 _ => None,
             },
@@ -2447,11 +2489,12 @@ impl<'c, 'a> Ren<'c, 'a> {
         let (mut init, k, with) = self.first_values(fs, &b);
         init.extend(rooms);
         let mut out: Vec<String> = vec![];
+        for f in fs { if let (true, Some(t)) = (s.st.id_immutable(f.sei) && !changed(&b[k..], f.sei), init.get_mut(&f.sei)) { if let Some(v) = t.strip_prefix(" ← ") { *t = format!(" = {v}"); } } }
         let list: Vec<(bool, (String, String))> = fs.iter().map(|f| (with.contains(&f.sei), (self.id(f.sei), format!("{}{}", s.type_text(f.ty), init.get(&f.sei).cloned().unwrap_or_else(|| if self.not_set(f.ty) { " ← NULL".into() } else { String::new() }))))).collect();
         let mut run: Vec<(String, String)> = vec![];
         for (with, x) in list {
             if with { if let Some((names, _)) = out.last_mut().and_then(|l| l.split_once(": ")) { let l = format!("{names}, {}: {}", x.0, x.1); out.pop(); out.push(l); continue; } }
-            if x.1.contains(" ← ") { out.extend(s.group(std::mem::take(&mut run))); out.push(format!("{}: {}", x.0, x.1)); } else { run.push(x); } }
+            if x.1.contains(" ← ") || x.1.contains(" = ") { out.extend(s.group(std::mem::take(&mut run))); out.push(format!("{}: {}", x.0, x.1)); } else { run.push(x); } }
         out.extend(s.group(run));
         (out, b.split_off(k))
     }
@@ -2496,6 +2539,26 @@ impl<'c, 'a> Ren<'c, 'a> {
         self.default_bits(t, 0, &mut mask, &mut val, 0);
         w.len() == n as usize && at + w.len() <= all && (0..w.len()).all(|i| mask[at + i] != 0 && val[at + i] == w[i])
     }
+    /// The same for any bits of the variable; what is in no field is 0.
+    fn first_bits(&self, t: Ty, off: u32, size: u32, v: &X) -> bool {
+        let s = self.s;
+        let all = s.words(t) as usize;
+        if s.tag(t) != tc::RECORD || (off + size) as usize > all * 16 { return false; }
+        let w = if size < 16 { let E::K(k) = &**v else { return false }; vec![*k] } else { let Some(w) = self.words(v) else { return false }; w };
+        if size >= 16 && (off % 16 != 0 || w.len() * 16 != size as usize) || size < 16 && off % 16 + size > 16 { return false; }
+        let (mut mask, mut val) = (vec![0u16; all], vec![0u16; all]);
+        self.default_bits(t, 0, &mut mask, &mut val, 0);
+        let mut held = vec![0u16; all];
+        for f in s.fields(t) { for b in f.bit..f.bit + f.bits { if let Some(h) = held.get_mut(b as usize / 16) { *h |= 0x8000 >> (b % 16); } } }
+        let mut some = false;
+        let fits = (0..size).all(|i| {
+            let (at, b) = ((off + i) as usize / 16, 0x8000u16 >> ((off + i) % 16));
+            let is = if size < 16 { w[0] >> (size - 1 - i) & 1 != 0 } else { w[i as usize / 16] & 0x8000 >> (i % 16) != 0 };
+            some |= mask[at] & b != 0;
+            if mask[at] & b != 0 { (val[at] & b != 0) == is } else { held[at] & b == 0 && !is }
+        });
+        fits && (some || size < 16)
+    }
     /// Whether `d ← v` is what declaring a record does by itself: a field, or
     /// all of them, getting the defaults.
     pub fn by_type(&self, d: &X, v: &X) -> bool {
@@ -2509,7 +2572,7 @@ impl<'c, 'a> Ren<'c, 'a> {
         if off == 0 && bits.is_none() && *n == s.words(ty) && self.empty(ty, v) { return true; }
         let size = bits.map_or(n * 16, |b| b.1);
         if self.filled(ty, off, size, v) { return true; }
-        if bits.is_none() && self.first_words(ty, off / 16, size / 16, v) { return true; }
+        if bits.is_none() && self.first_words(ty, off / 16, size / 16, v) || self.first_bits(ty, off, size, v) { return true; }
         loop {
             let u = s.under(ty);
             if u == 0 || s.tag(ty) != tc::RECORD { return false; }
@@ -2554,6 +2617,14 @@ impl<'c, 'a> Ren<'c, 'a> {
             else if bit % 16 + bits <= 16 && w.len() == 1 {
                 let (at, sh, m) = (bit as usize / 16, 16 - bit % 16 - bits, ((1u32 << bits) - 1) as u16);
                 if at < mask.len() { mask[at] |= m << sh; val[at] = val[at] & !(m << sh) | (w[0] & m) << sh; }
+            }
+            // (an array whose last word is not full)
+            else if bit % 16 == 0 && w.len() == bits.div_ceil(16) as usize {
+                for (i, &k) in w.iter().enumerate() {
+                    let at = bit as usize / 16 + i;
+                    let m = if i + 1 == w.len() { !(0xffffu32 >> (bits % 16)) as u16 } else { 0xffff };
+                    if at < mask.len() { mask[at] |= m; val[at] = val[at] & !m | k & m; }
+                }
             }
         };
         if !s.st.se_is_cons(t) { if let Some(w) = s.type_default_words(t) { return put(bit, s.words(t) * 16, &w); } }
@@ -3087,6 +3158,23 @@ pub fn uses_var(a: &[A], id: SEIndex) -> u32 {
     super::tree::each(a, &mut |e| e.count(&mut |e| if matches!(e, E::Loc { v, .. } | E::LA { v, .. } if *v == id) { n += 1; }));
     n
 }
+/// Whether the variable gets a value, or its address is taken.
+fn changed(v: &[A], id: SEIndex) -> bool {
+    let mut hit = false;
+    fn var(d: &X, id: SEIndex) -> bool { match &**d { E::Loc { v, .. } => *v == id, E::Bits { e, .. } => var(e, id), _ => false } }
+    super::tree::each(v, &mut |e| e.count(&mut |e| match e { E::LA { v, .. } if *v == id => hit = true, E::Set(d, _) if var(d, id) => hit = true, _ => {} }));
+    fn sets(v: &[A], id: SEIndex) -> bool {
+        v.iter().any(|a| match a {
+            A::S(_, S::Set(d, _)) => var(d, id),
+            A::S(_, S::Extract(ds, _)) => ds.iter().any(|d| d.0.as_ref().is_some_and(|d| var(d, id))),
+            A::If(_, a, b) | A::Block(_, a, b) => sets(a, id) || sets(b, id),
+            A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => sets(b, id),
+            A::Select(_, arms, d) => arms.iter().any(|a| sets(&a.1, id)) || sets(d, id),
+            _ => false,
+        })
+    }
+    hit || sets(v, id)
+}
 pub fn uses_label(a: &[A], l: usize) -> usize { count(a, &A::Goto(l)) }
 /// LONG of each value of an IF.
 fn longer(e: &X) -> X {
@@ -3115,3 +3203,6 @@ fn first_item(a: &str) -> (&str, &str) {
     }
     (a, "")
 }
+
+/// The statements of an ENABLE, after its catch phrase.
+pub fn without_phrase(b: &[A]) -> &[A] { if let [A::Catch(..), r @ ..] = b { r } else { b } }
