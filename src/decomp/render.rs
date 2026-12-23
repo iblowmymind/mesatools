@@ -2911,7 +2911,46 @@ impl<'c, 'a> Ren<'c, 'a> {
             E::Call(c) => self.call_results(c),
             E::Cond { a, b, .. } => { let f = self.results_of(a); if f.is_empty() { self.results_of(b) } else { f } }
             E::Case { arms, other, .. } => arms.iter().map(|a| &a.1).chain([other]).map(|a| self.results_of(a)).find(|f| !f.is_empty()).unwrap_or_default(),
+            // a record in memory
+            E::Mem { .. } => self.cx.place(e, 0).filter(|p| self.s.tag(p.ty) == tc::RECORD && self.s.words(p.ty) == e.words()).map_or(vec![], |p| self.s.fields(p.ty)),
             _ => vec![],
+        }
+    }
+    /// `[a: x, b: y] ← r`: the address of a record kept while its fields go to
+    /// several places, the last of them first.
+    pub fn unpacked(&self, v: &mut Vec<A>) {
+        let uses = |v: &[A], id: u32| { let mut n = 0; super::tree::each(v, &mut |e| n += e.uses_tmp(id)); n };
+        let mut i = 0;
+        while i < v.len() {
+            super::ways::each_list(&mut v[i], &mut |v| self.unpacked(v));
+            i += 1;
+            let A::S(_, S::Set(t, p)) = &v[i - 1] else { continue };
+            let E::Tmp { id, .. } = &**t else { continue };
+            if p.acts() { continue; }
+            let mut parts: Vec<(Option<X>, u32, u32)> = vec![];
+            for a in &v[i..] {
+                let A::S(_, S::Set(d, e)) = a else { break };
+                let E::Mem { p: q, off, n } = &**e else { break };
+                if q != t || d.uses_tmp(*id) > 0 || parts.first().is_some_and(|p| *off + n > p.1) { break; }
+                parts.insert(0, (Some(d.clone()), *off, *n));
+            }
+            let k = parts.len();
+            if k < 2 || uses(&v[i..], *id) as usize != k { continue; }
+            // the record that these are the fields of
+            let first = parts[0].1;
+            let last = &parts[k - 1];
+            let Some((base, rec)) = (0..=first).rev().find_map(|base| {
+                let small = last.1 + last.2 - base;
+                (small..small + 16).find_map(|n| {
+                    let m = x(E::Mem { p: p.clone(), off: base, n });
+                    let fs = self.results_of(&m);
+                    (fs.len() > 1 && parts.iter().all(|p| fs.iter().any(|f| f.bit == (p.1 - base) * 16 && f.bits == p.2 * 16 && !f.name.is_empty()))).then_some((base, m))
+                })
+            }) else { continue };
+            for p in &mut parts { p.1 -= base; }
+            let A::S(pc, _) = v[i + k - 1] else { unreachable!() };
+            v[i - 1] = A::S(pc, S::Extract(parts, rec));
+            v.drain(i..i + k);
         }
     }
     fn words_at(&self, wd: u32, n: u32) -> Option<Vec<u16>> { (wd..wd + n).map(|w| super::lift::word(&self.cx.u.code, w as usize)).collect() }
@@ -2930,7 +2969,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 for (ks, a) in arms { o += &format!("{} => {}, ", ks.iter().map(|k| if on.is_none() { self.expr(k, T_BOOL) } else { self.test(on.as_ref(), k, kt) }).collect::<Vec<_>>().join(", "), arm(a)); }
                 o + &format!("ENDCASE => {}", arm(other))
             }
-            _ if e.acts() => self.val(e, 0).s,
+            _ if e.acts() || matches!(&**e, E::Mem { .. }) => self.val(e, 0).s,
             E::Mem { p, off, n } if matches!(&**p, E::Str { .. }) => { let E::Str { wd, .. } = &**p else { unreachable!() }; self.several(&x(E::Code { wd: wd + off, i: None, n: *n }), fs) }
             E::Code { wd, i: None, n } if self.words_at(*wd, *n).is_some() => self.several(&x(cat_e(self.words_at(*wd, *n).unwrap().into_iter().map(|k| x(E::K(k))).collect())), fs),
             _ if !fs.is_empty() && fs.iter().all(|f| f.bit % 16 == 0 && self.s.words(f.ty) * 16 == f.bits) && fs.iter().map(|f| f.bits).sum::<u32>() == e.words() * 16 =>

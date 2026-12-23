@@ -304,6 +304,7 @@ impl<'c, 'a> M<'c, 'a> {
             t = tree::build(&p.b, &extra);
         }
         tree::chains(self.cx, &mut t);
+        self.r.unpacked(&mut t);
         if let (Kind::Proc(e), false) = (kind, extra.way.is_empty()) {
             let mut n = 0;
             t = super::ways::apply(&extra.way, t, &extra.results, &self.r, &p.given, &mut n);

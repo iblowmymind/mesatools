@@ -168,7 +168,11 @@ pub fn apply(way: &Way, t: Vec<A>, results: &std::collections::BTreeSet<u32>, r:
             Shared => shared(&mut t, &mut s),
             Made => made(&mut t, &mut s),
             Guard => guard(&mut t, &mut s),
-            Temps => { let n = super::emit::tmps(&t); temps(&mut t, &n, &mut s) }
+            Temps => {
+                let mut n = BTreeMap::new();
+                super::tree::each(&t, &mut |e| e.count(&mut |e| if let E::Tmp { id, .. } = e { *n.entry(*id).or_insert(0) += 1; }));
+                temps(&mut t, &n, &mut s)
+            }
             Given => given(&mut t, results, &mut s),
             Joined => joined(&mut t, &mut s),
             Before => before(&mut t, &mut s),
@@ -212,7 +216,7 @@ fn families(top: &HashMap<u32, u32>, now: &BTreeMap<u32, usize>) -> BTreeMap<u32
     m
 }
 
-fn each_list(a: &mut A, f: &mut dyn FnMut(&mut Vec<A>)) {
+pub fn each_list(a: &mut A, f: &mut dyn FnMut(&mut Vec<A>)) {
     match a {
         A::If(_, a, b) | A::Block(_, a, b) => { f(a); f(b); }
         A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => f(b),
@@ -714,7 +718,8 @@ fn length(v: &mut Vec<A>, s: &mut Sites) {
     }
 }
 
-/// `t ← h[]; f[g[], t]` as `f[g[], h[]]`, where `t` has no name.
+/// `t ← h[]; f[g[], t]` as `f[g[], h[]]`, where `t` has no name; `n` is how often
+/// each is mentioned.
 fn temps(v: &mut Vec<A>, n: &BTreeMap<u32, u32>, s: &mut Sites) {
     fn put(e: &X, id: u32, y: &X) -> X { if matches!(&**e, E::Tmp { id: i, .. } if *i == id) { return y.clone(); } x(e.map(&mut |k| put(k, id, y))) }
     let mut i = v.len();
