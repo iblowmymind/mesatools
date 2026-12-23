@@ -621,18 +621,19 @@ impl<'c, 'a> M<'c, 'a> {
             let n = s.id(i);
             if s.tag(st.id_type(i)) != tc::DEFINITION { return n; }
             let c = st.def_ctx(s.under(st.id_type(i)));
+
             let (real, file) = if st.ctx_tag(c) == ctx_tag::INCLUDED { let m = st.ctx_module(c); (st.ht_name(st.md_module_id(m)), st.ht_name(st.md_file_id(m))) } else { (n.clone(), n.clone()) };
             let file = file.split('.').next().unwrap_or("").to_string();
             if !file.is_empty() && !file.eq_ignore_ascii_case(&real) { return format!("{n}: FROM \"{file}\""); }
             if real != n && !real.is_empty() { format!("{n}: TYPE {real}") } else { n }
         }).collect();
-        for u in s.used.borrow().iter() { if !dir.iter().any(|d| d == u || d.starts_with(&format!("{u}:"))) { dir.push(u.clone()); } }
+        for u in s.used.borrow().iter().map(|u| s.before(u)).collect::<std::collections::BTreeSet<_>>().iter() { if !dir.iter().any(|d| d == u || d.starts_with(&format!("{u}:"))) { dir.push(u.clone()); } }
         let mut more: Vec<String> = vec![];
         let mut imports: Vec<String> = vec![];
         for i in s.ids(s.import_ctx()) {
             let n = s.id(i);
             let c = { let u = s.under(st.id_type(i)); if u != 0 && st.cons_tag(u) == tc::DEFINITION { st.def_ctx(u) } else { 0 } };
-            let real = if c != 0 && st.ctx_tag(c) == ctx_tag::IMPORTED { let ic = st.ctx_include_link(c); s.dir_name(ic) } else if let Some((r, _)) = s.referent(st.id_type(i)) {
+            let real = if c != 0 && st.ctx_tag(c) == ctx_tag::IMPORTED { let ic = st.ctx_include_link(c); s.dir_name(ic).map(|n| s.before(&n)) } else if let Some((r, _)) = s.referent(st.id_type(i)) {
                 // a program's frame
                 let r = s.under(r);
                 if r != 0 && st.cons_tag(r) == tc::RECORD { s.frame_module(st.rec_field_ctx(r)) } else { None }
@@ -642,15 +643,18 @@ impl<'c, 'a> M<'c, 'a> {
         }
         dir.extend(more);
         if !dir.is_empty() { out.push("DIRECTORY".into()); let n = dir.len(); for (i, d) in dir.iter().enumerate() { out.push(format!("  {d}{}", if i + 1 == n { ";" } else { "," })); } out.push(String::new()); }
-        let mut exports: Vec<String> = self.u.exports.iter().map(|e| s.module_alias(&e.name)).collect();
+        let mut exports: Vec<String> = self.u.exports.iter().map(|e| s.before(&s.module_alias(&e.name))).collect();
         exports.dedup();
-        let shares: Vec<String> = s.shares.borrow().iter().cloned().collect();
+        let shares: Vec<String> = s.shares.borrow().iter().map(|n| s.before(n)).collect();
         let args = { let t = if root != lift::NO_BODY { st.bb_io_type(root) } else { 0 }; if t != 0 { s.signature(t, 0) } else { String::new() } };
         let own = ids.iter().any(|&i| s.id(i) == "LOCK" && s.under(st.id_type(i)) == s.under(T_LOCK));
         let locks = if own { None } else { self.locks.clone() };
         match locks { Some((x, n, _)) if n.is_empty() => out.push(format!("{}: MONITOR{args} LOCKS {x}", self.u.name)), Some((x, n, t)) => out.push(format!("{}: MONITOR{args} LOCKS {x} USING {n}: {t}", self.u.name)), None => out.push(format!("{}: {kind}{args}", self.u.name)) }
         for (w, l) in [("IMPORTS", &imports), ("EXPORTS", &exports), ("SHARES", &shares)] { if !l.is_empty() { out.push(format!("  {w} {}", l.join(", "))); } }
         out.push("  = BEGIN".into());
+        // modules whose names something here hides
+        let opens: Vec<String> = s.opened.iter().filter(|(n, _)| s.used.borrow().contains(n) || imports.iter().any(|i| i == &s.before(n))).filter(|(n, _)| items.iter().flat_map(|i| &i.1).chain(&main).any(|l| has_word(l, n))).map(|(n, old)| format!("{n}: {old}")).collect();
+        if !opens.is_empty() { out.push(format!("  OPEN {};", opens.join(", "))); }
         out.push(String::new());
         let ops = self.cx.ops.borrow();
         for (n, d) in ops.iter() { out.push(format!("  {n}: {d};")); }
@@ -809,7 +813,7 @@ impl<'c, 'a> M<'c, 'a> {
             };
         }
         if s.tag(t) == tc::DEFINITION { return vec![]; }
-        let val = if let Some(w) = s.const_lit(id) { self.r.const_words(t, &w) } else if st.id_extended(id) {
+        let val = if let Some(w) = s.const_lit(id) { self.r.const_words(t, &w).or_else(|| self.r.raw_const(t, &w)) } else if st.id_extended(id) {
             let (k, x) = st.find_extension(id);
             if k == ext_type::VALUE { s.tree_text(x, t, 0).filter(|x| !x.is_empty()) } else { None }
         } else if s.words(t) == 1 { Some(self.r.const_words(t, &[st.id_value(id) as u16]).unwrap_or_else(|| s.const_text(t, st.id_value(id) as u16))) } else { None };

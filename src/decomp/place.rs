@@ -114,9 +114,15 @@ impl<'a> Cx<'a> {
         match c {
             Callee::Entry(e) => self.procs.get(e).map_or(0, |&id| s.st.id_type(id)),
             Callee::Link(n) => s.link_id(*n as usize).map_or(0, |id| s.st.id_type(id)),
-            Callee::Value(v) => self.ty(v),
+            Callee::Value(v) => { let t = self.ty(v); self.alone(t).map_or(t, |f| f.ty) }
             Callee::Sys(_) => 0,
         }
+    }
+    /// The procedure that is all there is in a record.
+    pub fn alone(&self, t: Ty) -> Option<Field> {
+        let s = self.s()?;
+        if s.tag(t) != tc::RECORD { return None; }
+        match &s.fields(t)[..] { [f] if s.tag(f.ty) == tc::TRANSFER && !f.name.is_empty() => Some(f.clone()), _ => None }
     }
 
     /// The type of a value (0 when unknown).

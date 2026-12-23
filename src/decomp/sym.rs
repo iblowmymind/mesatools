@@ -24,6 +24,8 @@ pub struct Sym<'a> {
     pub shares: RefCell<BTreeSet<String>>,
     /// Names declared in the module's outer block, which hide nothing else.
     globals: BTreeMap<String, SEIndex>,
+    /// Modules that go by another name in the text, and theirs: OPENs.
+    pub opened: Vec<(String, String)>,
     /// Where interfaces' BCDs may be, and those looked up.
     pub search: Vec<std::path::PathBuf>,
     others: RefCell<BTreeMap<MDIndex, Option<std::rc::Rc<SymTab>>>>,
@@ -39,7 +41,7 @@ pub struct Field { pub sei: SEIndex, pub name: String, pub bit: u32, pub bits: u
 
 impl<'a> Sym<'a> {
     pub fn new(st: &'a SymTab) -> Sym<'a> {
-        let mut s = Sym { st, alias: BTreeMap::new(), import_names: BTreeMap::new(), used: Default::default(), shares: Default::default(), globals: BTreeMap::new(), long_string: 0, search: vec![], others: Default::default(), orders: Default::default(), home: None };
+        let mut s = Sym { st, alias: BTreeMap::new(), import_names: BTreeMap::new(), used: Default::default(), shares: Default::default(), globals: BTreeMap::new(), long_string: 0, opened: vec![], search: vec![], others: Default::default(), orders: Default::default(), home: None };
         if st.header.len() > sth::IMPORT_CTX as usize {
             for id in s.ids(sth_directory_ctx(&st.header)) {
                 let u = s.under(st.id_type(id));
@@ -53,6 +55,15 @@ impl<'a> Sym<'a> {
                 else if u != 0 && st.cons_tag(u) == tc::TRANSFER { }
             }
             for id in s.ids(s.outer_ctx()) { s.globals.insert(s.id(id), id); }
+            // a module whose name something of this one hides goes by another
+            let taken: BTreeSet<String> = s.globals.keys().chain(s.alias.values()).chain(s.import_names.values()).cloned().collect();
+            let own: Vec<String> = s.alias.values().filter(|n| s.globals.contains_key(*n)).cloned().collect();
+            for n in own {
+                let mut new = format!("{n}Defs");
+                while taken.contains(&new) { new.push('x'); }
+                for a in s.alias.values_mut() { if *a == n { *a = new.clone(); } }
+                if !s.opened.iter().any(|o| o.0 == new) { s.opened.push((new, n)); }
+            }
             // LONG STRING, if the module has it
             let mut t = SE_NULL + 1;
             let top = st.a.top[alloc::SE];
@@ -366,7 +377,12 @@ impl<'a> Sym<'a> {
         let q = match self.st.ctx_tag(c) {
             // a variable of an INLINE procedure that was expanded here
             ctx_tag::INCLUDED if !self.st.id_constant(sei) && !self.is_type_id(sei) && !self.st.id_link_space(sei) => return n,
-            ctx_tag::INCLUDED => self.module_name(self.st.ctx_module(c)),
+            ctx_tag::INCLUDED => {
+                let n = self.module_name(self.st.ctx_module(c));
+                // (an INLINE procedure must come from the import)
+                let old = self.before(&n);
+                if old != n && !self.is_type_id(sei) && self.import_names.values().any(|i| *i == old) { old } else { n }
+            }
             ctx_tag::IMPORTED => {
                 let m = self.module_name(self.st.ctx_module(self.st.ctx_include_link(c)));
                 self.import_names.get(&c).cloned().unwrap_or(m)
@@ -383,6 +399,8 @@ impl<'a> Sym<'a> {
     }
     /// The name the DIRECTORY gives an included module's context.
     pub fn dir_name(&self, c: CTXIndex) -> Option<String> { if !self.ctx_ok(c) || self.st.ctx_tag(c) != ctx_tag::INCLUDED { return None; } self.alias.get(&self.st.ctx_module(c)).cloned() }
+    /// What the DIRECTORY calls the module that the text calls `n`.
+    pub fn before(&self, n: &str) -> String { self.opened.iter().find(|o| o.0 == n).map_or(n, |o| &o.1).to_string() }
     /// The module whose global frame a context is.
     pub fn frame_module(&self, c: CTXIndex) -> Option<String> { if !self.ctx_ok(c) || self.st.ctx_tag(c) != ctx_tag::INCLUDED { return None; } Some(self.module_name(self.st.ctx_module(c))) }
     /// The name here of the module really called `name`.
@@ -474,7 +492,7 @@ impl<'a> Sym<'a> {
             tc::RELATIVE => format!("{} RELATIVE {}", self.type_n(st.rel_base_type(t), d + 1), self.type_n(st.rel_offset_type(t), d + 1)),
             tc::SUBRANGE => {
                 let (o, r) = (st.sub_origin(t), st.sub_range(t));
-                if o == 0 && r == 0xFFFF { return "CARDINAL".into(); }
+                if o == 0 && r == 0xFFFF && self.referent(st.sub_range_type(t)).is_none() { return "CARDINAL".into(); }
                 let of = st.sub_range_type(t);
                 let b = |v: u32| -> String { if self.is_num(of) || self.under(of) == 0 { signed_dec(v as u16, (o as u16 as i16) < 0) } else { self.const_text(of, v as u16) } };
                 let base = self.type_n(of, d + 1);
@@ -641,6 +659,40 @@ impl<'a> Sym<'a> {
         let n = self.id(s);
         let i = t.ids(self.st.ctx_map(c)).into_iter().find(|&i| t.id(i) == n)?;
         Some(f(&t, i))
+    }
+    /// Whether `NULL` is among the values a default gives (None: no default).
+    fn void_item(&self, s: SEIndex) -> Option<bool> {
+        if self.st.se_is_cons(s) || !self.st.id_extended(s) { return None; }
+        let (k, t) = self.st.find_extension(s);
+        if k != ext_type::DEFAULT { return None; }
+        let void = |t: Link| matches!(t.kind(), L::Subtree(n) if n != 0 && self.st.tn_name(n) == nn::VOID);
+        Some(void(t) || matches!(t.kind(), L::Subtree(n) if n != 0 && self.st.tn_name(n) == nn::LIST && (1..=self.st.son_count(n)).any(|i| void(self.st.son(n, i)))))
+    }
+    /// Whether storage of this type can be left without a value.
+    pub fn voidable(&self, t: Ty) -> bool {
+        let mut t = t;
+        for _ in 0..32 {
+            if t == 0 { return true; }
+            if !self.st.se_is_cons(t) {
+                if let Some(v) = self.void_item(t).or_else(|| self.abroad(t, |s, i| s.void_item(i)).flatten()) { return v; }
+                t = self.st.id_info(t);
+                continue;
+            }
+            t = match self.st.cons_tag(t) {
+                tc::REF => return !self.st.ref_counted(t),
+                tc::ARRAY => self.st.arr_component_type(t),
+                tc::RECORD => return self.st.rec_voidable(t),
+                tc::UNION => return self.st.union_voidable(t),
+                tc::LONG => self.st.long_range_type(t),
+                tc::ZONE => return !self.st.zone_counted(t),
+                _ => return true,
+            };
+        }
+        true
+    }
+    /// The same for a field, whose own default says more than its type's.
+    pub fn field_voidable(&self, f: &Field) -> bool {
+        self.void_item(f.sei).or_else(|| self.abroad(f.sei, |s, i| s.void_item(i)).flatten()).unwrap_or_else(|| self.voidable(f.ty))
     }
     /// The default of a field, parameter or result, also when only the
     /// interface that declares it tells.

@@ -32,10 +32,11 @@ fn show(s: Stamp) -> String { format!("{:02x}#{:02x}#{:08x}", s.net, s.host, s.t
 pub struct Index { by_name: HashMap<String, Vec<(Stamp, PathBuf)>> }
 
 impl Index {
+    /// `root`: a directory, or several with `:` between them.
     pub fn build(root: &Path) -> Index {
         let mut by_name: HashMap<String, Vec<(Stamp, PathBuf)>> = HashMap::new();
         let mut files = Vec::new();
-        walk(root, &mut |p| if has_ext(p, "bcd") { files.push(p.to_path_buf()) });
+        for r in std::env::split_paths(root) { walk(&r, &mut |p| if has_ext(p, "bcd") { files.push(p.to_path_buf()) }); }
         for p in files {
             let Ok(bytes) = std::fs::read(&p) else { continue };
             let Some(b) = parse_bcd(&bytes) else { continue };

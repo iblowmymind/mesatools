@@ -92,11 +92,11 @@ fn one(index: &Index, path: &Path, work: &Path, show: bool) -> Report {
     let name = path.file_stem().unwrap().to_string_lossy().into_owned();
     let mut r = Report { t: Tally::default(), lines: vec![], name: name.clone(), like: vec![] };
     let Ok(bytes) = std::fs::read(path) else { return r };
+    let n = match harness::needs(&bytes) { Ok(n) => n, Err(e) => { r.lines.push(format!("SKIPPED {e:#}")); return r } };
     let Some(mut theirs) = side(&bytes) else { return r };
-    let Ok(n) = harness::needs(&bytes) else { return r };
     let _ = std::fs::remove_dir_all(work);
     let missing = harness::search_dir(index, &n.files, work).unwrap_or_else(|e| vec![e.to_string()]);
-    if !missing.is_empty() { let _ = std::fs::remove_dir_all(work); return r; }
+    if !missing.is_empty() { let _ = std::fs::remove_dir_all(work); r.lines.push(format!("SKIPPED missing {}", missing.join(", "))); return r; }
     let Ok(b) = Bcd::parse(&to_words(&bytes)) else { return r };
     let Some((_, Ok(u))) = input::from_bcd(&b, &path.display().to_string(), &[], None).into_iter().next() else { return r };
     let u = input::Unit { search: vec![work.to_path_buf()], ..u };
@@ -185,7 +185,7 @@ pub fn run(target: &Path) -> Result<String> {
     let root = std::env::var_os("MESA_ARCHIVE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(harness::ARCHIVE));
     let index = Index::build(&root);
     let mut files: Vec<PathBuf> = if target.extension().is_some_and(|e| e == "txt") {
-        std::fs::read_to_string(target)?.lines().map(|l| root.join(l.trim())).collect()
+        std::fs::read_to_string(target)?.lines().map(|l| std::env::split_paths(&root).map(|r| r.join(l.trim())).find(|p| p.exists()).unwrap_or_else(|| root.join(l.trim()))).collect()
     } else if target.is_dir() { harness::sources(target).into_iter().filter_map(|s| s.1).collect() } else { vec![target.to_path_buf()] };
     files.dedup();
     let show = files.len() == 1;
@@ -217,16 +217,18 @@ pub fn run(target: &Path) -> Result<String> {
     let mut o = String::new();
     let mut t = Tally::default();
     let mut scores: Vec<usize> = vec![];
+    let mut skipped = 0;
     for (i, r) in &all {
         let a = &r.t;
         t.modules += a.modules; t.whole += a.whole; t.compiled += a.compiled; t.same_module += a.same_module; t.procs += a.procs; t.written += a.written; t.same += a.same; t.named += a.named; t.slots += a.slots; t.again += a.again; t.tried += a.tried;
-        if a.modules == 0 { continue; }
+        if a.modules == 0 { for l in &r.lines { skipped += 1; writeln!(o, "{} ({}): {l}", r.name, files[*i].display())?; } continue; }
         scores.extend(&r.like);
         writeln!(o, "{} ({}): {}/{} procedures the same{}", r.name, files[*i].strip_prefix(&root).unwrap_or(&files[*i]).display(), a.same, a.procs, if a.same_module == 1 { ", code identical" } else if a.compiled == 0 { ", NOT COMPILED" } else { "" })?;
         for l in &r.lines { writeln!(o, "  {l}")?; }
     }
     writeln!(o, "{} modules: {} written whole, {} compile, {} with identical code; {} procedures: {} written, {} compiled again: {} to the same instructions, {} to the same with globals, links or constants elsewhere, {} with variables elsewhere in the frame too, {} to others with the same statements",
         t.modules, t.whole, t.compiled, t.same_module, t.procs, t.written, t.tried, t.same, t.named, t.slots, t.again)?;
+    if skipped > 0 { writeln!(o, "{skipped} skipped")?; }
     if !scores.is_empty() {
         scores.sort();
         let n = scores.len();
