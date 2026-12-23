@@ -1294,7 +1294,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 if !s.enough(c) { return None; }
                 for g in s.vars(s.st.rec_field_ctx(s.under(c))) {
                     if g.bits == 0 || base + g.bit == tb { continue; }
-                    if s.tag(g.ty) == tc::RECORD && g.bits == s.bits(g.ty) { leaves(s, g.ty, base + g.bit, st, out)?; } else if matches!(s.tag(g.ty), tc::UNION | tc::SEQUENCE) { return None; } else { out.push((base + g.bit, g.bits)); }
+                    if s.tag(g.ty) == tc::RECORD && g.bits == s.bits(g.ty) { leaves(s, g.ty, base + g.bit, st, out)?; } else if matches!(s.tag(g.ty), tc::UNION | tc::SEQUENCE) { if st.iter().any(|x| x.0 + x.1 > base + g.bit) { return None; } } else { out.push((base + g.bit, g.bits)); }
                 }
             }
             Some(())

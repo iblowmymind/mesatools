@@ -17,6 +17,7 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
     fills(p);
     locks(cx, p);
     reachable(cx, p);
+    super::rows::joins(cx, p);
     super::rows::run(cx, p);
     tails(cx, p);
     webs(cx, p)?;

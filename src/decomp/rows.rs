@@ -39,6 +39,32 @@ pub fn run(cx: &Cx, p: &mut Proc) {
     }
 }
 
+/// Stores through the same pointer that the ends of several ways share, a
+/// record's last fields: back into each of the ways.
+pub fn joins(cx: &Cx, p: &mut Proc) {
+    if cx.rows.borrow().is_empty() { return; }
+    for j in 1..p.b.len() {
+        let pr = super::opt::preds(&p.b)[j].clone();
+        if pr.len() < 2 || pr.len() > 8 || pr.contains(&j) || p.b.iter().any(|b| b.x.contains(&j)) { continue; }
+        let Some(t) = p.b[j].s.first().and_then(|s| cx.rows.borrow().get(&s.0).map(|r| r.p.clone())) else { continue };
+        if !matches!(&*t, E::Tmp { .. }) { continue; }
+        // what each way leaves on the stack
+        let all: Vec<Vec<(usize, S)>> = p.b.iter().map(|b| b.s.clone()).collect();
+        let ends = |q: usize| -> Vec<(X, X)> { all[q].iter().rev().map_while(|(_, s)| match s { S::Set(d, v) if matches!(&**d, E::Tmp { .. }) => Some((d.clone(), v.clone())), _ => None }).collect() };
+        if !pr.iter().all(|&q| p.b[q].t == T::Jump(j) && ends(q).iter().any(|e| e.0 == t && !e.1.acts())) { continue; }
+        // it goes on with stores that a way has begun
+        let begun = pr.iter().any(|&q| p.b[q].s.iter().rev().find(|(_, s)| !matches!(s, S::Set(d, _) if matches!(&**d, E::Tmp { .. }))).is_some_and(|s| cx.rows.borrow().get(&s.0).is_some_and(|r| r.keep && ends(q).iter().any(|e| e.0 == t && e.1 == r.p))));
+        if !begun { continue; }
+        let n = p.b[j].s.iter().take_while(|s| cx.rows.borrow().get(&s.0).is_some_and(|r| r.p == t)).count();
+        let own: Vec<(usize, S)> = p.b[j].s.drain(..n).collect();
+        for &q in &pr {
+            let known: Vec<(X, X)> = ends(q).into_iter().filter(|e| e.0 == t || matches!(&*e.1, E::K(_) | E::KK(_))).collect();
+            fn go(e: &X, known: &[(X, X)]) -> X { if let Some(k) = known.iter().find(|k| k.0 == *e) { return k.1.clone(); } x(e.map(&mut |k| go(k, known))) }
+            for (pc, s) in &own { let s = s.map(&mut |e| go(e, &known)); p.b[q].s.push((*pc, s)); }
+        }
+    }
+}
+
 /// How many statements are a run of stores through one pointer, what they
 /// store, the pointer, and copies of it made on the way.
 #[allow(clippy::type_complexity)]
@@ -53,7 +79,8 @@ fn row(cx: &Cx, s: &[(usize, S)]) -> Option<(usize, Vec<(u32, u32, X)>, X, Vec<(
         if let (S::Set(d, v), true) = (&s[k].1, !out.is_empty()) {
             if matches!(&**d, E::Tmp { .. }) && Some(v) != of.as_ref() && !v.any(&mut |e| matches!(e, E::Mem { .. } | E::Loc { lvl: 0, v: 0, .. })) { copies.push(s[k].clone()); k += 1; continue; }
         }
-        let Some(r) = rows.get(&s[k].0) else {
+        // (what the stack holds at the end of a way)
+        let Some(r) = rows.get(&s[k].0).filter(|_| !matches!(&s[k].1, S::Set(d, _) if matches!(&**d, E::Tmp { .. }))) else {
             // a block of words goes through the pointer from a temporary
             let (Some(p), S::Set(d, v)) = (&of, &s[k].1) else { break };
             if matches!(&**d, E::Loc { lvl: 0, v: 0, .. } | E::Tmp { .. }) && v == p { copies.push(s[k].clone()); k += 1; continue; }
@@ -67,11 +94,13 @@ fn row(cx: &Cx, s: &[(usize, S)]) -> Option<(usize, Vec<(u32, u32, X)>, X, Vec<(
         let mut parts = vec![];
         let mut j = k;
         while j < s.len() && s[j].0 == s[k].0 { let S::Set(d, v) = &s[j].1 else { return None }; if matches!(&**d, E::Tmp { .. }) { break; } parts.push(v.clone()); j += 1; }
-        if parts.is_empty() || of.as_ref().is_some_and(|p| *p != r.p) { break; }
+        // (stores that several ways shared have another name for the pointer)
+        let same = |p: &X| *p == r.p || s[k..j].iter().all(|s| matches!(&s.1, S::Set(d, _) if matches!(match &**d { E::Bits { e, .. } => &**e, e => e }, E::Mem { p: q, .. } if q == p)));
+        if parts.is_empty() || of.as_ref().is_some_and(|p| !same(p)) { break; }
         if out.last().is_some_and(|l| l.0 + l.1 > r.at) { break; }
         let v = x(cat_e(parts));
         if r.bits % 16 == 0 && v.words() * 16 != r.bits { return None; }
-        of = Some(r.p.clone());
+        if of.is_none() { of = Some(r.p.clone()); }
         out.push((r.at, r.bits, v));
         k = j;
         // (the address of a temporary is loaded again when a call comes between)
