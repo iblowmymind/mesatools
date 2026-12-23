@@ -201,6 +201,12 @@ impl<'c, 'a> Ren<'c, 'a> {
             }
             if self.cx.off(e) { return self.val(&self.cx.un(&Rc::new(e.clone())), want); }
         }
+        // a condition where a number or another enumeration is stored
+        if e.is_bool() && want != 0 && s.words(want) == 1 && !s.is_bool(want) && !s.is_unspec(want) && matches!(s.tag(s.range_root(want)), tc::ENUMERATED | tc::BASIC) && !s.is_char(want) {
+            let c = Rc::new(e.clone());
+            let k = |k: u16| x(E::K(k));
+            return self.val(&if matches!(e, E::AndIf(..) | E::OrIf(..)) { E::Cond { c, a: k(1), b: k(0), n: 1 } } else { E::Cond { c: not(&c), a: k(0), b: k(1), n: 1 } }, want);
+        }
         match e {
             E::Row { t: 0 | NO_TYPE, st, n } => {
                 if want != 0 && s.words(want) == *n { if let Some(r) = self.split_constants(want, st.clone()).and_then(|st| self.fields_value(want, &st, 0)) { return v(r, PRIM, want); } }

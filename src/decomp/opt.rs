@@ -1279,15 +1279,14 @@ fn sets_tmp(b: &Block) -> Option<(X, X, usize)> {
     matches!(&**t, E::Tmp { .. }).then(|| (t.clone(), v.clone(), *j))
 }
 
+/// The value of two ways, `a` the first in the code.  A condition as a value
+/// has its own order: a relation leaves FALSE first, AND and OR leave TRUE
+/// first.  The other orders come of IF c THEN TRUE ELSE FALSE and its like.
 pub fn cond(c: &X, a: X, b: X) -> X {
+    let range = |c: &X| match &**c { E::AndIf(p, q) | E::OrIf(p, q) => matches!((&**p, &**q), (E::Bin { op: Op::Ge | Op::Lt, a, .. }, E::Bin { op: Op::Le | Op::Lt | Op::Gt | Op::Ge, a: b, .. }) if a == b), _ => false };
     match (&*a, &*b) {
-        (E::K(1), E::K(0)) => return c.clone(),
-        (E::K(0), E::K(1)) => return not(c),
-        // the rest of an AND or OR
-        (_, E::K(0)) if a.is_bool() => return x(E::AndIf(c.clone(), a)),
-        (E::K(1), _) if b.is_bool() => return x(E::OrIf(c.clone(), b)),
-        (E::K(0), _) if b.is_bool() => return x(E::AndIf(not(c), b)),
-        (_, E::K(1)) if a.is_bool() => return x(E::OrIf(not(c), a)),
+        (E::K(1), E::K(0)) if matches!(&**c, E::AndIf(..) | E::OrIf(..)) && !range(c) => return c.clone(),
+        (E::K(0), E::K(1)) if matches!(&**c, E::Bin { op, .. } if op.is_rel()) || range(c) => return not(c),
         _ => {}
     }
     let n = a.words();
