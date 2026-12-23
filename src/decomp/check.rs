@@ -159,7 +159,15 @@ fn one(index: &Index, path: &Path, work: &Path, show: bool) -> Report {
         let (a, b) = if named { (a, b) } else { (meaning(&theirs, at, true), meaning(&ours, us, true)) };
         let shape = named || a == b;
         if named { r.t.named += 1; } else if shape { r.t.slots += 1; }
-        if shape { if show { r.lines.push(format!("PLACES {p}")); } continue; }
+        if shape {
+            if show || std::env::var_os("DECOMP_PLACES").is_some() {
+                let (l, m) = (listing(&theirs, at), listing(&ours, us));
+                let k = l.iter().zip(&m).position(|(x, y)| x != y).unwrap_or(l.len().min(m.len()));
+                let part = |v: &[String]| v[k.min(v.len())..(k + 3).min(v.len())].join("; ");
+                r.lines.push(format!("PLACES {p}{}: theirs {} / ours {}", if named { "" } else { " (frame)" }, part(&l), part(&m)));
+            }
+            continue;
+        }
         let again = matches!((theirs.names.get(p).and_then(|e| out.texts.get(e)), ours.names.get(p).and_then(|e| twice.as_ref()?.texts.get(e))), (Some(x), Some(y)) if x == y);
         if again && !shape { r.t.again += 1; }
         if let (false, false, Some(d)) = (again, shape, std::env::var_os("DECOMP_KEEP")) {

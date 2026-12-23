@@ -186,6 +186,7 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
     outer_loops(&mut v, None, &mut BTreeMap::new(), &mut fresh.label);
     between(&mut v, &b.iter().flat_map(|b| b.s.iter().map(|s| s.0)).collect());
     early(&mut v, None, &c.early.borrow(), &extra.results, &mut fresh.label);
+    ends(&mut v, true, &extra.results);
     heads(&mut v, b);
     // one phrase is written the same everywhere
     for k in single {
@@ -437,6 +438,30 @@ fn early(v: &mut Vec<A>, after: Option<&A>, tests: &[X], results: &BTreeSet<crat
             A::Enable(_, b) | A::Scope(_, b) => early(b, next, tests, results, label),
             A::Catch(_, b) => early(b, None, tests, results, label),
             A::Select(_, arms, d) => { for a in arms { early(&mut a.1, next, tests, results, label); } early(d, next, tests, results, label); }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// `IF c THEN {a; RETURN}; b` at a procedure's end: `IF c THEN a ELSE b`.
+fn ends(v: &mut Vec<A>, end: bool, results: &BTreeSet<crate::mesac::symtab::SEIndex>) {
+    let bare = |a: &A| matches!(a, A::Ret(_, r) if r.iter().all(|e| matches!(&**e, E::Loc { lvl: 0, v, .. } if results.contains(v))));
+    let mut i = 0;
+    while i < v.len() {
+        let last = end && (i + 1 == v.len() || i + 2 == v.len() && bare(&v[i + 1]));
+        if end && i + 1 < v.len() && (falls(v) || v.last().is_some_and(bare)) {
+            let rest = v[i + 1..].to_vec();
+            let more = rest.len() > 1 || !bare(&rest[0]);
+            if let A::If(_, a, b) = &mut v[i] {
+                if b.is_empty() && a.len() > 1 && a.last().is_some_and(bare) { a.pop(); if more { *b = rest; v.truncate(i + 1); } }
+            }
+        }
+        let last = last || i + 1 == v.len();
+        match &mut v[i] {
+            A::If(_, a, b) => { ends(a, last && end, results); ends(b, last && end, results); }
+            A::Scope(_, b) => ends(b, last && end, results),
+            A::Select(_, arms, d) => { for a in arms { ends(&mut a.1, last && end, results); } ends(d, last && end, results); }
             _ => {}
         }
         i += 1;
