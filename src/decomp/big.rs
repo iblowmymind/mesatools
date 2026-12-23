@@ -152,40 +152,90 @@ fn gather(cx: &Cx, p: &mut Proc, i: usize, end: usize, q: &X, fs: &[(u32, u32, F
     // the blocks are in the order of their code
     let is_def = |s: &S| matches!(s, S::Set(t, v) if t == q && is_af(v));
     let Some((first, at)) = (0..=i).rev().find_map(|j| { let n = if j == i { end } else { p.b[j].s.len() }; p.b[j].s[..n].iter().position(|(_, s)| is_def(s)).map(|k| (j, k)) }) else { bail!("a large argument record from elsewhere") };
+    // the bits of the record that have a value, the last ones stored last
     let mut parts: Vec<(u32, u32, X)> = vec![];
     for j in first..=i {
         let b = &mut p.b[j];
         let (lo, hi) = (if j == first { at + 1 } else { 0 }, if j == i { end } else { b.s.len() });
         for k in lo..hi {
-            if let S::Set(d, v) = b.s[k].1.clone() {
-                if let E::Mem { p: ptr, off, n } = &*d {
+            if b.s[k].1.uses(id) == 0 { continue; }
+            if let S::Set(d, v) = b.s[k].1.map(&mut |e| stored(e, id, &parts)) {
+                let (m, pos, size) = match &*d { E::Bits { e, pos, size } => (e.clone(), *pos, Some(*size)), _ => (d.clone(), 0, None) };
+                if let E::Mem { p: ptr, off, n } = &*m {
                     let ptr = if let E::Lp(q) = &**ptr { q } else { ptr };
-                    if matches!(&**ptr, E::Tmp { id: j, .. } if *j == id) {
-                        let t = match parts.iter().find(|p| p.0 == *off && p.1 == *n) {
-                            Some(p) => p.2.clone(),
-                            None => { let f = fs.iter().find(|f| f.0 == *off && f.1 == *n); let t = cx.new_tmp(*n, f.map_or(0, |f| f.2.ty)); parts.push((*off, *n, t.clone())); t }
+                    // a word stored on into the ones after it fills them
+                    if let (E::Tmp { id: j, .. }, E::Mem { p: q, off: o, n: m }, None) = (&**ptr, &*v, size) {
+                        let q = if let E::Lp(q) = &**q { q } else { q };
+                        if *j == id && q == ptr && o + 1 == *off && m == n {
+                            if let Some(w) = parts.iter().rev().find(|q| q.0 <= o * 16 && o * 16 < q.0 + q.1).filter(|w| w.0 % 16 == 0 && w.1 % 16 == 0) {
+                                let w = x(sub_e(w.2.clone(), o - w.0 / 16, 1));
+                                parts.push((o * 16, (n + 1) * 16, x(E::All(w, n + 1))));
+                                b.s[k].1 = S::Do(x(E::K(0)));
+                                continue;
+                            }
+                        }
+                    }
+                    if matches!(&**ptr, E::Tmp { id: j, .. } if *j == id) && v.uses_tmp(id) == 0 {
+                        let (bit, bits) = (off * 16 + pos, size.unwrap_or(n * 16));
+                        let was = parts.iter().position(|p| p.0 == bit && p.1 == bits);
+                        let t = match was {
+                            Some(k) => parts.remove(k),
+                            None => { let f = fs.iter().find(|f| f.0 * 16 == bit && f.1 * 16 == bits); (bit, bits, cx.new_tmp(if size.is_some() { 1 } else { *n }, f.map_or(0, |f| f.2.ty))) }
                         };
-                        b.s[k].1 = S::Set(t, v);
+                        parts.push(t.clone());
+                        b.s[k].1 = S::Set(t.2, v);
                         continue;
                     }
                 }
             }
+            b.s[k].1 = b.s[k].1.map(&mut |e| stored(e, id, &parts));
             if b.s[k].1.uses(id) > 0 { bail!("a large argument record used as a whole: {:?}", b.s[k].1) }
         }
     }
     p.b[first].s.remove(at);
-    parts.sort_by_key(|p| p.0);
+    for b in &mut p.b[first..=i] { b.s.retain(|s| !matches!(&s.1, S::Do(e) if matches!(&**e, E::K(_)))); }
     let mut out = vec![];
-    for (off, n, _) in fs {
-        let mut at = *off;
-        let mut v = vec![];
-        while at < off + n {
-            let Some(q) = parts.iter().rev().find(|q| q.0 <= at && at < q.0 + q.1) else { bail!("a large argument record with nothing at word {at}") };
-            let k = (q.0 + q.1).min(off + n) - at;
-            v.push(x(sub_e(q.2.clone(), at - q.0, k)));
-            at += k;
+    for (off, n, f) in fs {
+        let (lo, hi) = (off * 16, (off + n) * 16);
+        // the pieces of the field that each part is the last to give a value
+        let mut st: Vec<(u32, u32, X)> = vec![];
+        let mut at = lo;
+        while at < hi {
+            let Some(q) = parts.iter().rev().find(|q| q.0 <= at && at < q.0 + q.1) else { at += 1; continue };
+            let mut to = at + 1;
+            while to < (q.0 + q.1).min(hi) && parts.iter().rev().find(|k| k.0 <= to && to < k.0 + k.1).is_some_and(|k| std::ptr::eq(k, q)) { to += 1; }
+            let v = if at == q.0 && to == q.0 + q.1 { q.2.clone() }
+                else if at % 16 == 0 && to % 16 == 0 && q.0 % 16 == 0 { x(sub_e(q.2.clone(), (at - q.0) / 16, (to - at) / 16)) }
+                else { bail!("a part of a word of a large argument record") };
+            st.push((at - lo, to - at, v));
+            at = to;
         }
-        out.push(x(cat_e(v)));
+        let whole = st.iter().all(|f| f.0 % 16 == 0 && f.1 % 16 == 0) && st.iter().map(|f| f.1).sum::<u32>() == hi - lo;
+        out.push(if whole { x(cat_e(st.into_iter().map(|f| f.2).collect())) } else { x(E::Row { t: f.ty, st: right(cx, f.ty, st), n: *n }) });
     }
     Ok(out)
+}
+
+/// Words read back from the record in the frame `id`, where they are known.
+fn stored(e: &X, id: u32, parts: &[(u32, u32, X)]) -> X {
+    if let E::Mem { p, off, n } = &**e {
+        let q = if let E::Lp(q) = &**p { q } else { p };
+        if matches!(&**q, E::Tmp { id: i, .. } if *i == id) {
+            let (lo, hi) = (off * 16, (off + n) * 16);
+            if let Some(q) = parts.iter().rev().find(|q| q.0 < hi && lo < q.0 + q.1) {
+                if q.0 <= lo && hi <= q.0 + q.1 && q.0 % 16 == 0 { return x(sub_e(q.2.clone(), off - q.0 / 16, *n)); }
+            }
+            return e.clone();
+        }
+    }
+    if e.uses_tmp(id) == 0 { return e.clone(); }
+    x(e.map(&mut |k| stored(k, id, parts)))
+}
+
+/// The parts of a record narrower than its word, which is at the word's right.
+fn right(cx: &Cx, t: u32, st: Vec<(u32, u32, X)>) -> Vec<(u32, u32, X)> {
+    let bits = cx.sym.map_or(16, |s| s.bits(t));
+    if bits >= 16 || bits == 0 || st.iter().any(|f| f.0 + f.1 > 16 || f.0 + f.1 <= 16 - bits) { return st; }
+    let gap = 16 - bits;
+    st.into_iter().map(|(at, n, v)| if at >= gap { (at - gap, n, v) } else { (0, at + n - gap, v) }).collect()
 }

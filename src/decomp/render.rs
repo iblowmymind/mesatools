@@ -189,7 +189,8 @@ impl<'c, 'a> Ren<'c, 'a> {
                 let (_, r) = self.widths(st);
                 if want != 0 && s.words(want) == *n && !s.is_unspec(want) { fit(format!("LOOPHOLE[{r}, {}]", s.type_text(want)), PRIM, want) } else if *n <= 2 { v(format!("LOOPHOLE[{r}, {}]", raw_type(*n)), PRIM, if *n == 1 { T_UNSPEC } else { 0 }) } else { v(r, PRIM, 0) }
             }
-            E::Row { t, st, .. } => match self.fields_value(*t, st, 0) { Some(r) => v(r, PRIM, *t), None => { self.bad("a record's fields"); v("[]", PRIM, *t) } },
+            E::Row { t, st, .. } if st.is_empty() => v("NULL", PRIM, *t),
+            E::Row { t, st, .. } => match self.fields_value(*t, st, 0).or_else(|| self.split_constants(*t, st.clone()).and_then(|st| self.fields_value(*t, &st, 0))) { Some(r) => v(r, PRIM, *t), None => { self.bad(format!("a record's fields{}", if std::env::var_os("DBG").is_some() { format!("{} {st:?}", self.s.type_text(*t)) } else { String::new() })); v("[]", PRIM, *t) } },
             E::All(a, n) => {
                 if let E::K(k) = &**a { if want != 0 && s.words(want) == *n { if let Some(t) = self.const_words(want, &vec![*k; *n as usize]) { return fit(t, PRIM, want); } } }
                 let u = s.under(want);
@@ -1286,6 +1287,15 @@ impl<'c, 'a> Ren<'c, 'a> {
         let st: Vec<(u32, u32, X)> = st.iter().flat_map(|k| if fs.contains(&(k.0, k.1)) { vec![k.clone()] } else { split(k) }).collect();
         let mut out = vec![];
         for x0 in &st {
+            // a BOOLEAN over several fields: the ones before its own are 0
+            if matches!(&*x0.2, E::Bin { op, .. } if op.is_rel()) || matches!(&*x0.2, E::Not(_) | E::AndIf(..) | E::OrIf(..)) {
+                let mine: Vec<(u32, u32)> = fs.iter().filter(|f| f.0 >= x0.0 && f.0 + f.1 <= x0.0 + x0.1).copied().collect();
+                if let [zeros @ .., (at, 1)] = &mine[..] { if at + 1 == x0.0 + x0.1 && mine.iter().map(|f| f.1).sum::<u32>() == x0.1 {
+                    out.extend(zeros.iter().map(|f| (f.0, f.1, x(E::K(0)))));
+                    out.push((*at, 1, x0.2.clone()));
+                    continue;
+                } }
+            }
             if !matches!(&*x0.2, E::K(_) | E::KK(_)) || fs.contains(&(x0.0, x0.1)) { out.push(x0.clone()); continue; }
             let mut left = match &*x0.2 { E::K(k) => *k as u32, E::KK(k) => *k, _ => 0 };
             for &(b, n) in &fs {

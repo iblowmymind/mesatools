@@ -52,6 +52,7 @@ struct Slot { e: X, k: u32, n: u32,
 pub struct Lifter<'c, 'a> {
     cx: &'c Cx<'a>,
     kind: Kind,
+    body: u32,
     scope: Scope,
     has_link: bool,
     st: Vec<Slot>,
@@ -305,7 +306,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
         for n in tries {
             let mark = cx.next_tmp.get();
             let param = cx.new_tmp(n.max(1), 0);
-            let mut l = Lifter { cx, kind, scope: sc.clone(), has_link: matches!(kind, Kind::Catch(_)), st: vec![], sp: 0, again: None, stored: (false, false), last: vec![], kept: None, start, out: vec![], pc: start, taken: BTreeSet::new(), param, nparams: n, entry: start, results: nr };
+            let mut l = Lifter { cx, kind, body, scope: sc.clone(), has_link: matches!(kind, Kind::Catch(_)), st: vec![], sp: 0, again: None, stored: (false, false), last: vec![], kept: None, start, out: vec![], pc: start, taken: BTreeSet::new(), param, nparams: n, entry: start, results: nr };
             match l.run(start, body, extra) {
                 Ok(p) => return Ok(p),
                 Err(e) => { cx.next_tmp.set(mark); err = e; if !err.to_string().contains("underflow") { break; } }
@@ -582,6 +583,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
         if self.kept == Some((self.sp, self.sp + v.words() as usize)) { self.cx.chained.borrow_mut().insert(self.pc); }
         self.stored.0 = true;
         self.last = vec![(dx.clone(), self.sp)];
+        if let (E::Loc { lvl: 0, wd, v: 0, .. }, E::PDesc(e)) = (&*dx, &*v) { self.cx.nested.borrow_mut().insert((self.body, *wd), *e); }
         self.emit(S::Set(dx, v));
     }
 
@@ -813,8 +815,21 @@ impl<'c, 'a> Lifter<'c, 'a> {
         (-low) as u32
     }
 
+    /// The type of a procedure in a frame, called with that frame's descriptor
+    /// for it.
+    fn local_proc(&self, to: &Callee) -> Option<Ty> {
+        let (Callee::Value(d), Some(s)) = (to, self.cx.sym) else { return None };
+        let E::Cat(v) = &**d else { return None };
+        let [a, z] = &v[..] else { return None };
+        let (E::LA { lvl, wd, v: 0 }, E::K(0)) = (&**a, &**z) else { return None };
+        let mut b = self.body;
+        for _ in 0..*lvl { if b == NO_BODY || b == BT_NULL { return None; } b = outer(s, b); }
+        let e = *self.cx.nested.borrow().get(&(b, *wd))?;
+        self.cx.procs.get(&e).map(|&i| s.st.id_type(i))
+    }
+
     fn call(&mut self, to: Callee, pc: usize, f: Option<&Flow>) -> Result<Vec<X>> {
-        let t = self.cx.callee_type(&to);
+        let t = self.local_proc(&to).unwrap_or_else(|| self.cx.callee_type(&to));
         let sizes = |out: bool| -> Option<Vec<u32>> { let s = self.cx.sym?; Some(large(s.args(t, out)?.iter().map(|f| s.words(f.ty)).collect(), 12)) };
         let mut args_w = sizes(false);
         let res_w = sizes(true);
@@ -1105,7 +1120,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
     fn blt(&mut self, d: X, c: X, s: BltFrom, code: Vec<u8>) {
         if let E::K(n) = &*c {
             let n = *n as u32;
-            let v = match &s { BltFrom::Ptr(s) => Some(self.deref(s.clone(), 0, n)), BltFrom::Code(s) => match &**s { E::K(w) => Some(E::Code { wd: *w as u32, i: None, n }), _ => None } };
+            let v = match &s { BltFrom::Ptr(s) => Some(self.deref(s.clone(), 0, n)), BltFrom::Code(s) => code_at(&self.table(s), 0).map(|c| if let E::Code { wd, i, .. } = c { E::Code { wd, i, n } } else { c }) };
             if let (Some(v), true) = (v, n > 0) {
                 let d = self.deref(d.clone(), 0, n);
                 // a copy from and to the same storage fills it
