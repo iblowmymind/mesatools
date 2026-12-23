@@ -2094,7 +2094,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 // raw words take the type of the value
                 if ty == 0 || self.s.is_unspec(ty) && t.starts_with("LOOPHOLE[") { let w = self.cx.ty(x); if w != 0 && self.s.words(w) == n && !self.transient(w) && (matches!(&**d, E::Mem { .. }) || n > 2) { let y = self.storage(d, w); if y.ty != 0 { t = y.s; ty = y.ty; } } }
                 let ty = if ty != 0 && self.s.words(ty) != n && !(self.s.words(ty) == 1 && n == 1) { 0 } else { ty };
-                vec![format!("{t} ← {}", if ty == 0 { let y = self.expr(x, ty); if !t.ends_with(".BASE") { y } else if y == "LONG[0]" { "NIL".into() } else if y.contains("NEW[") { format!("LOOPHOLE[{y}]") } else { y } } else { self.given(x, ty) })]
+                vec![format!("{t} ← {}", if ty == 0 { let y = self.expr(x, ty); if t.ends_with("LONG UNSPECIFIED]^") && self.s.tag(self.cx.ty(x)) == tc::TRANSFER { format!("LOOPHOLE[{y}, LONG UNSPECIFIED]") } else if !t.ends_with(".BASE") { y } else if y == "LONG[0]" { "NIL".into() } else if y.contains("NEW[") { format!("LOOPHOLE[{y}]") } else { y } } else { self.given(x, ty) })]
             }
             S::Extract(ds, x) => {
                 let fs = if let E::Call(c) = &**x { self.call_results(c) } else { vec![] };

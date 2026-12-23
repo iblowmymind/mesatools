@@ -235,7 +235,7 @@ fn flow(code: &[u8], start: usize, extra: &[usize]) -> Result<Flow> {
             if pc >= code.len() { bail!("the code runs off its end") }
             let i = decode(code, pc);
             let len = full_len(code, pc);
-            if pc + len > code.len() || i.name.starts_with('?') || i.name.starts_with("ESC") { bail!("undefined instruction at {pc:#x}") }
+            if pc + len > code.len() || i.name.starts_with('?') || i.name.starts_with("ESC") && !(code[pc] == 0o370 && esc_shape(code[pc + 1]).is_some()) { bail!("undefined instruction at {pc:#x}") }
             let next = pc + len;
             let mut stop = is_goto(&i.name) || i.name == "RET" || i.name == "JS";
             if let Some(t) = jump_target(&i) {
@@ -275,13 +275,16 @@ pub fn konst(i: &Inst) -> Option<u16> {
 /// widths, result words.
 fn esc_shape(a: u8) -> Option<(&'static [u32], u32)> {
     Some(match a {
-        0o6 => (&[2, 2, 2], 0), 0o7 => (&[1], 0), 0o10 => (&[1, 1], 0), 0o11 => (&[1, 1], 3),
+        0o6 => (&[2, 2, 2], 0), 0o7 => (&[2, 2, 1], 0), 0o10 => (&[2, 1], 3), 0o11 => (&[2], 3),
         0o12 => (&[1], 1), 0o13 => (&[1], 0), 0o17 => (&[1], 0), 0o20 | 0o21 => (&[], 0),
         0o47 => (&[2, 1, 2], 0), 0o50 => (&[2, 1, 2], 1), 0o51 => (&[1, 1, 2], 1),
         0o52 => (&[1, 1, 2], 1), 0o53 => (&[1], 0), 0o54 => (&[1, 1, 2, 1, 1, 1, 1], 1), 0o55 | 0o56 => (&[2, 1, 1, 2, 1], 0), 0o57 => (&[], 2),
         0o100..=0o103 | 0o112 => (&[2, 2], 2), 0o104 => (&[2, 2], 1), 0o105 | 0o106 | 0o113 | 0o116 => (&[2], 2), 0o107 | 0o110 | 0o114 | 0o115 => (&[2], 1), 0o111 => (&[1], 1), 0o117 => (&[2, 1], 2),
         0o165 => (&[2], 0), 0o175 => (&[], 2), 0o160..=0o163 | 0o167 => (&[1], 0), 0o164 => (&[1], 0), 0o166 => (&[1], 0), 0o170..=0o173 | 0o177 => (&[], 1), 0o174 | 0o176 => (&[], 1),
-        0o200 => (&[1], 1), 0o201 => (&[1, 1], 0), 0o207 => (&[1], 1), 0o210 => (&[1, 1, 1, 1], 1), 0o211 => (&[1], 0), 0o212 => (&[1, 2, 1, 1], 0), 0o213 => (&[], 0),
+        0o200 => (&[1], 1), 0o201 => (&[1, 1], 0), 0o207 => (&[1], 1), 0o210 => (&[1, 1, 1, 1], 1), 0o211 => (&[1], 0), 0o212 => (&[1, 2, 1, 1], 0), 0o206 => (&[2], 0),
+        0o240 | 0o241 | 0o243 | 0o244 | 0o257 => (&[2], 0), 0o242 => (&[2], 2), 0o245 | 0o246 => (&[3, 1, 1], 4), 0o247 => (&[3, 1, 1, 1], 0),
+        0o250 => (&[3, 3, 1, 3, 1], 0), 0o251 => (&[3, 1, 1], 0), 0o252 => (&[3, 1], 3), 0o253 | 0o254 => (&[2, 1], 0), 0o255 => (&[2, 1, 2, 1], 0),
+        0o260 => (&[2, 2, 1], 2), 0o261 => (&[2, 1], 1), 0o262 => (&[2, 2, 1], 0), 0o263 => (&[2, 1, 1], 0), 0o300 => (&[2], 0), 0o213 => (&[], 0),
         _ => return None,
     })
 }
@@ -1170,6 +1173,15 @@ impl<'c, 'a> Lifter<'c, 'a> {
                 self.push(x(E::Inst { code, args: vec![l, c], n: 1 }));
             }
             0o4 | 0o5 => { let c = self.pop(2)?; self.flush_reads(); self.emit(S::Notify(c, a == 5)); }
+            // a call of a PORT, whose address is the control link
+            0o15 => {
+                let d = self.pop(2)?;
+                let p = match &*d { E::Cat(v) if v.len() == 2 && matches!(&*v[1], E::K(0)) => v[0].clone(), _ => bail!("PO at {:#x}", i.pc) };
+                let port = x(self.deref(p, 0, 4));
+                self.call(Callee::Value(port), i.pc + i.len, Some(f))?;
+                if self.st[..self.sp].iter().any(|s| s.at < i.pc) { bail!("a PORT called as one of another type") }
+            }
+            0o14 if i.pc >= 2 && code[i.pc - 2] == 0o370 && code[i.pc - 1] == 0o15 => {}
             0o22 => self.bin(Op::Xor, Num::Any, 1)?,
             0o23 => self.bin(Op::And, Num::Any, 2)?,
             0o24 => self.bin(Op::Or, Num::Any, 2)?,
