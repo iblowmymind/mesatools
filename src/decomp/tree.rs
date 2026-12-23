@@ -11,6 +11,7 @@ use super::opt::preds;
 use super::place::Cx;
 use super::sym::Sym;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Head {
@@ -132,6 +133,7 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
         let (p, q) = span(a);
         p != usize::MAX && p < hi && q >= lo && extra.catches.get(&k).is_some_and(|b| count(b, &A::Goto(label)) > 0)
     });
+    let mut single = vec![];
     for &(k, lo, hi) in extra.enables.iter().rev() {
         let within = |a: &A| { let (p, q) = span(a); p != usize::MAX && lo <= p && q < hi };
         let part = |a: &A| { let (p, q) = span(a); p != usize::MAX && p < hi && q >= lo };
@@ -147,8 +149,15 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
             swap(&mut body, &A::Goto(h), &A::Next(h), true);
             enclose(b, &inside, &|_| false, &mut |b| A::Enable(k, vec![A::Catch(k, body.clone())].into_iter().chain(b).collect()));
         }) { continue; } }
+        let was = v.clone();
         enclose(&mut v, &inside, &|_| false, &mut |b| { if b.iter().any(|a| part(a) && !within(a) && calls(a, lo, hi)) { wide = true; } A::Enable(k, vec![A::Catch(k, body.clone())].into_iter().chain(b).collect()) });
-        if wide { extra.spill.set(true); }
+        if wide {
+            // the phrase goes to each part, or each call, that it is for
+            v = was;
+            let mut n = 0;
+            if !by_parts(&mut v, k, (lo, hi), &body, &mut n) || n > 8 { extra.spill.set(true); }
+            single.push(k);
+        }
     }
     turns(&mut v, &mut vec![], &c.header);
     let mut fresh = Seen { label: n, spans: loops.iter().map(|(&h, set)| (h, (set.iter().map(|&k| b[k].pc).min().unwrap(), set.iter().map(|&k| b[k].pc).max().unwrap()))).collect() };
@@ -163,7 +172,120 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
     for b in extra.catches.values() { each(b, &mut |e| tmps_in(e, &mut n)); }
     limits(&mut v, &n);
     outer_loops(&mut v, None, &mut BTreeMap::new(), &mut fresh.label);
+    // one phrase is written the same everywhere
+    for k in single {
+        let mut first: Option<Vec<A>> = None;
+        phrases(&v, k, &mut |b| match &first { None => first = Some(b.to_vec()), Some(f) => if f != b { extra.spill.set(true); } });
+    }
     v
+}
+fn phrases(v: &[A], k: u32, f: &mut dyn FnMut(&[A])) {
+    for a in v { match a {
+        A::Catch(q, b) => { if *q == k { f(b); } phrases(b, k, f); }
+        A::If(_, a, b) | A::Block(_, a, b) => { phrases(a, k, f); phrases(b, k, f); }
+        A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) => phrases(b, k, f),
+        A::Select(_, v, d) => { for a in v { phrases(&a.1, k, f); } phrases(d, k, f); }
+        _ => {}
+    } }
+}
+
+/// Several ENABLEs of the same catch phrase, around the statements of which
+/// all calls are at its pcs, and the phrase in calls that share a statement
+/// with others.
+fn by_parts(v: &mut Vec<A>, k: u32, at: (usize, usize), body: &[A], n: &mut usize) -> bool {
+    let sides = |a: &A| {
+        let (mut i, mut o) = (0, 0);
+        each(std::slice::from_ref(a), &mut |e| e.count(&mut |e| if let E::Call(c) = e { if c.pc != 0 { if (at.0..at.1).contains(&(c.pc as usize)) { i += 1; } else { o += 1; } } }));
+        (i, o)
+    };
+    // (a statement goes with its own catch phrases)
+    let mut units: Vec<Vec<A>> = vec![];
+    let mut open = false;
+    for a in std::mem::take(v) { let c = matches!(a, A::Catch(..)); if open { units.last_mut().unwrap().push(a); } else { units.push(vec![a]); } open = c; }
+    let mut out: Vec<A> = vec![];
+    let mut run: Vec<A> = vec![];
+    let mut idle: Vec<A> = vec![];
+    fn close(run: &mut Vec<A>, out: &mut Vec<A>, k: u32, body: &[A], n: &mut usize) {
+        if run.is_empty() { return; }
+        *n += 1;
+        out.push(A::Enable(k, vec![A::Catch(k, body.to_vec())].into_iter().chain(run.drain(..)).collect()));
+    }
+    for mut u in units {
+        let s = sides(u.last().unwrap());
+        match s {
+            (0, 0) => { if run.is_empty() { out.extend(u); } else { idle.extend(u); } }
+            (_, 0) => { run.append(&mut idle); run.extend(u); }
+            _ => {
+                close(&mut run, &mut out, k, body, n);
+                out.append(&mut idle);
+                if s.0 > 0 {
+                    let mut a = u.pop().unwrap();
+                    let ok = match &mut a {
+                        A::Block(_, a, b) => by_parts(a, k, at, body, n) && by_parts(b, k, at, body, n),
+                        A::Loop(_, Head::Ever, b) | A::Enable(_, b) | A::Scope(_, b) => by_parts(b, k, at, body, n),
+                        A::If(c, a, b) if sides(&A::Resume(vec![c.clone()])).0 == 0 => by_parts(a, k, at, body, n) && by_parts(b, k, at, body, n),
+                        A::Select(e, arms, d) if sides(&A::Resume(std::iter::once(e.clone()).chain(arms.iter().flat_map(|a| a.0.clone())).collect())).0 == 0 => arms.iter_mut().all(|a| by_parts(&mut a.1, k, at, body, n)) && by_parts(d, k, at, body, n),
+                        _ => { u.push(a); if !by_calls(&mut u, k, at, body, n) { return false; } out.extend(u); continue; }
+                    };
+                    if !ok { return false; }
+                    u.push(a);
+                }
+                out.extend(u);
+            }
+        }
+    }
+    close(&mut run, &mut out, k, body, n);
+    out.append(&mut idle);
+    *v = out;
+    true
+}
+
+/// Catch phrase `k` in each call at the pcs of its ENABLE, for one that can't
+/// be put around statements.  False if a call has one already, or is where
+/// none can be.
+fn by_calls(v: &mut Vec<A>, k: u32, at: (usize, usize), body: &[A], n: &mut usize) -> bool {
+    let mine = |e: &E| matches!(e, E::Call(c) if (at.0..at.1).contains(&(c.pc as usize)));
+    let mut out = vec![];
+    for a in std::mem::take(v) {
+        let (mut here, mut ok) = (0, true);
+        fn mark(e: &X, mine: &dyn Fn(&E) -> bool, k: u32, here: &mut usize, ok: &mut bool) -> X {
+            let y = x(e.map(&mut |e| mark(e, mine, k, here, ok)));
+            if !mine(e) { return y; }
+            let E::Call(c) = &*y else { return y };
+            if c.catch.is_some() { *ok = false; }
+            *here += 1;
+            x(E::Call(Rc::new(Call { catch: Some(k), ..(**c).clone() })))
+        }
+        let mut f = |e: &X| mark(e, &mine, k, &mut here, &mut ok);
+        let a = match a {
+            A::S(pc, s) => A::S(pc, s.map(&mut f)),
+            A::Ret(pc, r) => A::Ret(pc, r.iter().map(&mut f).collect()),
+            A::If(c, mut a, mut b) => { let c = f(&c); if !by_calls(&mut a, k, at, body, n) || !by_calls(&mut b, k, at, body, n) { return false; } A::If(c, a, b) }
+            A::Block(l, mut a, mut b) => { if !by_calls(&mut a, k, at, body, n) || !by_calls(&mut b, k, at, body, n) { return false; } A::Block(l, a, b) }
+            A::Loop(l, h, mut b) => {
+                let mut any = false;
+                if let [A::Loop(_, _, _)] = &map(&[A::Loop(l, h.clone(), vec![])], &mut |e| { any |= e.any(&mut |e| mine(e)); e.clone() })[..] { if any { return false; } }
+                if !by_calls(&mut b, k, at, body, n) { return false; }
+                A::Loop(l, h, b)
+            }
+            A::Select(e, arms, mut d) => {
+                let e = f(&e);
+                let mut to = vec![];
+                for (t, mut b) in arms { if t.iter().any(|t| t.any(&mut |e| mine(e))) || !by_calls(&mut b, k, at, body, n) { return false; } to.push((t, b)); }
+                if !by_calls(&mut d, k, at, body, n) { return false; }
+                A::Select(e, to, d)
+            }
+            A::Enable(q, mut b) => { if !by_calls(&mut b, k, at, body, n) { return false; } A::Enable(q, b) }
+            A::Scope(q, mut b) => { if !by_calls(&mut b, k, at, body, n) { return false; } A::Scope(q, b) }
+            a => a,
+        };
+        if !ok { return false; }
+        *n += here;
+        for _ in 0..here { out.push(A::Catch(k, body.to_vec())); }
+        out.push(a);
+    }
+    *v = out;
+    true
 }
 
 /// LOOP is for the innermost loop: the next turn of a loop around that is a

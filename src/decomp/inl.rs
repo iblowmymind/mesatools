@@ -102,7 +102,7 @@ type Body = Option<(Vec<S>, Vec<X>, Option<(X, bool)>)>;
 /// Compile the procedures' calls, and lift them.
 fn compiled(u: &Unit, mut v: Vec<Try>, s: &Sym) -> Vec<(Try, Body)> {
     let mut out = vec![];
-    for round in 0..6 {
+    for _ in 0..6 {
         if v.is_empty() { break; }
         let (mut dir, mut imports, mut shares) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         for t in &v { dir.insert(t.real.clone()); dir.extend(t.used.iter().cloned()); imports.insert(t.real.clone()); shares.extend(t.shares.iter().cloned()); }
