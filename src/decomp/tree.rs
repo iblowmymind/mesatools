@@ -1053,7 +1053,21 @@ fn tidy(v: Vec<A>, fresh: &mut Seen) -> Vec<A> {
                             let h = for_loop(id, &Head::Ever, &b2, &out)?.0;
                             (seq || matches!(h, Head::For { .. })).then(|| (b2, a.clone()))
                         };
-                        let found = turn(n.saturating_sub(2), false).or_else(|| turn(0, true)).or_else(|| turn(1, true));
+                        // where the code of a way out lies: behind the loop's, or in it
+                        // (RETURN of the results as they are is behind everything)
+                        let bare = |a: &A| matches!(a, A::If(_, b, _) if matches!(&b[..], [A::Ret(_, v)] if v.iter().all(|x| matches!(&**x, E::Loc { .. }))));
+                        let lies = |k: usize| -> Option<bool> {
+                            let A::If(_, a, _) = body.get(k)? else { return None };
+                            let (lo, _) = extent(a)?;
+                            let rest: Vec<A> = body.iter().enumerate().filter(|x| x.0 != k && !bare(x.1)).map(|x| x.1.clone()).collect();
+                            let (_, hi) = extent(&rest)?;
+                            Some(lo > hi)
+                        };
+                        let k2 = n.saturating_sub(2);
+                        // (a way out in the middle isn't the loop's own when another stands behind)
+                        let inner = |k: usize| lies(k) == Some(false) && [k2, 0, 1].iter().any(|&q| q != k && body.get(q).is_some_and(|a| !bare(a)) && lies(q) == Some(true) && turn(q, true).is_some());
+                        let found = turn(k2, false).or_else(|| [0, 1].into_iter().filter(|&k| !inner(k)).find_map(|k| turn(k, true)))
+                            .or_else(|| [k2, 0, 1].into_iter().filter(|&k| lies(k) == Some(true)).find_map(|k| turn(k, true)));
                         if let Some((mut b2, a)) = found {
                             // the other ways out go around it: the FINISHED part
                             if count(&body, &A::Exit(id)) > 0 {
