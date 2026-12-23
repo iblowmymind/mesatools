@@ -1177,6 +1177,8 @@ impl<'c, 'a> Ren<'c, 'a> {
         if u == 0 { return None; }
         match s.st.cons_tag(u) {
             tc::RECORD if !s.is_string_body(t) => {
+                // one variant: a record of the whole type
+                if s.st.rec_linked(u) && s.st.rec_link_type(u) != t { return self.construct(s.st.rec_link_type(u), part); }
                 let fs = s.fields(t);
                 if fs.iter().any(|f| s.tag(f.ty) == tc::UNION) { return if s.enough(t) { self.with_variant(t, part) } else { None }; }
                 if fs.is_empty() || !s.complete(t) { return None; }
