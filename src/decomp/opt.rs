@@ -1167,6 +1167,24 @@ fn zones(cx: &Cx, p: &mut Proc) -> bool {
                     }
                 }
             }
+            // v ← NEW; v^ ← x, the pointer staying on the stack: something
+            // that is no record, or a sequence whose length is its first word
+            if let (S::Set(t, c), Some((pc, S::Set(q, n)))) = (&b.s[k].1, b.s.get(k + 1)) {
+                if let (E::Loc { .. } | E::Glo { .. }, E::Call(c), E::Mem { p, off: 0, n: w }, Some(s)) = (&**t, &**c, &**q, cx.sym) {
+                    let kept = cx.rows.borrow().get(pc).is_some_and(|r| r.keep && !matches!(&*r.p, E::Loc { v: 1.., .. }));
+                    if c.to == Callee::Sys(SYS_NEW) && c.args.len() == 2 && p == t && kept && !n.acts() && !n.any(&mut |e| *e == **t) {
+                        let r = s.referent(cx.ty(t)).map_or(0, |r| r.0);
+                        let whole = r != 0 && !s.is_unspec(r) && !matches!(s.tag(r), crate::mesac::symtab::tc::RECORD | crate::mesac::symtab::tc::ARRAY) && s.words(r) == *w && matches!(&*c.args[1], E::K(k) if *k as u32 == *w);
+                        if whole || (r == 0 || s.is_unspec(r)) && counted(&c.args[1], n) {
+                            let mut c = (**c).clone();
+                            c.args.push(map_ptr(&x(E::Set(q.clone(), n.clone())), 0));
+                            b.s[k].1 = S::Set(t.clone(), x(E::Call(c.into())));
+                            b.s.remove(k + 1);
+                            ch = true;
+                        }
+                    }
+                }
+            }
             // t ← NEW; t^... ← v; ...
             if let S::Set(t, c) = &b.s[k].1 {
                 if let (E::Tmp { id, .. }, E::Call(c)) = (&**t, &**c) {
@@ -1199,6 +1217,10 @@ fn zones(cx: &Cx, p: &mut Proc) -> bool {
         }
     }
     ch
+}
+/// Whether `e` is the words of a sequence of `n` words after its length.
+pub fn counted(e: &X, n: &X) -> bool {
+    match (&**e, &**n) { (E::K(e), E::K(n)) => *n > 0 && *e == n.wrapping_add(1), (E::Bin { op: Op::Add, a, b, .. }, _) => a == n && matches!(&**b, E::K(1)), _ => false }
 }
 /// Whether `e` is the words of a string's body for `n` characters.
 fn string_room(e: &X, n: &X) -> bool {
