@@ -334,6 +334,31 @@ fn far(theirs: &Side, ours: &Side) -> BTreeMap<u32, usize> {
     r
 }
 
+/// The module of a BCD of its own, compiled again and written so that it
+/// compiles to the same code as far as can be; and how many of its procedures
+/// do, of how many.  Or why it can't be compiled.
+pub fn checked(u: &Unit, bcd: &[u8]) -> Result<(Output, usize, usize), String> {
+    let n = crate::harness::needs(bcd).map_err(|e| format!("{e:#}"))?;
+    let there = |f: &str| u.search.iter().any(|d| std::fs::read_dir(d).is_ok_and(|mut l| l.any(|e| e.is_ok_and(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(f)))));
+    let missing: Vec<&str> = n.files.iter().map(|f| f.0.as_str()).filter(|f| !there(f)).collect();
+    if !missing.is_empty() { return Err(format!("no {} (give their directories with -I)", missing.join(", "))); }
+    let opts = crate::mesac::Options {
+        switches: n.switches.clone(), search: u.search.clone(), source_name: n.source.0.clone(),
+        object_name: n.object_name.clone(), source_version: n.source.1, object_version: n.object, compiler: n.compiler, ..Default::default()
+    };
+    let compile = |t: Vec<u8>| super::check::within(t, opts.clone(), 20).and_then(|c| c.ok()?.ok()?.object);
+    // (what the compiler says of a way that is wrong is of no use)
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let o = module(u, bcd, &compile);
+    let again = compile(source_bytes(&o.text));
+    std::panic::set_hook(hook);
+    let Some(theirs) = side(bcd) else { return Err("it has no symbols".into()) };
+    let Some(ours) = again.and_then(|b| side(&b)) else { return Err("the source as decompiled has errors".into()) };
+    let far = far(&theirs, &ours);
+    Ok((o, far.values().filter(|&&d| d == 0).count(), theirs.procs.len()))
+}
+
 /// The module written so that as many procedures as can be compile to what
 /// they were.  `compile` gives the object of a source text.
 pub fn module(u: &Unit, original: &[u8], compile: &dyn Fn(Vec<u8>) -> Option<Vec<u8>>) -> Output {

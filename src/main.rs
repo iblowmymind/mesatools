@@ -93,6 +93,10 @@ enum Cmd {
         /// (repeatable; the input's own directory is searched too)
         #[arg(short = 'I', long)]
         search: Vec<PathBuf>,
+        /// Write the source as it first comes out, without compiling it to see whether it gives
+        /// the same code and trying other ways to write what doesn't
+        #[arg(long)]
+        once: bool,
         /// Hidden: print the symbol table instead
         #[arg(long, hide = true)]
         dump_symbols: bool,
@@ -608,12 +612,13 @@ fn run(cmd: Cmd) -> Result<()> {
             }
             write_out(&output, &text)
         }
-        Cmd::Decompile { input, output, symbols, module, mut search, dump_symbols, archive_test } => {
+        Cmd::Decompile { input, output, symbols, module, mut search, once, dump_symbols, archive_test } => {
             if archive_test { print!("{}", decomp::check::run(&input)?); return Ok(()); }
             let mut syms = Vec::new();
             for s in &symbols { syms.push(read_symbols(s)?); }
             let bytes = std::fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
             let name = input.display().to_string();
+            let mut whole = None;
             let units = match bcd::Bcd::parse(&words::to_words(&bytes)) {
                 Ok(b) => decomp::input::from_bcd(&b, &name, &syms, module.as_deref()),
                 Err(e) if input.extension().is_some_and(|x| x.eq_ignore_ascii_case("bcd")) => return Err(e),
@@ -621,7 +626,7 @@ fn run(cmd: Cmd) -> Result<()> {
                     let text = String::from_utf8_lossy(&bytes);
                     match asm::embedded_bcd(&text, &name, false)? {
                         // a full listing has the whole BCD, symbols too
-                        Some(e) => decomp::input::from_bcd(&e.bcd, &name, &syms, module.as_deref()),
+                        Some(e) => { whole = Some(words::to_bytes(&e.bcd.file)); decomp::input::from_bcd(&e.bcd, &name, &syms, module.as_deref()) }
                         None => decomp::input::from_listing(&text, &name, &syms, module.as_deref(), false)?,
                     }
                 }
@@ -630,7 +635,16 @@ fn run(cmd: Cmd) -> Result<()> {
             search.extend(input.parent().map(|p| if p.as_os_str().is_empty() { PathBuf::from(".") } else { p.to_path_buf() }));
             for (_, u) in units { let u = decomp::input::Unit { search: search.clone(), ..u? };
                 if dump_symbols { if let Some(s) = &u.syms { text += &mesac::log::debug::dump_symtab(s); } }
-                else { text += &decomp::emit::module(&u).text; }
+                else {
+                    let done = if once || u.syms.is_none() { None } else { match decomp::ways::checked(&u, whole.as_ref().unwrap_or(&bytes)) {
+                        Ok(r) => Some(r),
+                        Err(why) => { eprintln!("{}: not compiled again: {why}", u.name); None }
+                    } };
+                    match done {
+                        Some((o, same, of)) => { eprintln!("{}: compiled again, {same} of {of} procedures give the original's code", u.name); text += &o.text; }
+                        None => text += &decomp::emit::module(&u).text,
+                    }
+                }
             }
             write_out(&output, &text)
         }

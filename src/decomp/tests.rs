@@ -143,3 +143,29 @@ Test: PROGRAM IMPORTS Pages = BEGIN
     assert!(o.text.contains("IF Pages.Empty[s] THEN last ← Pages.FromPointer[p]"), "{}", o.text);
     assert!(again.is_ok(), "{}", o.text);
 }
+
+/// What the code alone leaves open is found by compiling: a limit that is no
+/// number, a value set inside a test, a chain of IFs.
+#[test]
+fn other_ways() {
+    const TEXT: &str = "Test: PROGRAM = BEGIN
+  Color: TYPE = {red, green, blue};
+  total: CARDINAL ← 0;
+  All: PROCEDURE = {
+    FOR i: CARDINAL IN [1..Color.LAST.ORD] DO total ← total + i; ENDLOOP;
+    };
+  Next: PROCEDURE [n: CARDINAL] RETURNS [m: CARDINAL] = {
+    IF (m ← n + total) = 4 THEN total ← 1;
+    };
+  Same: PROCEDURE [n: CARDINAL] RETURNS [BOOLEAN] = {
+    RETURN[IF n < total THEN n = 3 ELSE total = 5];
+    };
+  All[];
+  END.
+";
+    let first = compile(TEXT);
+    let b = Bcd::parse(&to_words(&first)).unwrap();
+    let u = input::from_bcd(&b, "Test.bcd", &[], None).remove(0).1.unwrap();
+    let (o, same, of) = super::ways::checked(&u, &first).unwrap();
+    assert_eq!((same, of), (4, 4), "{}", o.text);
+}
