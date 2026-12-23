@@ -818,15 +818,16 @@ fn moves_to(es: &[&X], id: u32, e: &E) -> bool {
         let lazy = |i: usize| match &**k { E::AndIf(..) | E::OrIf(..) => i > 0, E::Cond { .. } => i > 0, E::Case { .. } => i > 0, _ => false };
         for (i, c) in k.kids().into_iter().enumerate() {
             if let Some(r) = go(c, id, acts, reads, waits) { return Some(r && !(lazy(i) && acts)); }
-            if waits && matches!(&**k, E::Call(_)) { continue; }
+            if waits && (!c.acts() || matches!(&**k, E::Call(_) | E::Row { .. } | E::Cat(_))) { continue; }
             if acts && (c.reads() || c.acts()) || reads && c.acts() { return if k.uses_tmp(id) > 0 { Some(false) } else { None }; }
         }
         None
     }
     let (acts, reads) = (e.acts(), e.reads());
-    let waits = matches!(e, E::Call(_));
+    let waits = e.any(&mut |e| matches!(e, E::Call(_)));
     for k in es {
         if let Some(r) = go(k, id, acts, reads, waits) { return r; }
+        if waits && !k.acts() { continue; }
         if acts && (k.reads() || k.acts()) || reads && k.acts() { return false; }
     }
     false
