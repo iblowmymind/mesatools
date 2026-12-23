@@ -1283,18 +1283,29 @@ impl<'c, 'a> Ren<'c, 'a> {
             if s.tag(t) != tc::RECORD || s.is_string_body(t) || !s.enough(t) { out.push((base, bits)); return Some(()); }
             for f in s.fields(t) {
                 if s.tag(f.ty) != tc::UNION { if s.tag(f.ty) == tc::RECORD && f.bits == s.bits(f.ty) { leaves(s, f.ty, base + f.bit, st, out)?; } else { out.push((base + f.bit, f.bits)); } continue; }
-                let un = s.under(f.ty);
-                if !s.st.union_controlled(un) { return None; }
-                let tag = s.st.union_tag_sei(un);
-                let a = crate::mesac::symops::BitAddress::from_unspec(s.st.id_value(tag));
-                let (tb, tn) = (base + a.wd * 16 + a.bd, s.st.id_info(tag));
-                out.push((tb, tn));
-                let k = st.iter().find_map(|x| part_of(x, tb, tn))?;
-                let c = s.case_for(un, k as u32)?;
-                if !s.enough(c) { return None; }
-                for g in s.vars(s.st.rec_field_ctx(s.under(c))) {
-                    if g.bits == 0 || base + g.bit == tb { continue; }
-                    if s.tag(g.ty) == tc::RECORD && g.bits == s.bits(g.ty) { leaves(s, g.ty, base + g.bit, st, out)?; } else if matches!(s.tag(g.ty), tc::UNION | tc::SEQUENCE) { if st.iter().any(|x| x.0 + x.1 > base + g.bit) { return None; } } else { out.push((base + g.bit, g.bits)); }
+                arm(s, f.ty, base, st, out)?;
+            }
+            Some(())
+        }
+        // those of the variant that the stores choose
+        fn arm(s: &Sym, t: Ty, base: u32, st: &[(u32, u32, X)], out: &mut Vec<(u32, u32)>) -> Option<()> {
+            let un = s.under(t);
+            if !s.st.union_controlled(un) { return None; }
+            let tag = s.st.union_tag_sei(un);
+            let a = crate::mesac::symops::BitAddress::from_unspec(s.st.id_value(tag));
+            let (tb, tn) = (base + a.wd * 16 + a.bd, s.st.id_info(tag));
+            out.push((tb, tn));
+            let k = st.iter().find_map(|x| part_of(x, tb, tn))?;
+            let c = s.case_for(un, k as u32)?;
+            if !s.enough(c) { return None; }
+            for g in s.vars(s.st.rec_field_ctx(s.under(c))) {
+                if g.bits == 0 || base + g.bit == tb { continue; }
+                match s.tag(g.ty) {
+                    tc::RECORD if g.bits == s.bits(g.ty) => leaves(s, g.ty, base + g.bit, st, out)?,
+                    tc::UNION if st.iter().any(|x| x.0 + x.1 > base + g.bit) => arm(s, g.ty, base, st, out)?,
+                    tc::UNION => {}
+                    tc::SEQUENCE => return None,
+                    _ => out.push((base + g.bit, g.bits)),
                 }
             }
             Some(())
@@ -1355,28 +1366,8 @@ impl<'c, 'a> Ren<'c, 'a> {
             let lo = base + f.bit;
             let hi = lo + f.bits;
             if let tc::UNION = s.tag(f.ty) {
-                // the variant part: its tag, then the variant's own fields
-                let un = s.under(f.ty);
-                let here: Vec<(u32, u32, X)> = st.iter().filter(|x| x.0 >= lo).cloned().collect();
-                if here.is_empty() { continue; }
-                if !s.st.union_controlled(un) { return None; }
-                let a = crate::mesac::symops::BitAddress::from_unspec(s.st.id_value(s.st.union_tag_sei(un)));
-                let tb = base + a.wd * 16 + a.bd;
-                let tag = here.iter().find(|x| x.0 == tb && x.1 == s.st.id_info(s.st.union_tag_sei(un)))?;
-                let E::K(k) = &*tag.2 else { return None };
-                let c = s.case_for(un, *k as u32)?;
-                let r = s.under(c);
-                let mut fv = vec![];
-                used += 1;
-                for g in s.vars(s.st.rec_field_ctx(r)) {
-                    let part: Vec<_> = here.iter().filter(|x| x.0 >= base + g.bit && x.0 + x.1 <= base + g.bit + g.bits && x.0 != tb).cloned().collect();
-                    if part.is_empty() { if s.default_known(g.sei).is_empty() && s.type_default_known(g.ty).is_empty() && g.bit != a.wd * 16 + a.bd { fv.push(format!("{}: NULL", g.name)); } continue; }
-                    used += part.len();
-                    // bits left over
-                    if g.name.is_empty() && part.iter().all(|p| matches!(&*p.2, E::K(0))) { continue; }
-                    fv.push(format!("{}: {}", g.name, self.field_value(g.ty, &part, base + g.bit, g.bits)?));
-                }
-                let val = format!("{}[{}]", s.id(c), fv.join(", "));
+                let Some((val, n)) = self.variant_value(f.ty, st, base, lo)? else { continue };
+                used += n;
                 out.push(if f.name.is_empty() { val } else { format!("{}: {val}", f.name) });
                 continue;
             }
@@ -1394,6 +1385,41 @@ impl<'c, 'a> Ren<'c, 'a> {
             return self.construct(t, &|off, n| words.iter().find(|x| x.0 <= base + off * 16 && base + (off + n) * 16 <= x.0 + x.1).map(|w| Rc::new(sub_e(w.2.clone(), off + base / 16 - w.0 / 16, n))));
         }
         Some(format!("[{}]", out.join(", ")))
+    }
+
+    /// The variant part of a record: which it is, then the variant's own
+    /// fields.  And how many of the stores that takes.
+    fn variant_value(&self, t: Ty, st: &[(u32, u32, X)], base: u32, lo: u32) -> Option<Option<(String, usize)>> {
+        let s = self.s;
+        let un = s.under(t);
+        let here: Vec<(u32, u32, X)> = st.iter().filter(|x| x.0 >= lo).cloned().collect();
+        if here.is_empty() { return Some(None); }
+        if !s.st.union_controlled(un) { return None; }
+        let a = crate::mesac::symops::BitAddress::from_unspec(s.st.id_value(s.st.union_tag_sei(un)));
+        let tb = base + a.wd * 16 + a.bd;
+        let tag = here.iter().find(|x| x.0 == tb && x.1 == s.st.id_info(s.st.union_tag_sei(un)))?;
+        let E::K(k) = &*tag.2 else { return None };
+        let c = s.case_for(un, *k as u32)?;
+        let r = s.under(c);
+        let mut fv = vec![];
+        let mut used = 1;
+        for g in s.vars(s.st.rec_field_ctx(r)) {
+            if s.tag(g.ty) == tc::UNION {
+                let inner: Vec<_> = here.iter().filter(|x| x.0 != tb).cloned().collect();
+                match self.variant_value(g.ty, &inner, base, base + g.bit)? {
+                    Some((v, n)) => { used += n; fv.push(if g.name.is_empty() { v } else { format!("{}: {v}", g.name) }); }
+                    None => fv.push(format!("{}: NULL", g.name)),
+                }
+                continue;
+            }
+            let part: Vec<_> = here.iter().filter(|x| x.0 >= base + g.bit && x.0 + x.1 <= base + g.bit + g.bits && x.0 != tb).cloned().collect();
+            if part.is_empty() { if s.default_known(g.sei).is_empty() && s.type_default_known(g.ty).is_empty() && g.bit != a.wd * 16 + a.bd { fv.push(format!("{}: NULL", g.name)); } continue; }
+            used += part.len();
+            // bits left over
+            if g.name.is_empty() && part.iter().all(|p| matches!(&*p.2, E::K(0))) { continue; }
+            fv.push(format!("{}: {}", g.name, self.field_value(g.ty, &part, base + g.bit, g.bits)?));
+        }
+        Some(Some((format!("{}[{}]", s.id(c), fv.join(", ")), used)))
     }
 
     // ------------------------------------------------------ calls
