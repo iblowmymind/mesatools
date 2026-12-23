@@ -20,7 +20,7 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
     while dead(p) {}
     super::rows::values(cx, p);
     super::rows::joins(cx, p);
-    super::rows::run(cx, p);
+    super::rows::run(cx, p, true);
     tails(cx, p);
     webs(cx, p)?;
     params(cx, p);
@@ -44,6 +44,7 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
         if !again { again = coalesce(p, &[]); }
         if !again { break; }
     }
+    super::rows::run(cx, p, false);
     // `v ← TRUE; IF v`, where the code tests the value it has just stored
     for b in p.b.iter_mut() {
         let T::If(c, ..) = &mut b.t else { continue };
@@ -1123,9 +1124,13 @@ fn zones(cx: &Cx, p: &mut Proc) -> bool {
                         for (pc, s) in &b.s[k + 1..] {
                             let S::Set(q, v) = s else { break };
                             let base = match &**q { E::Bits { e, .. } => e, _ => q };
-                            if !matches!(&**base, E::Mem { p, .. } if p == t) || v.any(&mut |e| *e == **t || matches!(e, E::Mem { .. })) || v.acts() { break; }
+                            if !matches!(&**base, E::Mem { p, .. } if p == t) || v.any(&mut |e| *e == **t) || v.acts() { break; }
                             let Some(r) = rows.get(pc) else { break };
-                            if let (E::Row { t: 0 | NO_TYPE, st, .. }, E::Mem { p, off, .. }) = (&**v, &**q) {
+                            // (a variable: it was loaded again, for a statement of its own)
+                            if matches!(&*r.p, E::Loc { v: 1.., .. }) { break; }
+                            // (all of it can have been made one value)
+                            let all = |rt: u32| rt == 0 || rt == NO_TYPE || cx.sym.is_some_and(|s| s.referent(cx.ty(t)).is_some_and(|r| s.same(r.0, rt)));
+                            if let (E::Row { st, .. }, E::Mem { p, off, .. }, true) = (&**v, &**q, matches!(&**v, E::Row { t: rt, .. } if all(*rt))) {
                                 for (at, size, v) in st {
                                     let m = |n| x(E::Mem { p: p.clone(), off: off + at / 16, n });
                                     sets.push(x(E::Set(if size % 16 == 0 { m(size / 16) } else { x(E::Bits { e: m(1), pos: at % 16, size: *size }) }, v.clone())));
@@ -1147,7 +1152,8 @@ fn zones(cx: &Cx, p: &mut Proc) -> bool {
                             let w = Ren::new(cx, s);
                             let st = w.split_constants(r, st)?;
                             // (not every field can be left without a value)
-                            w.fields_value(r, &st, 0).filter(|t| !t.split(|c: char| !c.is_alphanumeric()).any(|w| w == "NULL"))
+                            if w.left_out(r, &st) || w.in_sequence(r, &st) { return None; }
+                            w.fields_value(r, &st, 0)
                         };
                         if sets.len() > 1 && fits().is_some() {
                             let n = sets.len() - merged;

@@ -1376,7 +1376,7 @@ impl<'c, 'a> Ren<'c, 'a> {
         self.fields_value(t, &st, 0).or_else(|| self.split_constants(t, st).and_then(|st| self.fields_value(t, &st, 0)))
     }
     /// Whether a field that must have a value has none among these.
-    fn left_out(&self, t: Ty, st: &[(u32, u32, X)]) -> bool {
+    pub fn left_out(&self, t: Ty, st: &[(u32, u32, X)]) -> bool {
         self.s.tag(t) == tc::RECORD && self.s.fields(t).iter().any(|f| self.s.tag(f.ty) != tc::UNION && self.must(f) && !st.iter().any(|x| x.0 < f.bit + f.bits && f.bit < x.0 + x.1))
     }
     /// Whether these are just the values a record's type gives its fields.
@@ -1400,7 +1400,21 @@ impl<'c, 'a> Ren<'c, 'a> {
         n > 3
     }
     /// Constants that fill several fields, as one for each.
-    pub fn split_constants(&self, t: Ty, st: Vec<(u32, u32, X)>) -> Option<Vec<(u32, u32, X)>> {
+    /// Whether one of these stores is of a sequence, or of a length in part of a word.
+    pub fn in_sequence(&self, t: Ty, st: &[(u32, u32, X)]) -> bool { self.s.fields(t).last().is_some_and(|f| self.s.tag(f.ty) == tc::SEQUENCE && st.iter().any(|x| x.0 + x.1 > f.bit && (x.0 % 16 != 0 || x.1 != 16))) }
+    pub fn split_constants(&self, t: Ty, st: Vec<(u32, u32, X)>) -> Option<Vec<(u32, u32, X)>> { self.split_parts(t, st, false) }
+    /// The variant part of a record `t`, where these stores are all of it: its
+    /// name and value.
+    pub fn variant_part(&self, t: Ty, st: &[(u32, u32, X)]) -> Option<(String, String)> {
+        let s = self.s;
+        let f = s.fields(t).into_iter().rfind(|f| s.tag(f.ty) == tc::UNION && !f.name.is_empty())?;
+        let st = self.split_parts(f.ty, st.to_vec(), true)?;
+        if st.iter().any(|x| x.0 < f.bit) { return None; }
+        let (text, n) = self.variant_value(f.ty, &st, 0, f.bit)??;
+        (n == st.len()).then_some((f.name, text))
+    }
+    /// (`t` is the type of a variant part if `part`.)
+    fn split_parts(&self, t: Ty, st: Vec<(u32, u32, X)>, part: bool) -> Option<Vec<(u32, u32, X)>> {
         let s = self.s;
         // the fields, down to those that some store has
         fn leaves(s: &Sym, t: Ty, base: u32, st: &[(u32, u32, X)], out: &mut Vec<(u32, u32)>) -> Option<()> {
@@ -1446,7 +1460,7 @@ impl<'c, 'a> Ren<'c, 'a> {
         // values side by side go to a field each, unless one field has them all
         let split = |k: &(u32, u32, X)| -> Vec<(u32, u32, X)> { if let E::Cat(v) = &*k.2 { let mut at = k.0; v.iter().map(|e| { let r = (at, e.words() * 16, e.clone()); at += r.1; r }).collect() } else { vec![k.clone()] } };
         let mut fs = vec![];
-        leaves(s, t, 0, &st.iter().flat_map(split).collect::<Vec<_>>(), &mut fs)?;
+        (if part { arm } else { leaves })(s, t, 0, &st.iter().flat_map(split).collect::<Vec<_>>(), &mut fs)?;
         let st: Vec<(u32, u32, X)> = st.iter().flat_map(|k| if fs.contains(&(k.0, k.1)) { vec![k.clone()] } else { split(k) }).collect();
         let mut out = vec![];
         for x0 in &st {
@@ -1499,7 +1513,13 @@ impl<'c, 'a> Ren<'c, 'a> {
                 continue;
             }
             let part: Vec<(u32, u32, X)> = st.iter().filter(|x| x.0 >= lo && x.0 + x.1 <= hi).cloned().collect();
-            if part.is_empty() { if ![T_LOCK, T_CONDITION].iter().any(|&t| s.under(f.ty) == s.under(t)) && s.default_known(f.sei).is_empty() && s.type_default_known(f.ty).is_empty() && !f.name.is_empty() { out.push(format!("{}: NULL", f.name)); } continue; }
+            if part.is_empty() {
+                if [T_LOCK, T_CONDITION].iter().any(|&t| s.under(f.ty) == s.under(t)) || f.name.is_empty() { continue; }
+                // (left out, a field gets its default)
+                if self.has_default(&f) { if st.iter().any(|x| x.0 < hi && lo < x.0 + x.1) { continue; } if !s.field_voidable(&f) { return None; } }
+                out.push(format!("{}: NULL", f.name));
+                continue;
+            }
             used += part.len();
             if [T_LOCK, T_CONDITION].iter().any(|&t| s.under(f.ty) == s.under(t)) && part.iter().all(|p| matches!(&*p.2, E::K(_) | E::KK(_))) { continue; }
             let val = self.field_value(f.ty, &part, lo, f.bits)?;
@@ -1593,6 +1613,12 @@ impl<'c, 'a> Ren<'c, 'a> {
     fn voidable(&self, t: Ty) -> bool {
         let s = self.s;
         s.voidable(t) && (s.tag(t) != tc::RECORD || s.fields(t).iter().all(|f| matches!(s.tag(f.ty), tc::UNION | tc::SEQUENCE) || s.field_voidable(f)))
+    }
+    /// A field that a constructor without it gives a value.
+    fn has_default(&self, f: &Field) -> bool {
+        let d = self.s.default_known(f.sei);
+        let d = if d.is_empty() { self.s.type_default_known(f.ty) } else { d };
+        !d.is_empty() && !d.starts_with(" ← NULL") && !d.starts_with(" ← TRASH")
     }
     /// A field without a value that can't be given as NULL.
     fn must(&self, f: &Field) -> bool { !self.s.field_voidable(f) && self.s.default_known(f.sei).is_empty() && self.s.type_default_known(f.ty).is_empty() && !f.name.is_empty() }
@@ -2361,6 +2387,13 @@ impl<'c, 'a> Ren<'c, 'a> {
     fn simple(&self, st: &S) -> Vec<String> {
         match st {
             S::Set(d, x) => {
+                if let E::Row { t: rt @ 1..NO_TYPE, st, .. } = &**x {
+                    if self.s.tag(*rt) == tc::UNION {
+                        let y = self.val(d, 0);
+                        let t = self.cx.place(d, 0).map_or(y.ty, |p| p.ty);
+                        return match self.variant_part(t, st) { Some((f, v)) => vec![format!("{}.{f} ← {v}", y.s.strip_suffix('^').unwrap_or(&y.s))], None => { self.bad("a variant part"); vec![] } };
+                    }
+                }
                 if let (E::Row { t: NO_TYPE, st, .. }, E::Mem { p, off, .. }) = (&**x, &**d) {
                     let to = if *off == 0 { p.clone() } else { Rc::new(E::Bin { op: Op::Add, num: Num::Any, w: p.words(), a: p.clone(), b: Rc::new(if p.words() == 1 { E::K(*off as u16) } else { E::KK(*off) }) }) };
                     let (t, r) = self.widths(st);
