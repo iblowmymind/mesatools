@@ -2244,6 +2244,14 @@ impl<'c, 'a> Ren<'c, 'a> {
         loop {
             let u = s.under(ty);
             if u == 0 || s.tag(ty) != tc::RECORD { return false; }
+            // the tag of `x: read Operation`
+            if s.st.rec_linked(u) && s.st.rec_link_type(u) != ty {
+                if let (Some(un), E::K(_)) = (s.union_of(s.st.rec_link_type(u)).filter(|&un| s.st.union_controlled(un)), &**v) {
+                    let tag = s.st.union_tag_sei(un);
+                    let a = crate::mesac::symops::BitAddress::from_unspec(s.st.id_value(tag));
+                    if (a.wd * 16 + a.bd, s.st.id_info(tag)) == (off, size) { return true; }
+                }
+            }
             let fs = s.fields(ty);
             if off == 0 && size == s.words(ty) * 16 && !fs.is_empty() {
                 let ds: Vec<String> = fs.iter().map(|f| s.default_known(f.sei)).collect();
