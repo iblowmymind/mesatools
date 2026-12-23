@@ -603,7 +603,9 @@ impl<'c, 'a> Ren<'c, 'a> {
         };
         let ty = if *num == Num::Real { T_REAL } else if *w == 1 { if *num == Num::Signed { T_INT } else { T_CARD } } else { 0 };
         let _ = want;
-        Some(v(format!("{}[{}, {}]", if less == same { "MIN" } else { "MAX" }, one(a), one(b)), PRIM, ty))
+        // (of long numbers, the code has the second first)
+        let (x, y) = if *w == 2 && *num != Num::Real { (b, a) } else { (a, b) };
+        Some(v(format!("{}[{}, {}]", if less == same { "MIN" } else { "MAX" }, one(x), one(y)), PRIM, ty))
     }
 
     /// A two word number.

@@ -63,7 +63,7 @@ mesatools unflop "VP TCP"
 | `src/info.rs` | `info` and link naming |
 | `src/disasm.rs`, `src/opcodes.rs` | Disassembler |
 | `src/asm.rs` | `assemble` |
-| `src/decomp/` | `decompile`: input, lifting the stack code (`lift`), simplifying it (`opt`), statements (`tree`), naming places and types (`place`, `sym`), text (`render`, `emit`), and the archive test (`check`, `like`) |
+| `src/decomp/` | `decompile`: input, lifting the stack code (`lift`), simplifying it (`opt`), statements (`tree`), naming places and types (`place`, `sym`), calls of INLINE procedures (`inl`), text (`render`, `emit`), and the archive test (`check`, `like`) |
 | `src/symbols.rs` | Symbol segments |
 | `src/bind.rs` | `bind`, a port of the Binder |
 | `src/unbind.rs`, `src/config.rs` | `unbind` and `.config` reconstruction |

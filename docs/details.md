@@ -524,19 +524,26 @@ mesatools decompile Config.bcd -m Foo -s Foo.symbols
   into memory shows as LOOPHOLEs. That source is for reading. It isn't meant
   to compile.
 - Comments, the layout, the names of temporaries (`t1`) and of labels
-  (`L5`), OPENs, and calls of INLINE procedures are not in a BCD. Inline
-  procedures appear as the code they became.
+  (`L5`), and OPENs are not in a BCD.
+- Calls of other modules' INLINE procedures are expanded in the code. The
+  symbols still have the names the source used, so where the interface's BCD
+  can be found (see `-I`), `decompile` compiles each of those procedures by
+  itself and looks for the code it makes: `Space.PageFromLongPointer[p]`.
+  INLINE procedures that it can't recognise, and the module's own, appear as
+  the code they became.
 - `Bits2To7`, `Words3`, `LowHalf`, `BITAND` and the like are declared at the
   top of the module where the source needs them: a field of a word, a few
   words with no type, or an instruction.
 - A procedure that can't be written keeps its heading, with
   `-- NOT DECOMPILED: Name: why` above it and `ERROR` for a body. The
   same lines are listed at the top of the file. The usual reasons are words
-  of the frame that no variable is known for, statements outside an ENABLE
-  that are mixed with those in it, monitor locks taken in unusual places, and
-  rare instructions.
+  of the frame that no variable is known for, monitor locks taken in unusual
+  places, and rare instructions.
+- An ENABLE whose range ends within a statement is written as several, or as
+  catch phrases of the calls it covers.
 - `-I DIR` names a directory with the BCDs of the interfaces the module uses,
-  for the defaults of their procedures' arguments. The input's own directory
+  for the defaults of their procedures' arguments and for INLINE procedures.
+  The input's own directory
   is searched too.
 - The output uses `←`. For the original compiler, that is `_`.
 
@@ -551,36 +558,43 @@ the BCDs listed in a `.txt` file), if the archive has all its interfaces. It com
 token by token, where that has the same procedure. Then it compiles the
 decompiled source with `compile` and compares the code with the original
 BCD's, procedure by procedure. `MESA_ARCHIVE` is where to look for the
-interfaces and sources, `DECOMP_KEEP=DIR` keeps what it writes.
+interfaces and sources (several directories are separated by `:`),
+`DECOMP_KEEP=DIR` keeps what it writes. A module whose interfaces can't all be
+found is listed as skipped.
 
-On the archive (December 2026), 1736 modules with 32913 procedures:
+It was run on two sets in December 2026: mesa-archive, and fx_sources, a
+separate collection of sources with their BCDs, of which 392
+modules have code and all their interfaces.
 
-| | |
-|---|---|
-| Procedures written | 32244 (98%) |
-| Modules with every procedure written | 1368 (79%) |
-| Modules whose decompiled source compiles without errors | 1509 (87%) |
-| Tokens the same as in the original source | 79%, averaged over 31498 procedures |
+| | mesa-archive | fx_sources |
+|---|---|---|
+| Modules | 1736 | 392 |
+| Procedures | 32913 | 6904 |
+| Procedures written | 32346 (98%) | 6720 (97%) |
+| Modules with every procedure written | 1412 (81%) | 290 (74%) |
+| Modules whose decompiled source compiles without errors | 1542 (89%) | 356 (91%) |
+| Tokens the same as in the original source, on average | 80% | 78% |
 
-A module that compiles can still have procedures that weren't written.
-26080 procedures were compiled again and compared with the original code:
+A module that compiles can still have procedures that weren't written. The
+procedures that were compiled again, compared with the original code:
 
-| Compiled again | Procedures |
-|---|---|
-| to the same instructions | 10940 (42%) |
-| to the same instructions with other operands (frame offsets, links, constants' places) | 8283 (32%) |
-| to other instructions that decompile to the same statements | 3642 (14%) |
-| to something else | 3215 (12%) |
+| Compiled again | mesa-archive | fx_sources |
+|---|---|---|
+| Procedures | 27284 | 5918 |
+| to the same instructions | 11694 (43%) | 2258 (38%) |
+| to the same instructions with other operands (frame offsets, links, constants' places) | 8512 (31%) | 1756 (30%) |
+| to other instructions that decompile to the same statements | 3938 (14%) | 905 (15%) |
+| to something else | 3140 (12%) | 999 (17%) |
 
 The last group isn't checked further: some of it is equivalent code, and some
 of it is the decompiler's mistakes. So read a decompiled procedure as a close
-account of the code, not as proven to be the same. 173 modules compile back
-to the same code as a whole.
+account of the code, not as proven to be the same. 174 modules of mesa-archive
+and 33 of fx_sources compile back to the same code as a whole.
 
 What still differs mostly comes from what a BCD doesn't say:
 
-- Calls of INLINE procedures. Their code is written out as statements, and
-  the compiler lays out and merges those differently.
+- INLINE procedures that aren't recognised. Their code is written out as
+  statements, and the compiler lays out and merges those differently.
 - The order of variables, links and strings, which the compiler sorts by how
   often the source text names them. One use more or less moves them.
 - The order of evaluation, assignments inside expressions, and which way
