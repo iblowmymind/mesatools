@@ -86,6 +86,7 @@ impl<'a> Cx<'a> {
             let mut signal = |id: SEIndex| {
                 if s.st.id_constant(id) && !s.is_type_id(id) && s.tag(s.st.id_type(id)) == tc::TRANSFER && matches!(s.mode(s.st.id_type(id)), xm::SIGNAL | xm::ERROR) && !s.st.id_extended(id) { signals.insert(s.st.id_value(id) & 0xFF, id); }
             };
+            for b in super::lift::bodies(s) { if b != ROOT_BTI { for id in s.ids(s.st.bb_local_ctx(b)) { signal(id); } } }
             for id in s.ids(s.outer_ctx()) { signal(id); }
             globals = s.vars(s.outer_ctx());
             if let Some(b) = super::lift::bodies(s).first() {
