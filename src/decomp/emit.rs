@@ -28,6 +28,8 @@ struct Enable { catch: u32, lo: usize, hi: usize, level: usize }
 pub type Strings = Vec<(u32, u32, u32)>;
 
 struct M<'c, 'a> {
+    /// Blocks of the procedure at hand that have procedures, and which scope each became.
+    placed: std::cell::RefCell<HashMap<u32, usize>>,
     gstrings: RefCell<Strings>,
     u: &'a Unit,
     s: &'a Sym<'a>,
@@ -59,7 +61,7 @@ pub fn module(u: &Unit) -> Output {
     if u.syms.is_some() { cx.inlines = super::inl::find(u, &s); }
     let (catch_pcs, enables) = catch_table(u);
     let r = Ren::new(&cx, &s);
-    let mut m = M { gstrings: Default::default(), u, s: &s, cx: &cx, r, catch_pcs, enables, failed: vec![], procs: 0, outside: Default::default(), inside: Default::default(), texts: BTreeMap::new(), caught: Default::default(), descs: Default::default(), locks: None };
+    let mut m = M { gstrings: Default::default(), u, s: &s, cx: &cx, r, catch_pcs, enables, failed: vec![], procs: 0, outside: Default::default(), inside: Default::default(), placed: Default::default(), texts: BTreeMap::new(), caught: Default::default(), descs: Default::default(), locks: None };
     if u.syms.is_none() { m.bare() } else { m.module() }
 }
 
@@ -215,21 +217,32 @@ impl<'c, 'a> M<'c, 'a> {
         tree::pair_locks(&mut t);
         if extra.spill.get() { bail!("statements outside an ENABLE are mixed with those in it") }
         // blocks with declarations; what procedures inside use is declared with them
-        let hoist: HashSet<SEIndex> = self.hoisted(b).iter().map(|f| f.sei).collect();
-        let mut sc = p.scope.blocks.clone();
+        let mut hoist: HashSet<SEIndex> = self.hoisted(b).iter().map(|f| f.sei).collect();
+        // (block, 0 when it has no procedures of its own)
+        let mut sc: Vec<(usize, usize, Vec<Field>, u32)> = p.scope.blocks.iter().map(|b| (b.0, b.1, b.2.clone(), 0)).collect();
+        if let Kind::Proc(_) = kind {
+            self.placed.borrow_mut().clear();
+            for (c, lo, hi) in lift::with_procs(self.s, b, start) {
+                let fs: Vec<Field> = self.s.vars(self.s.st.bb_local_ctx(c)).into_iter().filter(|f| !f.name.is_empty()).collect();
+                sc.retain(|b| !(b.0 == lo && b.1 == hi && b.2.iter().map(|f| f.sei).eq(fs.iter().map(|f| f.sei))));
+                for f in &fs { hoist.remove(&f.sei); }
+                sc.push((lo, hi, fs, c));
+            }
+        }
         sc.sort_by_key(|b| (std::cmp::Reverse(b.1 - b.0), b.0));
         let mut scopes = self.r.scopes.borrow_mut();
-        for (lo, hi, fs) in sc {
+        for (lo, hi, fs, block) in sc {
             let ids: HashSet<SEIndex> = fs.iter().map(|f| f.sei).collect();
+            let own: HashSet<u32> = if block == 0 { HashSet::new() } else { self.inner_of(b).into_iter().filter(|x| x.2 == block).map(|x| x.1).collect() };
             let k = scopes.len();
-            let uses = |a: &A| { let mut y = false; tree::each(std::slice::from_ref(a), &mut |e| y |= e.any(&mut |e| matches!(e, E::Loc { v, .. } | E::LA { v, .. } if ids.contains(v)))); y };
+            let uses = |a: &A| { let mut y = false; tree::each(std::slice::from_ref(a), &mut |e| y |= e.any(&mut |e| matches!(e, E::Loc { v, .. } | E::LA { v, .. } if ids.contains(v)) || match e { E::PDesc(k) => own.contains(k), E::Call(c) => matches!(c.to, Callee::Entry(k) if own.contains(&k)), _ => false })); y };
             // it is of a catch phrase's code
             if !t.iter().any(&uses) { continue; }
             // a FOR's own variable needs no block
             let mut fs = fs;
             fs.retain(|f| !hoist.contains(&f.sei));
-            fs.retain(|f| { let l = only_loop(&t, f.sei); if l { self.r.loop_vars.borrow_mut().insert(f.sei); } !l });
-            if fs.is_empty() { continue; }
+            fs.retain(|f| { let l = block == 0 && only_loop(&t, f.sei); if l { self.r.loop_vars.borrow_mut().insert(f.sei); } !l });
+            if fs.is_empty() && block == 0 { continue; }
             // a name of something around it would hide that
             for f in &fs {
                 let own = &p.scope.levels[0];
@@ -243,13 +256,15 @@ impl<'c, 'a> M<'c, 'a> {
             let deep = |a: &A| match a {
                 A::Loop(h, _, b) => !uses(&tree::hollow(a)) && p.b.get(*h).is_some_and(|q| q.pc < lo || q.pc >= hi || q.pc == lo && matches!(b.first(), Some(A::S(_, S::Set(d, _))) if matches!(&**d, E::Loc { v, .. } if ids.contains(v)))),
                 A::If(..) | A::Select(..) => !uses(&tree::hollow(a)),
-                A::Enable(..) | A::Scope(..) => { let (a, b) = tree::span(a); a < lo || b >= hi }
+                // (larger blocks come first)
+                A::Scope(..) => true,
+                A::Enable(..) => { let (a, b) = tree::span(a); a < lo || b >= hi }
                 A::Block(..) => catch || !uses(&tree::hollow(a)) && { let (a, b) = tree::span(a); a < lo || b >= hi },
                 _ => false,
             };
             // (what ends where it begins is the statement before it)
             let within = |a: &A| { let (a, b) = tree::span(a); a <= b && a > lo && b < hi };
-            if tree::enclose(&mut t, &uses, &within, &deep, &mut |b| A::Scope(k, b)) { scopes.push(fs); }
+            if tree::enclose(&mut t, &uses, &within, block != 0, &deep, &mut |b| A::Scope(k, b)) { scopes.push(fs); if block != 0 { self.placed.borrow_mut().insert(block, k); } }
         }
         drop(scopes);
         tree::pair_locks(&mut t);
@@ -461,12 +476,20 @@ impl<'c, 'a> M<'c, 'a> {
     }
 
     /// The text of a procedure's body: declarations and statements.
-    fn proc_text(&mut self, e: u32, ind: usize, nested: Vec<String>) -> Result<(Vec<String>, bool)> {
+    fn proc_text(&mut self, e: u32, ind: usize, nested: Vec<(u32, Vec<String>)>) -> Result<(Vec<String>, bool)> {
         let start = *self.u.entries.get(e as usize).ok_or_else(|| anyhow::anyhow!("no entry point"))?;
         let b = lift::body_of(self.s, Kind::Proc(e));
         self.caught.borrow_mut().clear();
         let (t, p) = self.body(Kind::Proc(e), start, b, 0, &[])?;
         self.cx.variants.borrow_mut().clear();
+        // procedures go in the blocks they are declared in
+        let placed = std::mem::take(&mut *self.placed.borrow_mut());
+        for &k in placed.values() { self.r.scope_procs.borrow_mut().entry(k).or_default(); }
+        let mut rest = vec![];
+        for (c, text) in nested {
+            if let Some(&k) = placed.get(&c) { self.r.scope_procs.borrow_mut().entry(k).or_default().push((ind, text)); } else { rest.extend(text); }
+        }
+        let nested = rest;
         // the ENTRY or INTERNAL procedure this is or is in
         let mut top = b;
         let monitored = |b: u32| self.s.st.bb_entry(b) || self.s.st.bb_internal(b);
@@ -488,7 +511,8 @@ impl<'c, 'a> M<'c, 'a> {
         self.r.own_results.replace(lift::result_vars(s, b).into_iter().map(|f| f.sei).collect());
         // the results and parameters as variables of the frame
         let mut locals = if b == lift::NO_BODY { vec![] } else { s.vars(s.st.bb_local_ctx(b)) };
-        locals.extend(self.hoisted(b));
+        let within: HashSet<u32> = placed.keys().map(|&c| self.s.st.bb_local_ctx(c)).collect();
+        locals.extend(self.hoisted(b).into_iter().filter(|f| !within.contains(&s.st.id_ctx(f.sei))));
         let mut t = t;
         names(self, &t, &p, e);
         self.r.catches.replace(collect(&t));
@@ -564,7 +588,7 @@ impl<'c, 'a> M<'c, 'a> {
         let pad = "  ".repeat(ind);
         let b = lift::body_of(s, Kind::Proc(e));
         let mut nested = vec![];
-        if b != lift::NO_BODY { self.name_hoisted(b); for (i, k) in self.inner(b) { nested.extend(self.proc_decl(i, k, ind + 1)); } }
+        if b != lift::NO_BODY { self.name_hoisted(b); for (i, k, c) in self.inner_of(b) { let t = self.proc_decl(i, k, ind + 1); nested.push((c, t)); } }
         if b != lift::NO_BODY {
             for c in lift::catches_of(s, b) {
                 let v = self.inner(c).into_iter().map(|(i, k)| { let t = self.proc_decl(i, k, ind + 2); (self.r.names.borrow().get(&i).cloned().unwrap_or_else(|| s.id(i)), t) }).collect::<Vec<_>>();
@@ -594,7 +618,7 @@ impl<'c, 'a> M<'c, 'a> {
                     for c in ctxs { for l in self.local_types(c, &format!("{pad}  ")) { if !v.contains(&l) { v.push(l); } } }
                     for d in self.r.with_inits(&vars, &[]).0 { v.push(format!("{pad}  {d};")); }
                 }
-                v.extend(nested);
+                v.extend(nested.into_iter().flat_map(|n| n.1));
                 v.push(format!("{pad}  ERROR;"));
                 v.push(format!("{pad}  }};"));
             }
@@ -611,6 +635,11 @@ impl<'c, 'a> M<'c, 'a> {
         let mut seen: HashMap<String, u32> = HashMap::new();
         for &(i, _) in &v { let n = seen.entry(s.id(i)).or_insert(0); *n += 1; if *n > 1 && b != crate::mesac::symtab::ROOT_BTI { self.r.names.borrow_mut().insert(i, format!("{}{n}", s.id(i))); } }
         v
+    }
+
+    /// The same with the block that each is declared in.
+    fn inner_of(&self, b: u32) -> Vec<(SEIndex, u32, u32)> {
+        self.inner(b).into_iter().map(|(i, e)| (i, e, lift::parent(self.s, lift::body_of(self.s, Kind::Proc(e))))).collect()
     }
 
     fn module(&mut self) -> Output {

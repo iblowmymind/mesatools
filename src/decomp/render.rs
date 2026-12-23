@@ -56,6 +56,8 @@ pub struct Ren<'c, 'a> {
     /// How many INLINE procedures with a lock there are.
     locked: Cell<usize>,
     pub scopes: RefCell<Vec<Vec<Field>>>,
+    /// The procedures declared in a scope: how far they are indented, and their text.
+    pub scope_procs: RefCell<HashMap<usize, Vec<(usize, Vec<String>)>>>,
     pub results: RefCell<Vec<Field>>,
     /// The variables of the body's own that are its results.
     pub own_results: RefCell<Vec<SEIndex>>,
@@ -77,7 +79,7 @@ fn paren(v: &V, p: u8) -> String { if v.p < p { format!("({})", v.s) } else { v.
 
 impl<'c, 'a> Ren<'c, 'a> {
     pub fn new(cx: &'c Cx<'a>, s: &'a Sym<'a>) -> Self {
-        Ren { cx, s, own_results: Default::default(), locked: Cell::new(0), catches: Default::default(), inside: Default::default(), msg: Default::default(), trouble: Default::default(), names: Default::default(), declared: Default::default(), loop_vars: Default::default(), loop_tmps: Default::default(), inner: Cell::new(usize::MAX), ind: Cell::new(0), scopes: Default::default(), results: Default::default(), consts: Default::default(), inner_consts: Default::default(), inner_used: Default::default(), locked_by: Default::default(), frame: Default::default(), globs: Default::default(), depth: Cell::new(0) }
+        Ren { cx, s, own_results: Default::default(), scope_procs: Default::default(), locked: Cell::new(0), catches: Default::default(), inside: Default::default(), msg: Default::default(), trouble: Default::default(), names: Default::default(), declared: Default::default(), loop_vars: Default::default(), loop_tmps: Default::default(), inner: Cell::new(usize::MAX), ind: Cell::new(0), scopes: Default::default(), results: Default::default(), consts: Default::default(), inner_consts: Default::default(), inner_used: Default::default(), locked_by: Default::default(), frame: Default::default(), globs: Default::default(), depth: Cell::new(0) }
     }
     fn bad(&self, s: impl Into<String>) { let s = s.into(); let mut t = self.trouble.borrow_mut(); if !t.contains(&s) { t.push(s); } }
 
@@ -2183,11 +2185,16 @@ impl<'c, 'a> Ren<'c, 'a> {
             }
             A::Scope(k, b) => {
                 let fs = self.scopes.borrow()[*k].clone();
-                let fs: Vec<Field> = fs.into_iter().filter(|f| !self.loop_vars.borrow().contains(&f.sei) && uses_var(b, f.sei) > 0).collect();
-                if fs.is_empty() { return self.block(b, ind, last); }
+                let procs = self.scope_procs.borrow().get(k).cloned();
+                // (procedures further in may use any of its variables)
+                let all = procs.is_some();
+                let procs = procs.unwrap_or_default();
+                let fs: Vec<Field> = fs.into_iter().filter(|f| !self.loop_vars.borrow().contains(&f.sei) && (all || uses_var(b, f.sei) > 0)).collect();
+                if fs.is_empty() && procs.is_empty() { return self.block(b, ind, last); }
                 let mut v = vec![format!("{pad}BEGIN")];
                 let (decls, rest) = self.with_inits(&fs, b);
                 v.extend(decls.into_iter().map(|d| format!("{pad}{d};")));
+                for (at, text) in procs { let more = "  ".repeat(ind.saturating_sub(at)); v.extend(text.into_iter().map(|l| if l.is_empty() { l } else { more.clone() + &l.replace('\n', &format!("\n{more}")) })); }
                 v.extend(self.block(&rest, ind, last));
                 v.push(format!("{pad}END;"));
                 v

@@ -90,7 +90,7 @@ pub fn body_of(s: &Sym, k: Kind) -> u32 {
     }).unwrap_or(NO_BODY)
 }
 
-fn parent(s: &Sym, mut b: u32) -> u32 {
+pub fn parent(s: &Sym, mut b: u32) -> u32 {
     for _ in 0..100000 { if s.st.bb_link_which(b) == body::PARENT { return s.st.bb_link_index(b); } b = s.st.bb_link_index(b); if b == BT_NULL { break; } }
     BT_NULL
 }
@@ -125,6 +125,14 @@ pub fn all_blocks(s: &Sym, b: u32) -> Vec<u32> {
     let mut v = vec![];
     for c in sons(s, b) { if s.st.bb_kind(c) == body::OTHER || s.st.bb_nesting(c) == body::CATCH { v.push(c); v.extend(all_blocks(s, c)); } }
     v
+}
+/// The blocks inside a body that have procedures in them, and their code.
+pub fn with_procs(s: &Sym, b: u32, start: usize) -> Vec<(u32, usize, usize)> {
+    if b == NO_BODY { return vec![]; }
+    blocks_of(s, b).into_iter().filter(|&c| has_inner(s, c) && s.st.bb_info_mark(c) == body::EXTERNAL).map(|c| {
+        let lo = start + s.st.bb_rel_offset(c) as usize;
+        (c, lo, lo + s.st.bb_bytes(c) as usize)
+    }).collect()
 }
 /// Whether a body has procedures inside it.
 pub fn has_inner(s: &Sym, b: u32) -> bool {
