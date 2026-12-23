@@ -243,7 +243,8 @@ impl<'c, 'a> M<'c, 'a> {
             let deep = |a: &A| match a {
                 A::Loop(h, _, b) => !uses(&tree::hollow(a)) && p.b.get(*h).is_some_and(|q| q.pc < lo || q.pc >= hi || q.pc == lo && matches!(b.first(), Some(A::S(_, S::Set(d, _))) if matches!(&**d, E::Loc { v, .. } if ids.contains(v)))),
                 A::If(..) | A::Select(..) => !uses(&tree::hollow(a)),
-                A::Block(..) => catch,
+                A::Enable(..) | A::Scope(..) => { let (a, b) = tree::span(a); a < lo || b >= hi }
+                A::Block(..) => catch || !uses(&tree::hollow(a)) && { let (a, b) = tree::span(a); a < lo || b >= hi },
                 _ => false,
             };
             if tree::enclose(&mut t, &uses, &deep, &mut |b| A::Scope(k, b)) { scopes.push(fs); }
@@ -520,7 +521,7 @@ impl<'c, 'a> M<'c, 'a> {
         }
         let (decls, rest) = self.r.with_inits(&locals, &t);
         out.extend(decls.into_iter().map(|d| format!("{pad}{d};")));
-        out.extend(s.group(tmps(&outside(&t)).keys().filter(|id| !self.r.loop_tmps.borrow().contains(id)).map(|&id| (self.r.tmp(id), self.r.tmp_type(id))).collect()).into_iter().map(|d| format!("{pad}{d};")));
+        out.extend(s.group(tmps(&outside(&t)).keys().filter(|id| !self.r.loop_tmps.borrow().contains(id)).map(|&id| (self.r.tmp(id), self.r.tmp_decl(id))).collect()).into_iter().map(|d| format!("{pad}{d};")));
         out.extend(nested);
         let mut enable = None;
         let rest: Vec<A> = match &rest[..] { [A::Enable(k, b)] => { enable = Some(*k); b.to_vec() } [A::Enable(k, b), r @ A::Ret(..)] => { enable = Some(*k); let mut b = b.clone(); b.push(r.clone()); b } r => r.to_vec() };
@@ -823,7 +824,7 @@ impl<'c, 'a> M<'c, 'a> {
         let mut out: Vec<String> = words_decl("v", &frame).into_iter().map(|d| format!("{pad}{d};")).collect();
         let used = tmps(&outside(&t));
         let mine = |id: &u32| *id == p.param_tmp || self.cx.tmps.borrow().get(id).is_some_and(|t| t.name.starts_with("arg"));
-        out.extend(self.s.group(used.keys().filter(|id| !self.r.loop_tmps.borrow().contains(id) && !mine(id)).map(|&id| (self.r.tmp(id), self.r.tmp_type(id))).collect()).into_iter().map(|d| format!("{pad}{d};")));
+        out.extend(self.s.group(used.keys().filter(|id| !self.r.loop_tmps.borrow().contains(id) && !mine(id)).map(|&id| (self.r.tmp(id), self.r.tmp_decl(id))).collect()).into_iter().map(|d| format!("{pad}{d};")));
         out.extend(self.r.body(&t, ind).iter().map(|l| uncast(l)));
         let bad = self.r.trouble.borrow().clone();
         if !bad.is_empty() { bail!("{}", bad.join("; ")) }
@@ -868,7 +869,7 @@ impl<'c, 'a> M<'c, 'a> {
         if tree::no_returns(&mut rest, p.b.len()) { rest = vec![A::Block(p.b.len(), rest, vec![])]; }
         let rest = &rest[..];
         let mut out = vec![];
-        out.extend(s.group(tmps(&outside(rest)).keys().filter(|id| !self.r.loop_tmps.borrow().contains(id)).map(|&id| (self.r.tmp(id), self.r.tmp_type(id))).collect()).into_iter().map(|d| format!("  {d};")));
+        out.extend(s.group(tmps(&outside(rest)).keys().filter(|id| !self.r.loop_tmps.borrow().contains(id)).map(|&id| (self.r.tmp(id), self.r.tmp_decl(id))).collect()).into_iter().map(|d| format!("  {d};")));
         out.extend(self.r.block(rest, 1, true));
         let bad = self.r.trouble.borrow().clone();
         if !bad.is_empty() { bail!("{}", bad.join("; ")) }

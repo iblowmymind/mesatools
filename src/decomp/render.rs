@@ -94,6 +94,15 @@ impl<'c, 'a> Ren<'c, 'a> {
         if t.ty != 0 && self.s.words(t.ty) == t.n && !self.transient(t.ty) { return self.s.type_text(t.ty); }
         raw_type(t.n)
     }
+    /// The type for a declaration, which gives no first value even when the
+    /// type has one.
+    pub fn tmp_decl(&self, id: u32) -> String {
+        let t = self.tmp_type(id);
+        let ty = self.cx.tmps.borrow().get(&id).map_or(0, |t| t.ty);
+        if ty == 0 || t != self.s.type_text(ty) { return t; }
+        let d = self.s.type_default_known(ty);
+        if self.not_set(ty) || self.s.voidable(ty) && !d.is_empty() && !d.starts_with(" ← NULL") && !d.starts_with(" ← TRASH") { t + " ← NULL" } else { t }
+    }
     /// A type that can't be written in a declaration here.
     fn transient(&self, t: Ty) -> bool { let u = self.s.under(t); u == 0 || matches!(self.s.st.cons_tag(u), tc::RECORD | tc::ENUMERATED) && self.s.st.se_is_cons(t) || matches!(self.s.st.cons_tag(u), tc::ANY | tc::UNION | tc::SEQUENCE | tc::DEFINITION | tc::MODE) }
 
@@ -2256,7 +2265,15 @@ impl<'c, 'a> Ren<'c, 'a> {
     /// The variable that the first statements store part by part, in order,
     /// its value, and how many statements that takes.
     fn by_parts(&self, fs: &[Field], b: &[A]) -> Option<(usize, X, usize)> {
-        let part = |a: &A| match a { A::S(_, S::Set(d, x)) => match &**d { E::Loc { lvl: 0, wd, n, v } if *v != 0 => Some((*wd, *n, *v, x.clone())), _ => None }, _ => None };
+        let part = |a: &A| match a {
+            A::S(_, S::Set(d, x)) => match &**d {
+                E::Loc { lvl: 0, wd, n, v } if *v != 0 => Some((*wd, *n, *v, x.clone())),
+                E::Mem { p, off, n } => if let E::LA { lvl: 0, wd, v } = &**p { if *v != 0 && *off >= 0 { Some((*wd + *off as u32, *n, *v, x.clone())) } else { None } } else { None },
+                E::Glo { wd, n, .. } => match self.cx.place(d, 0) { Some(Place { root: Root::Var(id), .. }) => Some((*wd, *n, id, x.clone())), _ => None },
+                _ => None,
+            },
+            _ => None,
+        };
         let (base, _, id, _) = part(b.first()?)?;
         let i = fs.iter().position(|f| f.sei == id)?;
         let size = self.s.words(fs[i].ty);
@@ -2265,6 +2282,9 @@ impl<'c, 'a> Ren<'c, 'a> {
             let (wd, n, v, x) = part(b.get(st.len())?)?;
             if v != id || wd != base + at || at + n > size { return None; }
             if x.any(&mut |e| match e { E::Loc { v, .. } | E::LA { v, .. } => fs[i..].iter().any(|f| f.sei == *v), E::Tmp { .. } => true, _ => false }) { return None; }
+            // (one part copied from another)
+            let global = matches!(b.first(), Some(A::S(_, S::Set(d, _))) if matches!(&**d, E::Glo { .. }));
+            if global && x.any(&mut |e| matches!(e, E::Glo { wd, .. } | E::GA { wd, .. } if *wd >= base && *wd < base + size)) { return None; }
             st.push((at * 16, n * 16, x));
             at += n;
         }
@@ -2697,7 +2717,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             self.results.replace(res);
             let head = format!("{} =>", names.join(", "));
             // its own temporaries
-            let ts: Vec<(String, String)> = super::emit::tmps(&super::emit::outside(b)).keys().filter(|id| !self.loop_tmps.borrow().contains(id)).map(|&id| (self.tmp(id), self.tmp_type(id))).collect();
+            let ts: Vec<(String, String)> = super::emit::tmps(&super::emit::outside(b)).keys().filter(|id| !self.loop_tmps.borrow().contains(id)).map(|&id| (self.tmp(id), self.tmp_decl(id))).collect();
             // and procedures
             let mut inside = self.inside.borrow().get(&k).cloned().unwrap_or_default();
             let text = if inside.is_empty() { vec![] } else { self.block(b, ind + 1, true) };
