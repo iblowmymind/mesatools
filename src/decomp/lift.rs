@@ -850,13 +850,34 @@ impl<'c, 'a> Lifter<'c, 'a> {
             }
             if i.name.starts_with("EFC") || i.name == "LFC" || i.name == "KFCB" || i.name == "SFC" {
                 if i.name == "SFC" { low = low.min(d - 2); }
+                // the arguments of the next call can come from this one
+                let ops = &i.operands;
+                let to = match (split(&i.name), &ops[..]) {
+                    (("EFC", Some(k)), _) => Some(Callee::Link(k)),
+                    (("EFCB", _), [k]) => Some(Callee::Link(*k as u32)),
+                    (("LFC", _), [h, l]) => self.cx.u.entries.iter().position(|&p| p == (*h as usize) << 8 | *l as usize).map(|e| Callee::Entry(e as u32)),
+                    (("SFC", _), _) => {
+                        let mut before = f.insts.range(..pc).rev().map(|(_, i)| i);
+                        match (before.next().map(|i| i.name.as_str()), before.next().map(|i| (split(&i.name), &i.operands[..]))) {
+                            (Some("LI0"), Some((("LA", Some(wd)), _))) => Some(Callee::Value(x(E::Cat(vec![x(E::LA { lvl: 0, wd, v: 0 }), x(E::K(0))])))),
+                            (Some("LI0"), Some((("LAB", _), [wd]))) => Some(Callee::Value(x(E::Cat(vec![x(E::LA { lvl: 0, wd: *wd as u32, v: 0 }), x(E::K(0))])))),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let (Some(to), Some(s)) = (to, self.cx.sym) {
+                    let t = self.local_proc(&to).unwrap_or_else(|| if matches!(to, Callee::Value(_)) { 0 } else { self.cx.callee_type(&to) });
+                    let own = if i.name == "SFC" { 2 } else { 0 };
+                    if let Some(a) = s.args(t, false) { low = low.min(d + self.sp as i32 - own - large(a.iter().map(|f| s.words(f.ty)).collect(), 12).iter().sum::<u32>() as i32); }
+                }
                 break;
             }
             let (pop, push) = effect(i);
             d -= pop as i32;
             low = low.min(d);
             d += push as i32;
-            if is_goto(&i.name) { pc = jump_target(i).unwrap(); if low < 0 { break; } continue; }
+            if is_goto(&i.name) { pc = jump_target(i).unwrap(); continue; }
             pc += i.len;
         }
         (-low) as u32
