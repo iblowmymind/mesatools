@@ -850,7 +850,7 @@ impl<'a> Sym<'a> {
     /// A one word constant where a `t` is expected.
     pub fn const_text(&self, t: Ty, v: u16) -> String {
         let r = self.range_root(t);
-        if r == 0 { return num(v); }
+        if r == 0 { return if t != 0 { format!("LOOPHOLE[{}]", num(v)) } else { num(v) }; }
         let v = v.wrapping_add(self.origin(t));
         match self.st.cons_tag(r) {
             tc::ENUMERATED => {

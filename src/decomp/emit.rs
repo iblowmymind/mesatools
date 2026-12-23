@@ -477,7 +477,8 @@ impl<'c, 'a> M<'c, 'a> {
             out.extend(self.local_types(s.st.bb_local_ctx(b), &pad));
             for c in lift::blocks_of(s, b) { for l in self.local_types(s.st.bb_local_ctx(c), &pad) { if !out.contains(&l) { out.push(l); } } }
         }
-        if let (Some(l), true) = (&p.entry_lock, self.locks.is_none()) {
+        let types = out.len();
+        if let (Some(l), true) = (p.entry_lock.as_ref().filter(|_| b != lift::NO_BODY && self.s.st.bb_entry(b)), self.locks.is_none()) {
             let mut v = 0;
             l.any(&mut |e| { if let E::Loc { lvl: 0, v: id, .. } = e { v = *id; } v != 0 });
             let l = if let E::Lp(q) = &**l { q.clone() } else { l.clone() };
@@ -496,6 +497,13 @@ impl<'c, 'a> M<'c, 'a> {
             out.iter().any(|l| l.strip_prefix(&pad).filter(|l| !l.starts_with(' ')).and_then(|l| l.split_once(':')).is_some_and(|(n, _)| n.split(", ").any(|n| words.contains(n))))
         };
         let body = if enable.is_none() { self.r.body(&rest, ind) } else { self.r.block(&rest, ind, true) };
+        if b != lift::NO_BODY {
+            // the constant tables declared here
+            let ctxs: Vec<u32> = [b].into_iter().chain(lift::blocks_of(s, b)).map(|c| s.st.bb_local_ctx(c)).collect();
+            let mut used = self.r.inner_used.borrow_mut();
+            let mine: Vec<SEIndex> = used.keys().copied().filter(|&i| ctxs.contains(&s.st.id_ctx(i))).collect();
+            for i in mine.into_iter().rev() { let d = used.remove(&i).unwrap(); out.insert(types, format!("{pad}{}: {d};", s.id(i))); }
+        }
         // an ENABLE of the whole procedure is outside its declarations, and
         // so are its EXITS
         let exits = body.iter().position(|l| l.strip_prefix(&pad).is_some_and(|l| l.starts_with("EXITS"))).map_or(String::new(), |k| body[k..].join("\n"));
@@ -664,6 +672,7 @@ impl<'c, 'a> M<'c, 'a> {
         let opens: Vec<String> = s.opened.iter().filter(|(n, _)| s.used.borrow().contains(n) || imports.iter().any(|i| i == &s.before(n))).filter(|(n, _)| items.iter().flat_map(|i| &i.1).chain(&main).any(|l| has_word(l, n))).map(|(n, old)| format!("{n}: {old}")).collect();
         if !opens.is_empty() { out.push(format!("  OPEN {};", opens.join(", "))); }
         out.push(String::new());
+        for (id, d) in self.r.inner_used.take() { self.cx.ops.borrow_mut().insert(s.id(id), d); }
         let ops = self.cx.ops.borrow();
         for (n, d) in ops.iter() { out.push(format!("  {n}: {d};")); }
         if !ops.is_empty() { out.push(String::new()); }
@@ -676,6 +685,18 @@ impl<'c, 'a> M<'c, 'a> {
         for (_, l) in items { let p = l.len() > 1; if p && !was_proc && !out.last().is_some_and(|l| l.is_empty()) { out.push(String::new()); } was_proc = p; out.extend(l); }
         if !main.is_empty() { if !out.last().is_some_and(|l| l.is_empty()) { out.push(String::new()); } out.extend(main); }
         out.push("  END.".into());
+        // what the lock is reached by, for the ENTRY procedures made up
+        if let (Some((x, n, t)), false) = (&self.locks, own) {
+            if let Some(tail) = x.strip_prefix(n.as_str()).filter(|_| !n.is_empty()) {
+                for (name, l) in self.r.locked_by.borrow().iter() {
+                    let at = if tail == "^" { l.clone() } else { match l.strip_prefix('@').and_then(|l| l.strip_suffix(tail)) { Some(l) => l.to_string(), None => continue } };
+                    for l in out.iter_mut() {
+                        if l.trim_start() == format!("{name}: ENTRY PROCEDURE = INLINE {{") { *l = l.replacen("PROCEDURE", &format!("PROCEDURE [{n}: {t}]"), 1); }
+                        if l.trim_start() == format!("{name}[];") { *l = l.replacen("[]", &format!("[{at}]"), 1); }
+                    }
+                }
+            }
+        }
         // (so are the ones those call)
         let mut todo: Vec<u32> = self.outside.iter().copied().collect();
         while let Some(e) = todo.pop() { for &k in self.inside.get(&e).into_iter().flatten() { if self.outside.insert(k) { todo.push(k); } } }
