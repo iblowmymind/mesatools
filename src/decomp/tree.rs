@@ -58,6 +58,8 @@ struct Ctx<'a> {
     label: Vec<bool>,
     header: Vec<bool>,
     pos: Vec<usize>,
+    /// What the tests of `IF c THEN <jump away>` compare first.
+    early: std::cell::RefCell<Vec<X>>,
 }
 
 /// What the blocks don't show: catch phrases and ENABLEs.
@@ -128,7 +130,7 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
         if label[k] { follow[at].push(k); }
     }
     for f in follow.iter_mut() { f.sort_by_key(|&k| pos[k]); }
-    let c = Ctx { extra, b, follow, label, header, pos };
+    let c = Ctx { extra, b, follow, label, header, pos, early: Default::default() };
     let mut v = c.node(0);
     // where catch phrases still to be put in go, and from what pcs on
     let aims = |label: usize, a: &A| extra.enables.iter().any(|&(k, lo, hi)| {
@@ -174,6 +176,8 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
     for b in extra.catches.values() { each(b, &mut |e| tmps_in(e, &mut n)); }
     limits(&mut v, &n);
     outer_loops(&mut v, None, &mut BTreeMap::new(), &mut fresh.label);
+    between(&mut v, &b.iter().flat_map(|b| b.s.iter().map(|s| s.0)).collect());
+    early(&mut v, None, &c.early.borrow(), &extra.results, &mut fresh.label);
     // one phrase is written the same everywhere
     for k in single {
         let mut first: Option<Vec<A>> = None;
@@ -346,6 +350,84 @@ fn guards(v: &mut Vec<A>, after: Option<&A>) {
     }
 }
 
+/// `IF c THEN {a; b; RETURN}; ERROR` where the code has the ERROR between `a`
+/// and `b`: `IF c THEN a ELSE ERROR; b; RETURN`.
+fn between(v: &mut Vec<A>, all: &BTreeSet<usize>) {
+    // where the code of `v` parts around that of `r`
+    let parts = |v: &[A], r: &[A]| -> Option<usize> {
+        if falls(v) || falls(r) || !r.iter().any(|a| matches!(a, A::S(..))) { return None; }
+        let (lo, hi) = extent(&r.iter().filter(|a| matches!(a, A::S(..))).cloned().collect::<Vec<_>>())?;
+        let own = |a: &A| if matches!(a, A::Ret(..)) { None } else { extent(std::slice::from_ref(a)) };
+        let k = v.iter().position(|a| own(a).is_some_and(|s| s.0 > hi))?;
+        let k = k - v[..k].iter().rev().take_while(|a| matches!(a, A::Catch(..))).count();
+        (k > 0 && falls(&v[..k]) && v[..k].iter().all(|a| own(a).is_none_or(|s| s.1 < lo)) && v[k..].iter().all(|a| own(a).is_none_or(|s| s.0 > hi))).then_some(k)
+            // (with nothing else there)
+            .filter(|&k| { let (p, q) = (extent(&v[..k]).map_or(lo, |s| s.1), v[k..].iter().filter_map(own).map(|s| s.0).min().unwrap()); p < lo && all.range(p + 1..lo).next().is_none() && all.range(hi + 1..q).next().is_none() })
+    };
+    let mut i = 0;
+    while i < v.len() {
+        let rest = &v[i + 1..];
+        let new = match &v[i] {
+            A::If(c, a, b) if !b.is_empty() && rest.is_empty() => parts(a, b).map(|k| (c.clone(), a[..k].to_vec(), b.clone(), a[k..].to_vec())),
+            A::If(c, a, b) if b.is_empty() => parts(a, rest).map(|k| (c.clone(), a[..k].to_vec(), rest.to_vec(), a[k..].to_vec())).or_else(|| parts(rest, a).map(|k| (not(c), rest[..k].to_vec(), a.clone(), rest[k..].to_vec()))),
+            _ => None,
+        };
+        if let Some((c, a, b, rest)) = new { v.truncate(i); v.push(A::If(c, a, b)); v.extend(rest); }
+        match &mut v[i] {
+            A::If(_, a, b) | A::Block(_, a, b) => { between(a, all); between(b, all); }
+            A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => between(b, all),
+            A::Select(_, arms, d) => { for a in arms { between(&mut a.1, all); } between(d, all); }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// What a condition looks at first; the same expression in its negation.
+fn compared(c: &X) -> X {
+    match &**c {
+        E::Not(a) | E::AndIf(a, _) | E::OrIf(a, _) => compared(a),
+        E::Bin { op, a, .. } if op.is_rel() => a.clone(),
+        _ => c.clone(),
+    }
+}
+/// `IF c THEN {...}; RETURN` where the code has a jump of its own for `IF NOT c`:
+/// `IF NOT c THEN RETURN; ...; RETURN`.  So too for LOOP and EXIT, and with
+/// GO TO where something else follows.
+fn early(v: &mut Vec<A>, after: Option<&A>, tests: &[X], results: &BTreeSet<crate::mesac::symtab::SEIndex>, label: &mut usize) {
+    let mut i = 0;
+    while i < v.len() {
+        let next = if i + 1 < v.len() { Some(v[i + 1].clone()) } else { after.cloned() };
+        let away = next.as_ref().filter(|a| matches!(a, A::Ret(_, r) if r.iter().all(|e| matches!(&**e, E::Loc { lvl: 0, v, .. } if results.contains(v)))) || matches!(a, A::Next(_) | A::Exit(_)));
+        if let A::If(c, a, b) = &v[i] {
+            if b.is_empty() && !a.is_empty() && !matches!(a[..], [A::Ret(..) | A::Next(_) | A::Exit(_) | A::Goto(_)]) && { let k = compared(c); tests.iter().any(|t| std::rc::Rc::ptr_eq(t, &k)) } {
+                let (c, a) = (not(c), a.clone());
+                if let Some(to) = away {
+                    v.splice(i..i + 1, std::iter::once(A::If(c, vec![to.clone()], vec![])).chain(a));
+                    i += 1;
+                    continue;
+                }
+                *label += 1;
+                let rest = v.split_off(i + 1);
+                let body = std::iter::once(A::If(c, vec![A::Goto(*label)], vec![])).chain(a).collect::<Vec<_>>();
+                let out = falls(&body[1..]);
+                v[i] = A::Block(*label, body, if out { vec![] } else { rest.clone() });
+                if out { v.extend(rest); }
+            }
+        }
+        let next = next.as_ref();
+        match &mut v[i] {
+            A::If(_, a, b) | A::Block(_, a, b) => { early(a, next, tests, results, label); early(b, next, tests, results, label); }
+            A::Loop(id, _, b) => { let w = A::Next(*id); early(b, Some(&w), tests, results, label); }
+            A::Enable(_, b) | A::Scope(_, b) => early(b, next, tests, results, label),
+            A::Catch(_, b) => early(b, None, tests, results, label),
+            A::Select(_, arms, d) => { for a in arms { early(&mut a.1, next, tests, results, label); } early(d, next, tests, results, label); }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
 /// `t ← n; FOR i IN [0..t)`: the limit goes in its place, and a control
 /// variable that nothing looks at goes away.  `n` has the uses of each temporary.
 fn limits(v: &mut Vec<A>, n: &BTreeMap<u32, u32>) {
@@ -428,7 +510,7 @@ impl Ctx<'_> {
             T::Jump(t) => v.extend(self.go(k, *t)),
             T::If(c, a, d) if b.way != Way::Unknown && !self.header[k] && self.goes(k, *a) != self.goes(k, *d) && self.apart(k, *a, *d) && !kept(c) && !signal(c) && picks(c).is_none() && picks(&not(c)).is_none() => {
                 let (c, away, on) = if self.goes(k, *a) { (c.clone(), *a, *d) } else { (not(c), *d, *a) };
-                if b.way == Way::Leaves { v.push(A::If(c, self.go(k, away), vec![])); v.extend(self.go(k, on)); } else { v.push(A::If(not(&c), self.go(k, on), vec![])); v.extend(self.go(k, away)); }
+                if b.way == Way::Leaves { self.early.borrow_mut().push(compared(&c)); v.push(A::If(c, self.go(k, away), vec![])); v.extend(self.go(k, on)); } else { v.push(A::If(not(&c), self.go(k, on), vec![])); v.extend(self.go(k, away)); }
             }
             // the part after THEN comes first in the code
             T::If(c, a, d) if self.b[*d].pc < self.b[*a].pc && ![a, d].iter().any(|&&t| self.label[t] || self.header[t] && self.pos[t] <= self.pos[k]) => v.push(A::If(not(c), self.go(k, *d), self.go(k, *a))),

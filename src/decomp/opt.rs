@@ -1262,13 +1262,15 @@ fn thread(p: &mut Proc) -> bool {
 
 /// `IF a THEN IF b ...` that share an outcome: AND and OR.
 fn shorts(p: &mut Proc) -> bool {
-    let pr = preds(&p.b);
+    let (pr, live) = (preds(&p.b), reach(&p.b));
     for i in 0..p.b.len() {
         let T::If(c, a, b) = p.b[i].t.clone() else { continue };
         for (k, other, first) in [(a, b, true), (b, a, false)] {
             if k == i || k == 0 || pr[k].len() != 1 || pr[k][0] != i || !p.b[k].s.is_empty() || p.b[k].x != p.b[i].x || p.b.iter().any(|q| q.x.contains(&k)) { continue; }
             let T::If(d, da, db) = p.b[k].t.clone() else { continue };
             if da == k || db == k { continue; }
+            // `IF c THEN <jump away>; IF d ...`, not one test
+            if p.b[i].way == Way::Leaves && p.b[i].pc < p.b[k].pc && !(0..p.b.len()).any(|q| live[q] && p.b[i].pc < p.b[q].pc && p.b[q].pc < p.b[k].pc) { continue; }
             let t = if first {
                 if db == other { Some(T::If(x(E::AndIf(c.clone(), d)), da, db)) } else if da == other { Some(T::If(x(E::AndIf(c.clone(), not(&d))), db, da)) } else { None }
             } else if da == other { Some(T::If(x(E::OrIf(c.clone(), d)), da, db)) } else if db == other { Some(T::If(x(E::OrIf(c.clone(), not(&d))), db, da)) } else { None };
