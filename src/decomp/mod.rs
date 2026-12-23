@@ -15,5 +15,6 @@ pub mod render;
 pub mod rows;
 pub mod sym;
 pub mod tree;
+pub mod ways;
 #[cfg(test)]
 mod tests;

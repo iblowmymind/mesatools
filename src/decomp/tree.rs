@@ -73,6 +73,8 @@ pub struct Extra {
     pub results: BTreeSet<crate::mesac::symtab::SEIndex>,
     /// Statements that could not be told apart by an ENABLE's range.
     pub spill: std::cell::Cell<bool>,
+    /// How to write it (ways.rs).
+    pub way: super::ways::Way,
 }
 
 pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
@@ -186,7 +188,7 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
     outer_loops(&mut v, None, &mut BTreeMap::new(), &mut fresh.label);
     between(&mut v, &b.iter().flat_map(|b| b.s.iter().map(|s| s.0)).collect());
     early(&mut v, None, &c.early.borrow(), &extra.results, &mut fresh.label);
-    ends(&mut v, true, &extra.results);
+    if !super::ways::has(&extra.way, super::ways::Kind::Returns) { ends(&mut v, true, &extra.results); }
     heads(&mut v, b);
     // one phrase is written the same everywhere
     for k in single {
@@ -1615,7 +1617,7 @@ fn heading(id: usize, head: Head, mut body: Vec<A>, before: &mut [A]) -> (Head, 
     }
     (head, body, None)
 }
-fn until(c: X) -> Head { if matches!(&*c, E::Bin { op, .. } if *op != Op::Eq) || matches!(&*c, E::Not(_)) { Head::While(not(&c)) } else { Head::Until(c) } }
+pub fn until(c: X) -> Head { if matches!(&*c, E::Bin { op, .. } if *op != Op::Eq) || matches!(&*c, E::Not(_)) { Head::While(not(&c)) } else { Head::Until(c) } }
 
 /// `UNTIL (v ← f[]) = NIL DO`, where the code leaves the loop with the jump
 /// that the test is, and `DO IF v = NIL THEN EXIT;`, where it doesn't.
@@ -1937,7 +1939,7 @@ fn for_loop(id: usize, head: &Head, body: &[A], before: &[A]) -> Option<(Head, V
     Some((Head::Seq { v: vx, a: init.clone(), b: next, cond }, body))
 }
 /// Statements with every expression mapped.
-fn map(v: &[A], f: &mut dyn FnMut(&X) -> X) -> Vec<A> {
+pub fn map(v: &[A], f: &mut dyn FnMut(&X) -> X) -> Vec<A> {
     v.iter().map(|a| match a {
         A::S(pc, s) => A::S(*pc, s.map(f)),
         A::If(c, a, b) => { let c = f(c); let a = map(a, f); A::If(c, a, map(b, f)) }

@@ -23,7 +23,7 @@ struct Report { t: Tally, lines: Vec<String>, name: String,
     /// How like its source each procedure is, in thousandths.
     like: Vec<usize> }
 
-struct Side { code: Vec<u8>, procs: BTreeMap<String, (usize, usize)>, entries: BTreeMap<usize, String>, names: BTreeMap<String, u32>,
+pub struct Side { code: Vec<u8>, pub procs: BTreeMap<String, (usize, usize)>, entries: BTreeMap<usize, String>, pub names: BTreeMap<String, u32>,
     /// Globals: first word, words, name.
     globals: Vec<(u32, u32, String)>, links: BTreeMap<u32, String>, signals: BTreeMap<u32, String>,
     strings: emit::Strings }
@@ -41,7 +41,7 @@ impl Side {
     }
 }
 
-fn side(bytes: &[u8]) -> Option<Side> {
+pub fn side(bytes: &[u8]) -> Option<Side> {
     let b = Bcd::parse(&to_words(bytes)).ok()?;
     let (_, u) = input::from_bcd(&b, "", &[], None).into_iter().next()?;
     let u = u.ok()?;
@@ -101,7 +101,13 @@ fn one(index: &Index, path: &Path, work: &Path, show: bool) -> Report {
     let Some((_, Ok(u))) = input::from_bcd(&b, &path.display().to_string(), &[], None).into_iter().next() else { return r };
     let u = input::Unit { search: vec![work.to_path_buf()], ..u };
     r.t.modules = 1;
-    let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| emit::module(&u))) { Ok(o) => o, Err(p) => { r.lines.push(format!("PANIC decompiling: {}", harness::panic_text(&*p))); r.t.procs = theirs.procs.len(); return r; } };
+    let opts = crate::mesac::Options {
+        switches: n.switches.clone(), search: vec![work.to_path_buf()], source_name: n.source.0.clone(),
+        object_name: n.object_name.clone(), source_version: n.source.1, object_version: n.object, compiler: n.compiler, ..Default::default()
+    };
+    let compile = |t: Vec<u8>| within(t, opts.clone(), 20).and_then(|c| c.ok()?.ok()?.object);
+    let once = std::env::var_os("DECOMP_ONCE").is_some();
+    let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| if once { emit::module(&u) } else { super::ways::module(&u, &bytes, &compile) })) { Ok(o) => o, Err(p) => { r.lines.push(format!("PANIC decompiling: {}", harness::panic_text(&*p))); r.t.procs = theirs.procs.len(); return r; } };
     if let Some(d) = std::env::var_os("DECOMP_KEEP") { let _ = std::fs::write(Path::new(&d).join(format!("{name}.mesa")), &out.text); }
     if let Ok(src) = std::fs::read(path.with_extension("mesa")) {
         let (a, b) = (like::tokens(&String::from_utf8_lossy(&src)), like::tokens(&out.text));
@@ -115,18 +121,8 @@ fn one(index: &Index, path: &Path, work: &Path, show: bool) -> Report {
     r.t.written = r.t.procs - out.failed.len().min(r.t.procs);
     if out.failed.is_empty() { r.t.whole = 1; }
     for (p, w) in &out.failed { r.lines.push(format!("NOT WRITTEN {p}: {w}")); }
-    let opts = crate::mesac::Options {
-        switches: n.switches.clone(), search: vec![work.to_path_buf()], source_name: n.source.0.clone(),
-        object_name: n.object_name.clone(), source_version: n.source.1, object_version: n.object, compiler: n.compiler, ..Default::default()
-    };
     let text = source_bytes(&out.text);
-    // (a table too long for its jumps keeps the compiler going forever)
-    let (tx, rx) = std::sync::mpsc::channel();
-    let _ = std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
-        let c = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::mesac::compile(&text, &opts)));
-        let _ = tx.send(c);
-    });
-    let Ok(c) = rx.recv_timeout(std::time::Duration::from_secs(120)) else { r.lines.push("PANIC compiling: no end after two minutes".into()); let _ = std::fs::remove_dir_all(work); return r };
+    let Some(c) = within(text, opts, 120) else { r.lines.push("PANIC compiling: no end after two minutes".into()); let _ = std::fs::remove_dir_all(work); return r };
     let obj = match c {
         Ok(Ok(o)) => match o.object { Some(b) => b, None => {
             let l: Vec<&str> = o.log.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -202,6 +198,18 @@ fn one(index: &Index, path: &Path, work: &Path, show: bool) -> Report {
     r
 }
 
+type Compiled = std::thread::Result<anyhow::Result<crate::mesac::Outcome>>;
+/// Compile, for so many seconds at most: a table too long for its jumps keeps
+/// the compiler going forever.
+pub fn within(text: Vec<u8>, opts: crate::mesac::Options, secs: u64) -> Option<Compiled> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
+        let c = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::mesac::compile(&text, &opts)));
+        let _ = tx.send(c);
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(secs)).ok()
+}
+
 /// The text as the compiler reads it: CR line ends and `_` for the arrow.
 pub fn source_bytes(t: &str) -> Vec<u8> { t.replace('←', "_").replace('\n', "\r").into_bytes() }
 
@@ -267,7 +275,7 @@ pub fn run(target: &Path) -> Result<String> {
 /// procedures and constants by name or content whatever their place, short
 /// and long forms of an instruction alike, jumps by the instruction they go
 /// to.  With `slots` the words of the frame are numbered as they first come.
-fn meaning(s: &Side, p: (usize, usize), slots: bool) -> Vec<String> {
+pub fn meaning(s: &Side, p: (usize, usize), slots: bool) -> Vec<String> {
     let end = p.1.min(s.code.len());
     let mut v: Vec<(usize, String)> = if slots { vec![] } else { vec![(p.0, format!("fsi {}", s.code.get(p.0).copied().unwrap_or(0)))] };
     let mut seen: Vec<u32> = vec![];

@@ -1389,7 +1389,7 @@ fn arm_value(p: &Proc, pr: &[Vec<usize>], k: usize) -> Option<(X, X, usize)> {
 }
 
 /// `v` with its first operand `d` set to `y` on the way.
-fn set_first(v: &X, d: &X, y: &X) -> Option<X> {
+pub fn set_first(v: &X, d: &X, y: &X) -> Option<X> {
     if v == d { return Some(x(E::Set(d.clone(), y.clone()))); }
     let k = match &**v { E::Set(_, v) => v, E::Bin { a, .. } => a, E::Cond { c, .. } => c, E::AndIf(a, _) | E::OrIf(a, _) | E::Not(a) | E::Neg(a) | E::Lint(a) | E::Lp(a) | E::Sem(a) => a, E::Sub { e, .. } | E::Bits { e, .. } => e, E::Mem { p, .. } => p, _ => return None };
     let new = set_first(k, d, y)?;

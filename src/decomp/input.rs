@@ -11,7 +11,7 @@ use crate::mesac::symtab::SymTab;
 use crate::symbols::{SymbolTable, KNOWN_VERSIONS};
 use crate::words::*;
 use anyhow::{bail, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// A control link as the code names it: `EFCn` uses link n.
 #[derive(Clone, Debug, Default)]
@@ -65,6 +65,10 @@ pub struct Unit {
     /// Compiled from what was decompiled before: the names that come of
     /// decompiling are its own.
     pub again: bool,
+    /// Other ways to write some procedures, by entry index (ways.rs).
+    pub ways: std::cell::RefCell<HashMap<u32, super::ways::Way>>,
+    /// How many places a procedure had for the last of its ways.
+    pub places: std::cell::RefCell<HashMap<u32, u16>>,
 }
 
 impl Unit {
@@ -193,6 +197,7 @@ fn module_unit(b: &Bcd, m: &Module, file: &str, syms: &[SymSource]) -> Result<Un
         long_globals: m.flags & 0x0008 != 0,
         search: vec![],
         again: false,
+        ways: Default::default(), places: Default::default(),
         compiler: (b.creator().0[2] as u32) << 16 | b.creator().0[1] as u32,
         switches: { let f = m.flag_names(); vec![('b', f.contains(&"boundsChecks")), ('n', f.contains(&"nilChecks")), ('j', f.contains(&"crossJumped")), ('s', !f.contains(&"initial")), ('o', m.flags & 0x0008 == 0)] },
     })
@@ -243,6 +248,7 @@ pub fn from_listing(text: &str, file: &str, syms: &[SymSource], want: Option<&st
             long_globals: false,
             search: vec![],
             again: false,
+            ways: Default::default(), places: Default::default(),
             compiler: 0,
             switches: vec![],
         })));

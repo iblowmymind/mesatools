@@ -146,6 +146,7 @@ impl<'c, 'a> M<'c, 'a> {
     /// are left as Leave with one level less.
     fn body(&self, kind: Kind, start: usize, b: u32, depth: u32, outer: &[Strings]) -> Result<(Vec<A>, Proc)> {
         if depth > 8 { bail!("catch phrases nested too deep") }
+        if let Kind::Proc(e) = kind { *self.cx.way.borrow_mut() = self.u.ways.borrow().get(&e).cloned().unwrap_or_default(); }
         let mut p = Lifter::lift(self.cx, kind, start, b, &[])?;
         let levels = self.literals(&mut p, outer);
         // its catch phrases
@@ -204,7 +205,7 @@ impl<'c, 'a> M<'c, 'a> {
         super::inl::calls(self.cx, &mut p);
         far_strings(&mut p, outer);
         if let Kind::Catch(k) = kind { self.caught.borrow_mut().insert(k, p.clone()); }
-        let extra = Extra { catches: phrases, enables: en.iter().map(|e| (e.catch, e.lo, e.hi)).collect(), results: lift::result_vars(self.s, b).into_iter().map(|f| f.sei).collect(), spill: Default::default() };
+        let extra = Extra { catches: phrases, enables: en.iter().map(|e| (e.catch, e.lo, e.hi)).collect(), results: lift::result_vars(self.s, b).into_iter().map(|f| f.sei).collect(), spill: Default::default(), way: self.cx.way.borrow().clone() };
         let mut t = tree::build(&p.b, &extra);
         // a loop that turned out not to be a FOR has its value in the variable
         for _ in 0..4 {
@@ -213,6 +214,11 @@ impl<'c, 'a> M<'c, 'a> {
             t = tree::build(&p.b, &extra);
         }
         tree::chains(self.cx, &mut t);
+        if let (Kind::Proc(e), false) = (kind, extra.way.is_empty()) {
+            let mut n = 0;
+            t = super::ways::apply(&extra.way, t, &mut n);
+            self.u.places.borrow_mut().insert(e, n);
+        }
         tree::by_strings(&mut t, &|c| levels[0].iter().find(|s| s.1 <= c && c < s.1 + s.2).map_or((0, c), |s| (s.1, c)), &mut vec![]);
         tree::pair_locks(&mut t);
         if extra.spill.get() { bail!("statements outside an ENABLE are mixed with those in it") }

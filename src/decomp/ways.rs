@@ -1,0 +1,247 @@
+//! Other ways to write a procedure.  Several source texts read much the same
+//! and compile to different code, or to other places in the frame, and which
+//! one it was the code alone doesn't say.  So what was decompiled is compiled
+//! again, and a procedure that comes out different is written in other ways,
+//! until one gives the original's instructions.
+
+use super::check::{meaning, side, source_bytes, Side};
+use super::emit::{self, Output};
+use super::input::Unit;
+use super::ir::*;
+use super::tree::{Head, A};
+use std::collections::{BTreeMap, HashMap};
+
+/// How to write a procedure: each a kind of change, and the place where it is
+/// made (from 1 in the order of the statements; 0 is everywhere).
+pub type Way = Vec<(Kind, u16)>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    /// RETURN in an arm at the procedure's end.
+    Returns,
+    /// `IF (v ← a) = b` for `v ← a; IF v = b`.
+    Inside,
+    /// `v ← a; UNTIL c DO ...; v ← b` for `FOR v ← a, b UNTIL c`.
+    NoSeq,
+    /// `IF c THEN v ← a ELSE v ← b` for `v ← IF c THEN a ELSE b`.
+    Statements,
+    /// `b > a` for `a < b`.
+    Turned,
+    /// `b + a` for `a + b`.
+    Swapped,
+    /// `IF NOT c THEN b ELSE a`.
+    OtherArm,
+}
+use Kind::*;
+/// The order they are tried in.
+const ALL: [Kind; 7] = [Inside, Statements, Returns, NoSeq, Turned, Swapped, OtherArm];
+/// Places tried one by one.
+const PLACES: u16 = 10;
+
+/// The places met in a procedure where a kind of change can be made.
+struct Sites { at: u16, seen: u16 }
+impl Sites { fn here(&mut self) -> bool { self.seen += 1; self.at == 0 || self.at == self.seen } }
+
+/// Whether a way says so everywhere.
+pub fn has(way: &Way, k: Kind) -> bool { way.contains(&(k, 0)) }
+
+/// Change the statements of a procedure in the ways `way` says.  `seen` gets
+/// how many places there were for the last.
+pub fn apply(way: &Way, t: Vec<A>, seen: &mut u16) -> Vec<A> {
+    let mut t = t;
+    for &(k, at) in way {
+        let mut s = Sites { at, seen: 0 };
+        match k {
+            Returns => continue,
+            Statements => statements(&mut t, &mut s),
+            NoSeq => no_seq(&mut t, &mut s),
+            Inside => inside(&mut t, &mut s),
+            OtherArm => other_arm(&mut t, &mut s),
+            Turned | Swapped => t = super::tree::map(&t, &mut |e| turned(e, k == Swapped, &mut s)),
+        }
+        *seen = s.seen;
+    }
+    t
+}
+
+fn each_list(a: &mut A, f: &mut dyn FnMut(&mut Vec<A>)) {
+    match a {
+        A::If(_, a, b) | A::Block(_, a, b) => { f(a); f(b); }
+        A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => f(b),
+        A::Select(_, arms, d) => { for a in arms { f(&mut a.1); } f(d); }
+        _ => {}
+    }
+}
+
+/// `v ← IF c THEN a ELSE b` as `IF c THEN v ← a ELSE v ← b`.
+fn statements(v: &mut Vec<A>, s: &mut Sites) {
+    for a in v.iter_mut() {
+        if let A::S(pc, S::Set(d, e)) = a {
+            if let (E::Cond { c, a: p, b: q, .. }, E::Loc { .. } | E::Glo { .. }) = (&**e, &**d) { if s.here() {
+                let arm = |e: &X| vec![if is_error(e) { A::S(*pc, S::Do(e.clone())) } else { A::S(*pc, S::Set(d.clone(), e.clone())) }];
+                *a = A::If(c.clone(), arm(p), arm(q));
+            } }
+        }
+        each_list(a, &mut |v| statements(v, s));
+    }
+}
+
+/// `FOR v ← a, b UNTIL c DO` as `v ← a; UNTIL c DO ...; v ← b ENDLOOP`.
+fn no_seq(v: &mut Vec<A>, s: &mut Sites) {
+    let mut i = 0;
+    while i < v.len() {
+        each_list(&mut v[i], &mut |v| no_seq(v, s));
+        if let A::Loop(id, Head::Seq { v: d, a, b, cond }, body) = &v[i] {
+            if super::tree::count(body, &A::Next(*id)) == 0 && matches!(&**d, E::Loc { v: 1.., .. } | E::Glo { .. }) && s.here() {
+                let mut body = body.clone();
+                let pc = super::tree::span(&v[i]).1;
+                body.push(A::S(pc, S::Set(d.clone(), b.clone())));
+                let head = match cond { Some(c) => super::tree::until(c.clone()), None => Head::Ever };
+                let first = A::S(super::tree::span(&v[i]).0, S::Set(d.clone(), a.clone()));
+                v[i] = A::Loop(*id, head, body);
+                v.insert(i, first);
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// `v ← a; IF v = b` as `IF (v ← a) = b`.
+fn inside(v: &mut Vec<A>, s: &mut Sites) {
+    let mut i = 0;
+    while i < v.len() {
+        each_list(&mut v[i], &mut |v| inside(v, s));
+        if i + 1 < v.len() {
+            if let A::S(_, S::Set(d, e)) = &v[i] {
+                if matches!(&**d, E::Loc { v: 1.., .. } | E::Glo { .. }) && !matches!(&**e, E::Row { .. } | E::Cond { .. } | E::Case { .. }) {
+                    let new = match &v[i + 1] {
+                        A::If(c, a, b) => super::opt::set_first(c, d, e).map(|c| A::If(c, a.clone(), b.clone())),
+                        A::Select(c, arms, o) => super::opt::set_first(c, d, e).map(|c| A::Select(c, arms.clone(), o.clone())),
+                        A::S(pc, S::Set(q, x)) if matches!(&**q, E::Loc { .. } | E::Glo { .. }) => super::opt::set_first(x, d, e).map(|x| A::S(*pc, S::Set(q.clone(), x))),
+                        A::Ret(pc, r) if r.len() == 1 => super::opt::set_first(&r[0], d, e).map(|x| A::Ret(*pc, vec![x])),
+                        _ => None,
+                    };
+                    if let Some(n) = new.filter(|_| s.here()) { v[i + 1] = n; v.remove(i); continue; }
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+/// `IF c THEN a ELSE b` as `IF NOT c THEN b ELSE a`.
+fn other_arm(v: &mut Vec<A>, s: &mut Sites) {
+    for a in v.iter_mut() {
+        if let A::If(c, p, q) = a { if !q.is_empty() && s.here() { *c = not(c); std::mem::swap(p, q); } }
+        each_list(a, &mut |v| other_arm(v, s));
+    }
+}
+
+fn turned(e: &X, sums: bool, s: &mut Sites) -> X {
+    let e = x(e.map(&mut |k| turned(k, sums, s)));
+    let E::Bin { op, num, w, a, b } = &*e else { return e };
+    let fixed = |e: &X| matches!(&**e, E::K(_) | E::KK(_));
+    if fixed(a) || fixed(b) || (*op == Op::Add) != sums { return e; }
+    let to = match op { Op::Lt => Op::Gt, Op::Gt => Op::Lt, Op::Le => Op::Ge, Op::Ge => Op::Le, Op::Eq | Op::Ne | Op::Add => *op, _ => return e };
+    if !s.here() { return e; }
+    x(E::Bin { op: to, num: *num, w: *w, a: b.clone(), b: a.clone() })
+}
+
+/// How far two listings are apart: lines to take out and put in, at most `max`.
+fn apart(a: &[String], b: &[String], max: usize) -> usize {
+    let mut n: HashMap<&str, u32> = HashMap::new();
+    let mut num = |l: &'_ [String]| -> Vec<u32> { l.iter().map(|_| 0).collect::<Vec<u32>>() };
+    let (mut p, mut q) = (num(a), num(b));
+    for (i, s) in a.iter().enumerate() { let k = n.len() as u32; p[i] = *n.entry(s).or_insert(k); }
+    for (i, s) in b.iter().enumerate() { let k = n.len() as u32; q[i] = *n.entry(s).or_insert(k); }
+    let (n, m) = (p.len() as i64, q.len() as i64);
+    let max = max.min((n + m) as usize) as i64;
+    let mut v = vec![0i64; (2 * max + 3) as usize];
+    for d in 0..=max {
+        let mut k = -d;
+        while k <= d {
+            let at = (k + max + 1) as usize;
+            let mut i = if k == -d || k != d && v[at - 1] < v[at + 1] { v[at + 1] } else { v[at - 1] + 1 };
+            while i < n && i - k < m && i - k >= 0 && p[i as usize] == q[(i - k) as usize] { i += 1; }
+            v[at] = i;
+            if i >= n && i - k >= m { return d as usize; }
+            k += 2;
+        }
+    }
+    max as usize + 1
+}
+
+/// Where each procedure stands: how far its code is from the original's.
+fn far(theirs: &Side, ours: &Side) -> BTreeMap<u32, usize> {
+    let mut r = BTreeMap::new();
+    for (p, &at) in &theirs.procs {
+        let (Some(&us), Some(&e)) = (ours.procs.get(p), theirs.names.get(p)) else { continue };
+        // (string literals in the global frame have no names)
+        let known = |v: Vec<String>| -> Vec<String> { v.into_iter().map(|l| match l.find(" ?") { Some(k) => l[..k + 2].to_string(), None => l }).collect() };
+        let (a, b) = (known(meaning(theirs, at, false)), known(meaning(ours, us, false)));
+        r.insert(e, if a == b { 0 } else { apart(&a, &b, 400).max(1) });
+    }
+    r
+}
+
+/// The module written so that as many procedures as can be compile to what
+/// they were.  `compile` gives the object of a source text.
+pub fn module(u: &Unit, original: &[u8], compile: &dyn Fn(Vec<u8>) -> Option<Vec<u8>>) -> Output {
+    let first = emit::module(u);
+    if u.syms.is_none() { return first; }
+    let Some(theirs) = side(original) else { return first };
+    // (what could not be written is as far as can be)
+    let look = |o: &Output| compile(source_bytes(&o.text)).and_then(|b| side(&b)).map(|s| {
+        let mut r = far(&theirs, &s);
+        for (p, _) in &o.failed { if let Some(e) = theirs.names.get(p) { if r.contains_key(e) { r.insert(*e, usize::MAX); } } }
+        r
+    });
+    let with = |w: &HashMap<u32, Way>| { *u.ways.borrow_mut() = w.clone(); u.places.borrow_mut().clear(); emit::module(u) };
+    let Some(mut now) = look(&first) else { return first };
+    let mut best = first;
+    let mut ways: HashMap<u32, Way> = HashMap::new();
+    let count = |e: &u32| u.places.borrow().get(e).copied().unwrap_or(0);
+    for kind in ALL {
+        // how many places each procedure has for it
+        let mut places: HashMap<u32, u16> = HashMap::new();
+        for at in 0..=PLACES {
+            let todo: Vec<u32> = now.iter().filter(|k| *k.1 > 0 && *k.1 < usize::MAX && (at == 0 || places.get(k.0).is_some_and(|&n| n > 1 && n >= at)) && !ways.get(k.0).is_some_and(|w| w.contains(&(kind, 0)))).map(|k| *k.0).collect();
+            if todo.is_empty() { break; }
+            // those that no longer compile are looked for by halves
+            let mut parts = vec![(todo, 0)];
+            while let Some((part, depth)) = parts.pop() {
+                let mut trial = ways.clone();
+                for e in &part { trial.entry(*e).or_default().push((kind, at)); }
+                let o = with(&trial);
+                if at == 0 { for e in &part { places.insert(*e, count(e)); } }
+                if o.text == best.text { continue; }
+                let Some(new) = look(&o) else {
+                    if part.len() > 1 && depth < 3 { let (a, b) = part.split_at(part.len() / 2); parts.push((a.to_vec(), depth + 1)); parts.push((b.to_vec(), depth + 1)); }
+                    continue;
+                };
+                let good: Vec<u32> = part.iter().copied().filter(|e| new.get(e).copied().unwrap_or(usize::MAX) < now[e]).collect();
+                if good.is_empty() { continue; }
+                if std::env::var_os("DECOMP_WAYS").is_some() { for e in &good { eprintln!("WAY {} {e} {kind:?} {at} {} {}", u.name, now[e], new[e]); } }
+                let was = ways.clone();
+                for e in &good { ways.entry(*e).or_default().push((kind, at)); }
+                if good.len() == part.len() { best = o; now = new; continue; }
+                let o = with(&ways);
+                match look(&o) { Some(n) => { now = n; best = o; } None => ways = was }
+            }
+        }
+    }
+    if std::env::var_os("DECOMP_WAYS").is_some() {
+        if let Some(s) = compile(source_bytes(&best.text)).and_then(|b| side(&b)) {
+            for (p, &at) in &theirs.procs {
+                let (Some(&us), Some(d)) = (s.procs.get(p), theirs.names.get(p).and_then(|e| now.get(e))) else { continue };
+                if *d == 0 || *d > 12 { continue; }
+                let (a, b) = (meaning(&theirs, at, false), meaning(&s, us, false));
+                let k = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+                let e = a[k..].iter().rev().zip(b[k..].iter().rev()).take_while(|(x, y)| x == y).count();
+                eprintln!("LEFT {d} {} {p} | {} || {}", u.name, a[k..a.len() - e].join("; "), b[k..b.len() - e].join("; "));
+            }
+        }
+    }
+    best
+}
