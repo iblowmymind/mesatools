@@ -247,7 +247,9 @@ impl<'c, 'a> M<'c, 'a> {
                 A::Block(..) => catch || !uses(&tree::hollow(a)) && { let (a, b) = tree::span(a); a < lo || b >= hi },
                 _ => false,
             };
-            if tree::enclose(&mut t, &uses, &deep, &mut |b| A::Scope(k, b)) { scopes.push(fs); }
+            // (what ends where it begins is the statement before it)
+            let within = |a: &A| { let (a, b) = tree::span(a); a <= b && a > lo && b < hi };
+            if tree::enclose(&mut t, &uses, &within, &deep, &mut |b| A::Scope(k, b)) { scopes.push(fs); }
         }
         drop(scopes);
         tree::pair_locks(&mut t);

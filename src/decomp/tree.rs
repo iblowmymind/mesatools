@@ -153,10 +153,10 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
         let heads: Vec<usize> = c.header.iter().enumerate().filter(|h| *h.1 && count(&body, &A::Goto(h.0)) > 0).map(|h| h.0).collect();
         if let [h] = heads[..] { if in_loop(&mut v, h, &mut |b| {
             swap(&mut body, &A::Goto(h), &A::Next(h), true);
-            enclose(b, &inside, &|_| false, &mut |b| A::Enable(k, vec![A::Catch(k, body.clone())].into_iter().chain(b).collect()));
+            enclose(b, &inside, &|_| false, &|_| false, &mut |b| A::Enable(k, vec![A::Catch(k, body.clone())].into_iter().chain(b).collect()));
         }) { continue; } }
         let was = v.clone();
-        let any = enclose(&mut v, &inside, &|_| false, &mut |b| { if b.iter().any(|a| part(a) && !within(a) && calls(a, lo, hi)) { wide = true; } A::Enable(k, vec![A::Catch(k, body.clone())].into_iter().chain(b).collect()) });
+        let any = enclose(&mut v, &inside, &|_| false, &|_| false, &mut |b| { if b.iter().any(|a| part(a) && !within(a) && calls(a, lo, hi)) { wide = true; } A::Enable(k, vec![A::Catch(k, body.clone())].into_iter().chain(b).collect()) });
         // (a phrase with calls that nothing here has)
         if !any {
             let mut left = false;
@@ -1903,7 +1903,7 @@ fn pcs(a: &A, last: bool) -> (usize, usize) {
 }
 
 /// Put `wrap` around the statements that satisfy `inside`, in the innermost
-/// list that holds them all.  False when there are none.
+/// list that holds them all, and around those next to them that are `within`.  False when there are none.
 /// Take what comes first and last in the statements `on` says out of them, so
 /// that an ENABLE can end between.
 fn flatten(v: &mut Vec<A>, on: &dyn Fn(&A) -> bool, aims: &dyn Fn(usize, &A) -> bool) {
@@ -1938,9 +1938,13 @@ fn flatten(v: &mut Vec<A>, on: &dyn Fn(&A) -> bool, aims: &dyn Fn(usize, &A) -> 
 
 /// `deep` says of a statement whether what it consists of may be looked into
 /// although `inside` is true of it.
-pub fn enclose(v: &mut Vec<A>, inside: &dyn Fn(&A) -> bool, deep: &dyn Fn(&A) -> bool, wrap: &mut dyn FnMut(Vec<A>) -> A) -> bool {
+pub fn enclose(v: &mut Vec<A>, inside: &dyn Fn(&A) -> bool, within: &dyn Fn(&A) -> bool, deep: &dyn Fn(&A) -> bool, wrap: &mut dyn FnMut(Vec<A>) -> A) -> bool {
     let hit: Vec<usize> = v.iter().enumerate().filter(|(_, a)| has(a, inside)).map(|(i, _)| i).collect();
     let (Some(&lo), Some(&hi)) = (hit.first(), hit.last()) else { return false };
+    let (mut lo, mut hi) = (lo, hi);
+    // (what an outer variable is set to first can be its first value)
+    while lo > 0 && within(&v[lo - 1]) && !matches!(&v[lo - 1], A::S(_, S::Set(d, _)) if matches!(&**d, E::Loc { lvl: 0, .. })) { lo -= 1; }
+    while hi + 1 < v.len() && within(&v[hi + 1]) { hi += 1; }
     if lo == hi && (!inside(&v[lo]) || deep(&v[lo])) {
         let mut lists: Vec<&mut Vec<A>> = match &mut v[lo] {
             A::If(_, a, b) | A::Block(_, a, b) => vec![a, b],
@@ -1949,7 +1953,7 @@ pub fn enclose(v: &mut Vec<A>, inside: &dyn Fn(&A) -> bool, deep: &dyn Fn(&A) ->
             _ => vec![],
         };
         let with: Vec<usize> = lists.iter().enumerate().filter(|(_, l)| l.iter().any(|a| has(a, inside))).map(|(i, _)| i).collect();
-        if with.len() == 1 { return enclose(lists[with[0]], inside, deep, wrap); }
+        if with.len() == 1 { return enclose(lists[with[0]], inside, within, deep, wrap); }
     }
     // a lock taken in it is also released in it
     let held = v[lo..=hi].iter().rev().find_map(|a| match a { A::S(_, S::Lock(_)) => Some(true), A::S(_, S::Unlock(_)) => Some(false), _ => None });
