@@ -1042,6 +1042,7 @@ impl<'c, 'a> Ren<'c, 'a> {
     fn index(&self, e: &E, it: Ty) -> String {
         // (a word lengthened to be added to a long pointer)
         if let E::Cat(v) = e { if let [a, z] = &v[..] { if a.words() == 1 && matches!(**z, E::K(0)) { return self.index(a, it); } } }
+        if let E::Lint(a) = e { if a.words() == 1 { return self.index(a, it); } }
         if self.s.is_num(it) { self.as_num(e, ANY) } else { self.expr(e, it) }
     }
 
@@ -1372,7 +1373,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 continue;
             }
             let part: Vec<(u32, u32, X)> = st.iter().filter(|x| x.0 >= lo && x.0 + x.1 <= hi).cloned().collect();
-            if part.is_empty() { if s.default_known(f.sei).is_empty() && s.type_default_known(f.ty).is_empty() && !f.name.is_empty() { out.push(format!("{}: NULL", f.name)); } continue; }
+            if part.is_empty() { if ![T_LOCK, T_CONDITION].iter().any(|&t| s.under(f.ty) == s.under(t)) && s.default_known(f.sei).is_empty() && s.type_default_known(f.ty).is_empty() && !f.name.is_empty() { out.push(format!("{}: NULL", f.name)); } continue; }
             used += part.len();
             if [T_LOCK, T_CONDITION].iter().any(|&t| s.under(f.ty) == s.under(t)) && part.iter().all(|p| matches!(&*p.2, E::K(_) | E::KK(_))) { continue; }
             let val = self.field_value(f.ty, &part, lo, f.bits)?;
