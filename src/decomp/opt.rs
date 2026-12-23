@@ -808,21 +808,25 @@ fn clash(s: &S, e: &E) -> bool {
 }
 
 /// Whether `e` can move to where temporary `id` is used in these expressions:
-/// nothing evaluated before that place may clash.
+/// nothing evaluated before that place may clash.  But calls among the
+/// arguments of a call are done before the rest of them, the last one first,
+/// and wait in the frame.
 fn moves_to(es: &[&X], id: u32, e: &E) -> bool {
     // Some(true): found and fine; Some(false): something before it clashes
-    fn go(k: &X, id: u32, acts: bool, reads: bool) -> Option<bool> {
+    fn go(k: &X, id: u32, acts: bool, reads: bool, waits: bool) -> Option<bool> {
         if matches!(&**k, E::Tmp { id: i, .. } if *i == id) { return Some(true); }
         let lazy = |i: usize| match &**k { E::AndIf(..) | E::OrIf(..) => i > 0, E::Cond { .. } => i > 0, E::Case { .. } => i > 0, _ => false };
         for (i, c) in k.kids().into_iter().enumerate() {
-            if let Some(r) = go(c, id, acts, reads) { return Some(r && !(lazy(i) && acts)); }
+            if let Some(r) = go(c, id, acts, reads, waits) { return Some(r && !(lazy(i) && acts)); }
+            if waits && matches!(&**k, E::Call(_)) { continue; }
             if acts && (c.reads() || c.acts()) || reads && c.acts() { return if k.uses_tmp(id) > 0 { Some(false) } else { None }; }
         }
         None
     }
     let (acts, reads) = (e.acts(), e.reads());
+    let waits = matches!(e, E::Call(_));
     for k in es {
-        if let Some(r) = go(k, id, acts, reads) { return r; }
+        if let Some(r) = go(k, id, acts, reads, waits) { return r; }
         if acts && (k.reads() || k.acts()) || reads && k.acts() { return false; }
     }
     false
