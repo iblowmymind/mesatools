@@ -783,6 +783,8 @@ impl<'a> Sym<'a> {
                 let w = st.lit_words(i);
                 Some(match w.len() { 1 => self.const_text(ty, w[0]), 2 => self.const2_text(ty, w[0], w[1]), _ => return None })
             }
+            // (one whose text the symbols don't have)
+            L::Str(i) if i == crate::mesac::symtab::ST_NULL => None,
             L::Str(i) => Some(format!("{}{}", string_text(&st.string_value(i)), if i != st.master_string(i) { "L" } else { "" })),
             L::Subtree(0) => Some(String::new()),
             L::Subtree(n) => {
