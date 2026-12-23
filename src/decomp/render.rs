@@ -568,7 +568,7 @@ impl<'c, 'a> Ren<'c, 'a> {
         let E::Bin { op, num, w, a, b } = &**c else { return None };
         let less = match op { Op::Lt | Op::Le => true, Op::Gt | Op::Ge => false, _ => return None };
         let same = if p == a && q == b { true } else if p == b && q == a { false } else { return None };
-        if a.acts() || b.acts() || *num == Num::Any { return None; }
+        if *num == Num::Any { return None; }
         let one = |e: &X| if *num == Num::Real { self.at(e, T_REAL, 1) } else if *w == 1 && !matches!(**e, E::K(_)) && s.is_unspec(self.val(e, 0).ty) {
             // (UNSPECIFIEDs have no order)
             format!("LOOPHOLE[{}, {}]", self.expr(e, 0), s.type_text(if *num == Num::Signed { T_INT } else { T_CARD }))

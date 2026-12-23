@@ -872,6 +872,36 @@ fn first(e: &X, id: u32) -> X {
     x(e.map(&mut |k| first(k, id)))
 }
 
+/// Whether this is MIN or MAX.
+fn least(e: &X) -> bool {
+    let E::Cond { c, a, b, .. } = &**e else { return false };
+    matches!(&**c, E::Bin { op: Op::Lt | Op::Le | Op::Gt | Op::Ge, a: p, b: q, num, .. } if *num != Num::Any && (p == a && q == b || p == b && q == a))
+}
+
+/// Whether the text of `e` has temporary `id` once, though the code uses it
+/// more often.
+fn written_once(e: &X, id: u32, acts: bool) -> bool {
+    let is = |e: &X| matches!(&**e, E::Tmp { id: i, .. } if *i == id);
+    match &**e {
+        E::Tmp { .. } => true,
+        E::Cond { c, a, b, .. } => match &**c {
+            E::Bin { op: Op::Lt | Op::Le | Op::Gt | Op::Ge, a: p, b: q, num, .. } if *num != Num::Any && (p == a && q == b || p == b && q == a) => {
+                let (x, y) = (p.uses_tmp(id), q.uses_tmp(id));
+                if x > 0 && y > 0 { false } else if x > 0 { written_once(p, id, acts) } else { written_once(q, id, acts) }
+            }
+            _ => false,
+        },
+        E::Call(c) if c.to == Callee::Sys(SYS_NEW) && !acts => {
+            // its size, and the store of the length
+            c.args.len() > 2 && c.args[0].uses_tmp(id) == 0 && c.args[2..].iter().filter(|a| a.uses_tmp(id) > 0).all(|a| matches!(&**a, E::Set(q, n) if is(n) && matches!(&**q, E::Mem { n: 1, .. }))) && c.args[2..].iter().filter(|a| a.uses_tmp(id) > 0).count() == 1
+        }
+        _ => {
+            let k: Vec<&X> = e.kids().into_iter().filter(|k| k.uses_tmp(id) > 0).collect();
+            matches!(k[..], [k] if written_once(k, id, acts))
+        }
+    }
+}
+
 /// Put values set once and used once where they are used.
 fn inline(p: &mut Proc) -> bool {
     let (u, d) = counts(p);
@@ -884,6 +914,17 @@ fn inline(p: &mut Proc) -> bool {
             let E::Tmp { id, .. } = &**t else { continue };
             if matches!(&**v, E::Row { t: 0, .. }) { continue; }
             if u.get(id) != Some(&1) || d.get(id) != Some(&1) {
+                if d.get(id) == Some(&1) && !matches!(&**v, E::K(_) | E::KK(_) | E::LA { .. } | E::GA { .. } | E::Link(_)) && !matches!(&**v, E::Cond { a, b, .. } if !least(v) && a != b) {
+                    let (id, v) = (*id, v.clone());
+                    // MIN and MAX, and the length of a new object, are written with
+                    // the value once
+                    let Some(&all) = u.get(&id) else { continue };
+                    let once = |e: &X| written_once(e, id, v.acts());
+                    if let Some((_, s)) = b.s.get(i + 1) {
+                        if s.uses(id) == all && s.exprs().iter().map(|e| if e.uses_tmp(id) == 0 { 0 } else if once(e) { 1 } else { 2 }).sum::<u32>() == 1 { let s = s.map(&mut |e| map_tmp(e, id, &v)); b.s[i + 1].1 = s; b.s.remove(i); return true; }
+                    } else if b.t.exprs().iter().map(|e| e.uses_tmp(id)).sum::<u32>() == all && b.t.exprs().iter().map(|e| if e.uses_tmp(id) == 0 { 0 } else if once(e) { 1 } else { 2 }).sum::<u32>() == 1 { b.t = b.t.map(&mut |e| map_tmp(e, id, &v)); b.s.remove(i); return true; }
+                    continue;
+                }
                 // constants and addresses can be repeated
                 if !(d.get(id) == Some(&1) && matches!(&**v, E::K(_) | E::KK(_) | E::LA { .. } | E::GA { .. } | E::Link(_))) { continue; }
                 let (id, v) = (*id, v.clone());
