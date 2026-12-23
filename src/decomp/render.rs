@@ -1439,6 +1439,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             let bits = s.bits(t);
             if st.iter().any(|x| x.0 == base && (x.1 == bits || x.1 == s.words(t) * 16) && !matches!(&*x.2, E::K(_) | E::KK(_))) { out.push((base, bits)); return Some(()); }
             { let u = s.under(t); if s.tag(t) == tc::RECORD && s.st.rec_linked(u) && s.st.rec_link_type(u) != t { return leaves(s, s.st.rec_link_type(u), base, st, out); } }
+            if base == 0 && s.is_string_body(t) && st.len() == 2 && st[1].0 == 16 { out.extend([(0, 16), (16, 16)]); return Some(()); }
             if s.tag(t) != tc::RECORD || s.is_string_body(t) || !s.enough(t) { out.push((base, bits)); return Some(()); }
             for f in s.fields(t) {
                 if s.tag(f.ty) != tc::UNION { if s.tag(f.ty) == tc::RECORD && f.bits == s.bits(f.ty) { leaves(s, f.ty, base + f.bit, st, out)?; } else { out.push((base + f.bit, f.bits)); } continue; }
@@ -1516,6 +1517,8 @@ impl<'c, 'a> Ren<'c, 'a> {
         if let [(b, n, val)] = st { if *b == base && (*n == s.bits(t) || *n == s.words(t) * 16 || (s.bits(t)..=16).contains(n)) { return Some(self.given(val, t)); } }
         let u = s.under(t);
         if u != 0 && s.st.cons_tag(u) == tc::ARRAY { return self.construct(t, &|off, n| st.iter().find(|x| x.0 <= base + off * 16 && base + (off + n) * 16 <= x.0 + x.1).map(|w| Rc::new(sub_e(w.2.clone(), off + base / 16 - w.0 / 16, n)))); }
+        // `s^ ← [length: 0, maxlength: n, text:]`
+        if let ([(b0, 16, len), (b1, 16, max)], true) = (st, s.is_string_body(t)) { if *b0 == base && *b1 == base + 16 { return Some(format!("[length: {}, maxlength: {}, text:]", self.at(len, T_CARD, 1), self.at(max, T_CARD, 1))); } }
         if u == 0 || s.st.cons_tag(u) != tc::RECORD || s.is_string_body(t) || !s.enough(t) { return None; }
         // one variant: a record of the whole type, its tag among the values
         if s.st.rec_linked(u) && s.st.rec_link_type(u) != t { return self.fields_value(s.st.rec_link_type(u), st, base); }
