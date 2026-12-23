@@ -1006,6 +1006,13 @@ fn tidy(v: Vec<A>, fresh: &mut Seen) -> Vec<A> {
                         d = vec![last.clone()];
                     } } }
                 }
+                // `ENDCASE => IF x = 3 AND c THEN a`
+                if let [A::If(c, a, b)] = &d[..] {
+                    if let (E::AndIf(p, q), true) = (&**c, b.is_empty()) { if let (true, Some((v, ks))) = (kept(p), tests(p)) { if v == e {
+                        arms.push((ks, vec![A::If(q.clone(), a.clone(), vec![])]));
+                        d = vec![];
+                    } } }
+                }
                 out.push(A::Select(e, arms, d));
             }
             A::Loop(id, mut head, body) => {
@@ -1402,6 +1409,10 @@ fn select(c: &X, a: &[A], b: &[A]) -> Option<A> {
             if !again(c2) && !(matches!(&*v, E::Tmp { .. }) && consts(&ks) && [c2.clone(), not(c2)].iter().all(|c| tests(c).is_none_or(|t| consts(&t.1)))) { return None; }
             let other = if rest.is_empty() { &b2[..] } else { rest };
             if let Some((v2, k2)) = tests(c2) { if v2 == v { return Some(A::Select(v, vec![(ks, a.to_vec()), (k2, a2.clone())], other.to_vec())); } }
+            // `x = 2 AND c`, a test within the arm for 2
+            if let (E::AndIf(p, q), true) = (&**c2, other.is_empty()) {
+                if let (true, Some((v2, k2))) = (kept(p), tests(p)) { if v2 == v { return Some(A::Select(v, vec![(ks, a.to_vec()), (k2, vec![A::If(q.clone(), a2.clone(), vec![])])], vec![])); } }
+            }
             let (v2, k2) = tests(&not(c2))?;
             if v2 != v { return None; }
             Some(A::Select(v, vec![(ks, a.to_vec()), (k2, other.to_vec())], a2.clone()))
@@ -1410,6 +1421,11 @@ fn select(c: &X, a: &[A], b: &[A]) -> Option<A> {
             let mut arms = arms.clone();
             arms.insert(0, (ks, a.to_vec()));
             Some(A::Select(v, arms, d.clone()))
+        }
+        [A::Select(v2, arms, d), rest @ ..] if *v2 == v && d.is_empty() && arms.iter().all(|a| !falls(&a.1)) => {
+            let mut arms = arms.clone();
+            arms.insert(0, (ks, a.to_vec()));
+            Some(A::Select(v, arms, rest.to_vec()))
         }
         _ => None,
     }
