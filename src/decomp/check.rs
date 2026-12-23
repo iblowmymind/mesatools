@@ -140,7 +140,7 @@ fn one(index: &Index, path: &Path, work: &Path, show: bool) -> Report {
     r.t.compiled = 1;
     let Some(mut ours) = side(&obj) else { r.lines.push("our object is unreadable".into()); return r };
     // what our object decompiles to: the same statements and jumps, or not
-    let twice = Bcd::parse(&to_words(&obj)).ok().and_then(|b| input::from_bcd(&b, "", &[], None).into_iter().next()).and_then(|u| u.1.ok()).map(|u| input::Unit { search: vec![work.to_path_buf()], ..u })
+    let twice = Bcd::parse(&to_words(&obj)).ok().and_then(|b| input::from_bcd(&b, "", &[], None).into_iter().next()).and_then(|u| u.1.ok()).map(|u| input::Unit { search: vec![work.to_path_buf()], again: true, ..u })
         .and_then(|u| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| emit::module(&u))).ok());
     let _ = std::fs::remove_dir_all(work);
     if let (Some(d), Some(t)) = (std::env::var_os("DECOMP_KEEP"), &twice) { let _ = std::fs::write(Path::new(&d).join(format!("{name}.again")), &t.text); let _ = std::fs::write(Path::new(&d).join(format!("{name}.bcd")), &obj); }

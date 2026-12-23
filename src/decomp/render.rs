@@ -101,13 +101,19 @@ impl<'c, 'a> Ren<'c, 'a> {
     }
     fn type_op(&self, name: &str, text: String) -> String {
         // (the module may have something of that name)
-        if self.s.global(name).is_some() { return self.type_op(&format!("{name}s"), text); }
+        if self.s.global(name).is_some() && !self.cx.u.again {
+            return self.type_op(&format!("{name}s"), text);
+        }
         self.cx.ops.borrow_mut().insert(name.to_string(), format!("TYPE = {text}"));
         name.to_string()
     }
 
+    /// Whether the module has an INLINE procedure of that name itself, as one
+    /// that was decompiled before does.
+    fn own(&self, name: &str) -> bool { self.cx.u.again && self.s.global(name).is_some_and(|g| self.s.st.id_constant(g) && self.s.mode(self.s.st.id_type(g)) == xm::PROC) }
     /// A procedure of Inline, or one like it declared here.
     fn inline(&self, name: &str, args: &str, res: &str, bytes: &[&[u8]]) -> String {
+        if self.own(name) { return name.into(); }
         if let Some(n) = self.s.named("Inline", name) { return n; }
         self.op(name, args, res, bytes)
     }
@@ -115,6 +121,7 @@ impl<'c, 'a> Ren<'c, 'a> {
     /// Inline's LowHalf or HighHalf, or one like it.
     fn half(&self, low: bool) -> String {
         let (name, field) = if low { ("LowHalf", "low") } else { ("HighHalf", "high") };
+        if self.own(name) { return name.into(); }
         if let Some(n) = self.s.named("Inline", name) { return n; }
         self.long_words();
         self.cx.ops.borrow_mut().insert(name.into(), format!("PROCEDURE [u: LONG UNSPECIFIED] RETURNS [UNSPECIFIED] = INLINE {{RETURN[LOOPHOLE[u, LongWords].{field}]}}"));

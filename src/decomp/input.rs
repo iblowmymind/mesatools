@@ -62,6 +62,9 @@ pub struct Unit {
     /// The compiler it was made with, and the switches.
     pub compiler: u32,
     pub switches: Vec<(char, bool)>,
+    /// Compiled from what was decompiled before: the names that come of
+    /// decompiling are its own.
+    pub again: bool,
 }
 
 impl Unit {
@@ -189,6 +192,7 @@ fn module_unit(b: &Bcd, m: &Module, file: &str, syms: &[SymSource]) -> Result<Un
         source_file,
         long_globals: m.flags & 0x0008 != 0,
         search: vec![],
+        again: false,
         compiler: (b.creator().0[2] as u32) << 16 | b.creator().0[1] as u32,
         switches: { let f = m.flag_names(); vec![('b', f.contains(&"boundsChecks")), ('n', f.contains(&"nilChecks")), ('j', f.contains(&"crossJumped")), ('s', !f.contains(&"initial")), ('o', m.flags & 0x0008 == 0)] },
     })
@@ -238,6 +242,7 @@ pub fn from_listing(text: &str, file: &str, syms: &[SymSource], want: Option<&st
             source_file: String::new(),
             long_globals: false,
             search: vec![],
+            again: false,
             compiler: 0,
             switches: vec![],
         })));
