@@ -295,7 +295,8 @@ impl<'c, 'a> Ren<'c, 'a> {
                 let t = self.cx.ty(p);
                 if let (Some((r, true)), Some((q, _)), true) = (s.referent(want), s.referent(t), s.read_only(want) || !s.read_only(t)) { if s.is_unspec(r) || s.same(r, q) || s.variant_of(q, r) { let mut x = self.val(p, 0); x.fits = true; return x; } }
                 // (only a pointer or a number can be)
-                let mut x = v(if t != 0 && matches!(s.tag(t), tc::RECORD | tc::ARRAY | tc::TRANSFER) { format!("LONG[LOOPHOLE[{}, POINTER]]", self.expr(p, 0)) } else { format!("LONG[{}]", self.expr(p, 0)) }, PRIM, 0);
+                let vt = if t == 0 || s.is_unspec(t) || s.is_num(t) { let y = self.val(p, 0); y.addr.is_none() && (y.ty == 0 || s.is_unspec(y.ty) || s.is_num(y.ty)) } else { false };
+                let mut x = v(if vt || t != 0 && matches!(s.tag(t), tc::RECORD | tc::ARRAY | tc::TRANSFER) { format!("LONG[LOOPHOLE[{}, POINTER]]", self.expr(p, 0)) } else { format!("LONG[{}]", self.expr(p, 0)) }, PRIM, 0);
                 if let (Some((r, true)), Some((q, _))) = (s.referent(want), s.referent(t)) { x.fits = s.same(r, q) && (s.read_only(want) || !s.read_only(t)); }
                 x
             }
