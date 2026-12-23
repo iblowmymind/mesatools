@@ -570,26 +570,26 @@ modules have code and all their interfaces.
 |---|---|---|
 | Modules | 1736 | 392 |
 | Procedures | 32913 | 6904 |
-| Procedures written | 32376 (98%) | 6727 (97%) |
-| Modules with every procedure written | 1425 (82%) | 292 (74%) |
-| Modules whose decompiled source compiles without errors | 1645 (95%) | 368 (94%) |
-| Tokens the same as in the original source, on average | 80% | 79% |
+| Procedures written | 32381 (98%) | 6727 (97%) |
+| Modules with every procedure written | 1428 (82%) | 292 (74%) |
+| Modules whose decompiled source compiles without errors | 1646 (95%) | 372 (95%) |
+| Tokens the same as in the original source, on average | 80% | 80% |
 
 A module that compiles can still have procedures that weren't written. The
 procedures that were compiled again, compared with the original code:
 
 | Compiled again | mesa-archive | fx_sources |
 |---|---|---|
-| Procedures | 29503 | 6203 |
-| to the same instructions | 12985 (44%) | 2446 (39%) |
-| to the same instructions with other operands (frame offsets, links, constants' places) | 9418 (32%) | 1930 (31%) |
-| to other instructions that decompile to the same statements | 3992 (14%) | 864 (14%) |
-| to something else | 3108 (11%) | 963 (16%) |
+| Procedures | 29450 | 6269 |
+| to the same instructions | 13965 (47%) | 2749 (44%) |
+| to the same instructions with other operands (frame offsets, links, constants' places) | 9182 (31%) | 1896 (30%) |
+| to other instructions that decompile to the same statements | 3572 (12%) | 783 (12%) |
+| to something else | 2731 (9%) | 841 (13%) |
 
 The last group isn't checked further: some of it is equivalent code, and some
 of it is the decompiler's mistakes. So read a decompiled procedure as a close
-account of the code, not as proven to be the same. 207 modules of mesa-archive
-and 39 of fx_sources compile back to the same code as a whole.
+account of the code, not as proven to be the same. 234 modules of mesa-archive
+and 46 of fx_sources compile back to the same code as a whole.
 
 What still differs mostly comes from what a BCD doesn't say:
 
