@@ -421,7 +421,7 @@ impl Ctx<'_> {
         for (pc, s) in &b.s {
             for e in s.exprs() { self.catch(e, &mut v); }
             if let S::Wait(_, Some(k)) = s { v.push(A::Catch(*k, self.extra.catches.get(k).cloned().unwrap_or_default())); }
-            v.push(A::S(*pc, s.clone()));
+            each_way(A::S(*pc, s.clone()), &mut v);
         }
         for e in b.t.exprs() { self.catch(e, &mut v); }
         match &b.t {
@@ -446,7 +446,7 @@ impl Ctx<'_> {
                 let arms = own;
                 v.push(A::Select(e.clone(), arms.into_iter().map(|(t, ks)| (ks, self.go(k, t))).collect(), self.go(k, *d)));
             }
-            T::Ret(r) => v.push(A::Ret(b.pc, r.clone())),
+            T::Ret(r) => each_way(A::Ret(b.pc, r.clone()), &mut v),
             T::Never => v.push(A::Never),
             T::Reject => v.push(A::Reject),
             T::Resume(r) => v.push(A::Resume(r.clone())),
@@ -484,6 +484,25 @@ impl Ctx<'_> {
 // ---------------------------------------------------------- tidying
 
 /// Whether a test is of which signal a catch phrase has.
+/// A statement with an IF in it that tests what an earlier test left on the
+/// stack: the end that the compiler has made one of several arms of a SELECT.
+fn each_way(a: A, v: &mut Vec<A>) {
+    fn find(e: &X) -> Option<X> {
+        match &**e {
+            E::Cond { c, a, b, .. } if kept(c) && a.words() > 0 && b.words() > 0 => Some(e.clone()),
+            E::Cond { .. } | E::Case { .. } | E::AndIf(..) | E::OrIf(..) => None,
+            _ => e.kids().into_iter().find_map(find),
+        }
+    }
+    fn put(e: &X, old: &X, new: &X) -> X { if Rc::ptr_eq(e, old) { new.clone() } else { x(e.map(&mut |e| put(e, old, new))) } }
+    let es: Vec<X> = match &a { A::S(_, s) => s.exprs().into_iter().cloned().collect(), A::Ret(_, r) => r.clone(), _ => vec![] };
+    let plain = !es.iter().any(|e| e.any(&mut |e| matches!(e, E::Call(c) if c.catch.is_some())));
+    let Some(k) = es.iter().find_map(find).filter(|_| plain) else { v.push(a); return };
+    let E::Cond { c, a: yes, b: no, .. } = &*k else { unreachable!() };
+    let with = |new: &X| { let mut o = vec![]; each_way(match &a { A::S(pc, s) => A::S(*pc, s.map(&mut |e| put(e, &k, new))), A::Ret(pc, r) => A::Ret(*pc, r.iter().map(|e| put(e, &k, new)).collect()), _ => unreachable!() }, &mut o); o };
+    v.push(A::If(c.clone(), with(yes), with(no)));
+}
+
 fn signal(c: &X) -> bool { c.any(&mut |e| matches!(e, E::Loc { lvl: 0, wd: 1, n: 2, v: 0 })) }
 
 /// Whether control can come out of the end of these statements.
@@ -990,22 +1009,72 @@ pub fn kept(c: &X) -> bool { match &**c { E::Bin { num, .. } => num.again(), E::
 /// `IF x = 1 THEN a ELSE IF x = 2 THEN b ELSE c` that tests one value on the
 /// stack, as a SELECT.
 pub fn case(e: &E) -> Option<E> {
-    fn way(e: &E) -> Option<(X, Vec<X>, &X, &X, bool)> {
-        let E::Cond { c, a, b, .. } = e else { return None };
-        if let Some((v, ks)) = tests(c) { return Some((v, ks, a, b, kept(c))); }
-        let n = not(c);
-        tests(&n).map(|(v, ks)| (v, ks, b, a, kept(&n)))
+    let (on, mut arms, mut rest, n) = match e {
+        E::Cond { c, a, b, n } => {
+            let mut l = List { on: None, arms: vec![] };
+            let rest = l.add(c, a, b, *n)?;
+            (l.on?, l.arms, rest, *n)
+        }
+        E::Case { on: Some(on), arms, other, n } => (on.clone(), arms.clone(), other.clone(), *n),
+        _ => return None,
+    };
+    let given = if matches!(e, E::Case { .. }) { arms.len() } else { 0 };
+    loop {
+        let mut l = List { on: Some(on.clone()), arms: arms.clone() };
+        let E::Cond { c, a, b, .. } = &*rest else { break };
+        if !kept(c) { break; }
+        let Some(r) = l.add(c, a, b, n) else { break };
+        (arms, rest) = (l.arms, r);
     }
-    let E::Cond { n, .. } = e else { return None };
-    let (on, ks, a, mut rest, _) = way(e)?;
-    let mut arms = vec![(ks, a.clone())];
-    while let Some((v, ks, a, b, true)) = way(rest) {
-        if v != on { break; }
-        arms.push((ks, a.clone()));
-        rest = b;
+    if arms.len() < 2 || arms.len() == given { return None; }
+    Some(E::Case { on: Some(on), arms, other: rest, n })
+}
+
+/// The tests of one value that a condition makes in turn, with what each
+/// decides.
+struct List { on: Option<X>, arms: Vec<(Vec<X>, X)> }
+impl List {
+    fn test(&self, c: &X) -> Option<(X, Vec<X>)> {
+        let (v, ks) = tests(c)?;
+        (self.arms.is_empty() && self.on.is_none() || kept(c) && self.on.as_ref() == Some(&v)).then_some((v, ks))
     }
-    if arms.len() < 2 { return None; }
-    Some(E::Case { on: Some(on), arms, other: rest.clone(), n: *n })
+    fn arm(&mut self, t: (X, Vec<X>), v: X) { self.on = Some(t.0); self.arms.push((t.1, v)); }
+    /// Take in `IF c THEN t ELSE f`; what is left after the tests.
+    fn add(&mut self, c: &X, t: &X, f: &X, n: u32) -> Option<X> {
+        if let Some(k) = self.test(c) { self.arm(k, t.clone()); return Some(f.clone()); }
+        if let Some(k) = self.test(&not(c)) { self.arm(k, f.clone()); return Some(t.clone()); }
+        let whole = |c: &X| if matches!((&**t, &**f), (E::K(1), E::K(0))) { c.clone() } else { x(E::Cond { c: c.clone(), a: t.clone(), b: f.clone(), n }) };
+        // (each way is written once, unless it is short)
+        let brief = |e: &X| matches!(&**e, E::K(_) | E::KK(_) | E::Loc { .. } | E::Tmp { .. } | E::Glo { .. });
+        let (or, p, q) = match &**c { E::OrIf(p, q) => (true, p, q), E::AndIf(p, q) => (false, p, q), _ => return None };
+        match (or, &**p) {
+            (true, E::OrIf(a, b)) => return self.add(&x(E::OrIf(a.clone(), x(E::OrIf(b.clone(), q.clone())))), t, f, n),
+            (false, E::AndIf(a, b)) if self.test(p).is_none() => return self.add(&x(E::AndIf(a.clone(), x(E::AndIf(b.clone(), q.clone())))), t, f, n),
+            _ => {}
+        }
+        let (out, on) = if or { (t, f) } else { (f, t) };
+        // `x = 1 OR ...`, `x # 1 AND ...`
+        let first = if or { p.clone() } else { not(p) };
+        if let Some(k) = self.test(&first) {
+            if !brief(out) { return None; }
+            self.arm(k, out.clone());
+            if !kept(q) && !kept(&not(q)) { return Some(whole(q)); }
+            return self.add(q, t, f, n);
+        }
+        // `x = 1 AND c`, `x # 1 OR c`
+        if self.arms.is_empty() || !brief(out) || q.any(&mut |e| matches!(e, E::Bin { num, .. } if num.again())) { return None; }
+        let k = self.test(&not(&first))?;
+        self.arm(k, whole(q));
+        let _ = on;
+        Some(out.clone())
+    }
+}
+/// AND and OR of tests of one value, some for TRUE and some for FALSE.
+pub fn decides(c: &X) -> Option<E> {
+    if tests(c).is_some() || tests(&not(c)).is_some() { return None; }
+    let e = case(&E::Cond { c: c.clone(), a: x(E::K(1)), b: x(E::K(0)), n: 1 })?;
+    if let E::Case { arms, .. } = &e { if arms.iter().all(|a| *a.1 == E::K(1)) { return None; } }
+    Some(e)
 }
 
 /// Put the arms of SELECTs and IFs in the order that their strings have in the

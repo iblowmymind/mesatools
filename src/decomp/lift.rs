@@ -59,6 +59,8 @@ pub struct Lifter<'c, 'a> {
     sp: usize,
     /// The slot whose value the block found on the stack.
     again: Option<usize>,
+    /// Some way into the block ends with a test.
+    tested: bool,
     /// Whether this instruction, and the one before it, stored a value.
     stored: (bool, bool),
     /// The last store's variable, and where on the stack its value was.
@@ -350,7 +352,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
             let mut apart = vec![];
             loop {
                 let param = cx.new_tmp(n.max(1), 0);
-                let mut l = Lifter { cx, kind, body, scope: sc.clone(), has_link: matches!(kind, Kind::Catch(_)), st: vec![], sp: 0, again: None, stored: (false, false), last: vec![], kept: None, apart: apart.clone(), start, out: vec![], pc: start, taken: BTreeSet::new(), param, nparams: n, entry: start, results: nr };
+                let mut l = Lifter { cx, kind, body, scope: sc.clone(), has_link: matches!(kind, Kind::Catch(_)), st: vec![], sp: 0, again: None, tested: false, stored: (false, false), last: vec![], kept: None, apart: apart.clone(), start, out: vec![], pc: start, taken: BTreeSet::new(), param, nparams: n, entry: start, results: nr };
                 match l.run(start, body, extra) {
                     Ok(p) => return Ok(p),
                     Err(_) if l.apart.len() > apart.len() => { cx.next_tmp.set(mark); apart = l.apart; }
@@ -500,6 +502,9 @@ impl<'c, 'a> Lifter<'c, 'a> {
             }
             self.out = vec![];
             let bpc = leaders[b];
+            let test = |q: usize| { let i = &f.insts[&last[q]]; jump_target(i).is_some() && !is_goto(&i.name) || i.name.starts_with("JI") };
+            // (or a jump that a test skips)
+            self.tested = preds[b].iter().any(|&q| test(q) || last[q] == leaders[q] && is_goto(&f.insts[&last[q]].name) && preds[q].iter().any(|&q| test(q)));
             let mut t = self.block(&f, bpc, last[b], &index)?;
             t.retarget(&mut |t| redir[b].get(&t).copied().unwrap_or(t));
             let way = if let T::If(..) = &t {
@@ -583,7 +588,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
     }
     fn recover(&mut self, n: usize) -> Result<()> {
         if self.sp + n > self.st.len() { bail!("nothing to recover at {:#x}", self.pc) }
-        self.again = (n == 1 && self.pc == self.start).then_some(self.sp);
+        self.again = (n == 1 && self.pc == self.start && self.tested).then_some(self.sp);
         if self.stored.0 || self.stored.1 {
             self.kept = Some((self.sp, self.sp + n));
             // the variable it was stored in, if that is all there is to say

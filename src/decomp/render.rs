@@ -269,7 +269,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             E::Room(n) => { self.bad(format!("a string of {n} characters made in the middle")); v(format!("[{n}]"), PRIM, want) }
             E::CodeAddr(_) => { self.bad("the address of a constant"); v("NIL", PRIM, 0) }
             E::LA { .. } | E::GA { .. } => self.short_address(e, self.address(e, want, false)),
-            E::Lp(p) if matches!(&**p, E::Cond { .. }) => { let E::Cond { c, a, b, .. } = &**p else { unreachable!() }; self.val(&E::Cond { c: c.clone(), a: x(E::Lp(a.clone())), b: x(E::Lp(b.clone())), n: 2 }, want) }
+            E::Lp(p) if matches!(&**p, E::Cond { .. }) => { let E::Cond { c, a, b, .. } = &**p else { unreachable!() }; self.val(&E::Cond { c: c.clone(), a: longer(a), b: longer(b), n: 2 }, want) }
             E::Lp(p) => {
                 if let E::Str { .. } = &**p { if s.referent(want).is_some_and(|(r, _)| s.is_string_body(r)) { return self.val(p, want); } return if s.long_string != 0 { v(self.expr(p, 0), PRIM, s.long_string) } else { v(format!("LONG[{}]", self.expr(p, 0)), PRIM, 0) }; }
                 if matches!(&**p, E::LA { .. } | E::GA { .. }) || matches!(&**p, E::Bin { op: Op::Add, .. }) {
@@ -331,12 +331,17 @@ impl<'c, 'a> Ren<'c, 'a> {
                 }
                 V { s: format!("IF {} THEN {} ELSE {}", self.expr(c, T_BOOL), self.way(a, t), self.way(b, t)), p: ANY, ty: t, addr: None, fits: want != 0 }
             }
-            E::Case { on: Some(on), arms, other, .. } if !self.arms_fit(on, arms.iter().flat_map(|a| &a.0)) => {
-                self.val(&arms.iter().rev().fold((**other).clone(), |o, a| E::Cond { c: super::tree::untest(on, &a.0), a: a.1.clone(), b: x(o), n: e.words() }), want)
+            E::Case { .. } if super::tree::case(e).is_some() => self.val(&super::tree::case(e).unwrap(), want),
+            E::Case { on: Some(on), arms, other, n } if self.arms_fit(on, arms) < arms.len() => {
+                // (the first two or more that do are a SELECT)
+                let k = Some(self.arms_fit(on, arms)).filter(|&k| k > 1).unwrap_or(0);
+                let (first, arms) = arms.split_at(k);
+                let whole = |rest: E| if k == 0 { rest } else { E::Case { on: Some(on.clone()), arms: first.to_vec(), other: x(rest), n: *n } };
+                self.val(&whole(arms.iter().rev().fold((**other).clone(), |o, a| E::Cond { c: super::tree::untest(on, &a.0), a: a.1.clone(), b: x(o), n: e.words() })), want)
             }
             E::Case { on, arms, other, .. } => {
                 let t = if want != 0 { want } else { self.cx.ty(e) };
-                let (head, kt) = match on { Some(x) => { let y = self.val(x, 0); (y.s.clone(), y.ty) } None => ("TRUE".into(), T_BOOL) };
+                let (head, kt) = match on { Some(x) => self.head(x, arms.iter().flat_map(|a| &a.0)), None => ("TRUE".into(), T_BOOL) };
                 let mut o = format!("SELECT {head} FROM ");
                 for (ks, a) in arms { o += &format!("{} => {}, ", ks.iter().map(|k| if on.is_none() { self.expr(k, T_BOOL) } else { self.test(on.as_ref(), k, kt) }).collect::<Vec<_>>().join(", "), self.way(a, t)); }
                 o += &format!("ENDCASE => {}", self.way(other, t));
@@ -680,6 +685,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             let k = self.val(&E::Case { on: Some(on), arms: vec![(ks, x(E::K(1)))], other: x(E::K(0)), n: 1 }, T_BOOL);
             return fit(format!("({})", k.s), PRIM, T_BOOL);
         } }
+        if let Some(k) = super::tree::decides(&Rc::new(e.clone())) { return fit(format!("({})", self.val(&k, T_BOOL).s), PRIM, T_BOOL); }
         let mut parts: Vec<V> = vec![];
         let mut i = 0;
         while i < l.len() {
@@ -1879,9 +1885,18 @@ impl<'c, 'a> Ren<'c, 'a> {
         let r = match &*k { E::AndIf(p, q) => self.range(p, q).map_or(String::new(), |v| v.s), _ => self.val(&k, T_BOOL).s };
         r.strip_prefix(&self.val(on, 0).s).and_then(|r| r.strip_prefix(' ')).unwrap_or("").to_string()
     }
-    /// Whether tests can stand in a SELECT on `on`.
-    fn arms_fit<'e>(&self, on: &X, mut ks: impl Iterator<Item = &'e X>) -> bool {
-        ks.all(|k| match &**k { E::Bin { op: Op::Eq, .. } => true, E::Bin { op, .. } if !op.is_rel() => true, E::Bin { .. } | E::AndIf(..) => !self.after(on, k).is_empty(), _ => true })
+    /// The value of a SELECT and its type, which the tests say for a constant.
+    fn head<'e>(&self, on: &X, ks: impl Iterator<Item = &'e X>) -> (String, Ty) {
+        let y = self.val(on, 0);
+        if !matches!(&**on, E::K(_)) { return (y.s, y.ty); }
+        let t = ks.map(|k| self.cx.ty(if let E::Bin { op: Op::Eq, b, .. } = &**k { b } else { k })).find(|&t| t != 0).unwrap_or(0);
+        if t == 0 { (y.s, y.ty) } else if self.s.tag(t) == tc::ENUMERATED { (format!("{}[{}]", self.s.type_text(t), self.expr(on, t)), t) } else { (self.typed(on, t, ANY), t) }
+    }
+    /// How many of the arms can stand in a SELECT on `on`.
+    fn arms_fit<T>(&self, on: &X, arms: &[(Vec<X>, T)]) -> usize {
+        let record = self.s.tag(self.cx.ty(on)) == tc::RECORD;
+        let fits = |k: &X| match &**k { E::Cat(_) => !record, E::Bin { op: Op::Eq, .. } => true, E::Bin { op, .. } if !op.is_rel() => true, E::Bin { .. } | E::AndIf(..) => !self.after(on, k).is_empty(), _ => true };
+        arms.iter().take_while(|a| a.0.iter().all(fits)).count()
     }
 
     /// A test of a SELECT whose value has type `t`.
@@ -2052,9 +2067,11 @@ impl<'c, 'a> Ren<'c, 'a> {
             A::Retry => one("RETRY".into()),
             A::Leave(pc, l) => { self.bad(format!("a jump to {pc:#x} {l} levels out")); one("ERROR".into()) }
             A::Select(on, arms, other) => {
-                if !self.arms_fit(on, arms.iter().flat_map(|a| &a.0)) {
-                    let v = arms.iter().rev().fold(other.clone(), |o, a| vec![A::If(super::tree::untest(on, &a.0), a.1.clone(), o)]);
-                    return self.block(&v, ind, last);
+                let k = self.arms_fit(on, arms);
+                if k < arms.len() {
+                    let k = if k > 1 { k } else { 0 };
+                    let rest = arms[k..].iter().rev().fold(other.clone(), |o, a| vec![A::If(super::tree::untest(on, &a.0), a.1.clone(), o)]);
+                    return if k == 0 { self.block(&rest, ind, last) } else { self.stmt(&A::Select(on.clone(), arms[..k].to_vec(), rest), ind, last) };
                 }
                 if let Some(v) = self.with(on, arms, other, ind, last) { return v; }
                 let x = self.val(on, 0);
@@ -2481,7 +2498,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 format!("IF {} THEN {} ELSE {}", self.expr(c, T_BOOL), arm(a), arm(b))
             }
             E::Case { on, arms, other, .. } => {
-                let (head, kt) = match on { Some(x) => { let y = self.val(x, 0); (y.s.clone(), y.ty) } None => ("TRUE".into(), T_BOOL) };
+                let (head, kt) = match on { Some(x) => self.head(x, arms.iter().flat_map(|a| &a.0)), None => ("TRUE".into(), T_BOOL) };
                 let mut o = format!("SELECT {head} FROM ");
                 for (ks, a) in arms { o += &format!("{} => {}, ", ks.iter().map(|k| if on.is_none() { self.expr(k, T_BOOL) } else { self.test(on.as_ref(), k, kt) }).collect::<Vec<_>>().join(", "), arm(a)); }
                 o + &format!("ENDCASE => {}", arm(other))
@@ -2707,3 +2724,12 @@ pub fn uses_var(a: &[A], id: SEIndex) -> u32 {
     n
 }
 pub fn uses_label(a: &[A], l: usize) -> usize { count(a, &A::Goto(l)) }
+/// LONG of each value of an IF.
+fn longer(e: &X) -> X {
+    match &**e {
+        E::Cond { c, a, b, .. } => x(E::Cond { c: c.clone(), a: longer(a), b: longer(b), n: 2 }),
+        E::Lp(p) if matches!(&**p, E::Cond { .. }) => longer(p),
+        _ if e.words() == 2 => e.clone(),
+        _ => x(E::Lp(e.clone())),
+    }
+}
