@@ -2341,6 +2341,39 @@ impl<'c, 'a> Ren<'c, 'a> {
         out.extend(s.group(run));
         (out, b.split_off(k))
     }
+    /// Whether a constant stored in these bits of a record is the defaults of
+    /// the fields there, with zeros for what has none.
+    fn filled(&self, t: Ty, off: u32, size: u32, v: &X) -> bool {
+        let s = self.s;
+        let k = match &**v { E::K(k) => *k as u64, E::KK(k) => ((*k & 0xffff) << 16 | *k >> 16) as u64, _ => return false };
+        let u = s.under(t);
+        if u == 0 || s.tag(t) != tc::RECORD || size > 32 { return false; }
+        let end = off + size;
+        // what each bit has to be
+        let mut want = 0u64;
+        let mut known = 0;
+        let mut put = |bit: u32, bits: u32, k: u64| { if bits <= 32 && bit >= off && bit + bits <= end { want |= (k & ((1u64 << bits) - 1)) << (end - bit - bits); true } else { bit >= end || bit + bits <= off } };
+        for f in s.fields(t) {
+            if s.tag(f.ty) == tc::UNION { continue; }
+            let d = s.default_known(f.sei);
+            let d = if d.is_empty() { s.type_default_known(f.ty) } else { d };
+            if d.is_empty() || d.starts_with(" ← NULL") || d.starts_with(" ← TRASH") { continue; }
+            let value = match d.trim_start_matches(" ← ") { "FALSE" | "NIL" | "0" => 0, "TRUE" => 1, t if t.starts_with("LOOPHOLE[0,") => 0, _ => match s.default_const(f.sei) { Some(k) => k as u64, None => { if f.bit < end && off < f.bit + f.bits { return false; } continue } } };
+            if !put(f.bit, f.bits, value) { return false; }
+            if f.bit >= off && f.bit + f.bits <= end { known += f.bits; }
+        }
+        // the tag of `x: read Operation`
+        if s.st.rec_linked(u) && s.st.rec_link_type(u) != t {
+            if let Some(un) = s.union_of(s.st.rec_link_type(u)).filter(|&un| s.st.union_controlled(un)) {
+                let tag = s.st.union_tag_sei(un);
+                let a = crate::mesac::symops::BitAddress::from_unspec(s.st.id_value(tag));
+                let (bit, bits) = (a.wd * 16 + a.bd, s.st.id_info(tag));
+                if bit >= off && bit + bits <= end { if !put(bit, bits, k >> (end - bit - bits)) { return false; } known += bits; }
+            }
+        }
+        // (a whole word is stored only when all of it has a value)
+        known > 0 && want == k && (known == size || size % 16 != 0)
+    }
     /// Whether `d ← v` is what declaring a record does by itself: a field, or
     /// all of them, getting the defaults.
     pub fn by_type(&self, d: &X, v: &X) -> bool {
@@ -2353,6 +2386,7 @@ impl<'c, 'a> Ren<'c, 'a> {
         let (mut off, mut ty) = ((*wd - at) * 16 + bits.map_or(0, |b| b.0), s.st.id_type(*id));
         if off == 0 && bits.is_none() && *n == s.words(ty) && self.empty(ty, v) { return true; }
         let size = bits.map_or(n * 16, |b| b.1);
+        if self.filled(ty, off, size, v) { return true; }
         loop {
             let u = s.under(ty);
             if u == 0 || s.tag(ty) != tc::RECORD { return false; }
