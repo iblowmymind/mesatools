@@ -617,13 +617,17 @@ fn splice(v: &mut Vec<A>, w: &A, h: &[A], inner: bool) -> bool {
 }
 /// EXITs and LOOPs of loops around these statements.
 fn leaves(v: &[A]) -> bool {
-    v.iter().any(|a| match a {
-        A::Exit(_) | A::Next(_) | A::Loop(..) => true,
-        A::If(_, a, b) | A::Block(_, a, b) => leaves(a) || leaves(b),
-        A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => leaves(b),
-        A::Select(_, arms, d) => arms.iter().any(|a| leaves(&a.1)) || leaves(d),
-        _ => false,
-    })
+    fn go(v: &[A], within: &mut Vec<usize>) -> bool {
+        v.iter().any(|a| match a {
+            A::Exit(k) | A::Next(k) => !within.contains(k),
+            A::Loop(k, _, b) => { within.push(*k); let r = go(b, within); within.pop(); r }
+            A::If(_, a, b) | A::Block(_, a, b) => go(a, within) || go(b, within),
+            A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => go(b, within),
+            A::Select(_, arms, d) => arms.iter().any(|a| go(&a.1, within)) || go(d, within),
+            _ => false,
+        })
+    }
+    go(v, &mut vec![])
 }
 
 /// How often each label outside is gone to (not from inner loops).
@@ -685,6 +689,11 @@ struct Seen { label: usize, spans: BTreeMap<usize, (usize, usize)> }
 impl Seen {
     /// Whether the code of `h` is among that of the loop.
     fn has(&self, id: usize, h: &[A]) -> bool { matches!((extent(h), self.spans.get(&id)), (Some(h), Some(l)) if l.0 <= h.0 && h.0 <= l.1) }
+    /// Whether all of `h` is among the code of the loop; a RETURN at its end may be shared.
+    fn holds(&self, id: usize, h: &[A]) -> bool {
+        let h: Vec<A> = h.iter().filter(|a| !matches!(a, A::Ret(..))).cloned().collect();
+        matches!((extent(&h), self.spans.get(&id)), (Some(h), Some(l)) if l.0 <= h.0 && h.1 <= l.1)
+    }
     /// Whether a loop around the jump `w` has `h` in its code.
     fn encloses(&self, v: &[A], w: &A, h: &[A]) -> bool {
         v.iter().any(|a| match a {
@@ -705,6 +714,24 @@ fn tidy(v: Vec<A>, fresh: &mut Seen) -> Vec<A> {
         if !plain(&v[i]) { continue; }
         let r = v[i].clone();
         if let A::Block(l, b, h) = &mut v[i - 1] { let w = A::Goto(*l); if h.is_empty() && count(b, &w) <= 3 && !thrown(b, &w) { swap(b, &w, &r, true); } }
+    }
+    // `DO ...; IF c THEN {...; RETURN}; ... ENDLOOP`: what the code has inside the loop
+    for i in 0..v.len().saturating_sub(1) {
+        let (l, rest) = v.split_at_mut(i + 1);
+        if let (A::Block(k, b, h), [r]) = (&mut l[i], &rest[..]) {
+            let w = A::Goto(*k);
+            if plain(r) && !h.is_empty() && falls(h) && count(b, &w) == 1 && !thrown(b, &w) && fresh.encloses(b, &w, h) { h.push(r.clone()); }
+        }
+        let A::Loop(id, head, body) = &mut l[i] else { continue };
+        let ex = A::Exit(*id);
+        if falls(rest) || rest.len() == 1 && plain(&rest[0]) || !fresh.holds(*id, rest) || leaves(rest) || thrown(body, &ex) { continue; }
+        let n = count(body, &ex);
+        let c = match head { Head::Ever if n == 1 => { if splice(body, &ex, rest, false) { v.truncate(i + 1); break; } continue; } Head::While(c) => not(c), Head::Until(c) | Head::Seq { cond: Some(c), .. } => c.clone(), _ => continue };
+        if n > 0 { continue; }
+        match head { Head::Seq { cond, .. } => *cond = None, h => *h = Head::Ever }
+        body.insert(0, A::If(c, rest.to_vec(), vec![]));
+        v.truncate(i + 1);
+        break;
     }
     // `DO IF c THEN {... EXIT ...} ELSE {...; RETURN}; ENDLOOP; ...; RETURN`,
     // where the code has the last part in the loop
@@ -1754,6 +1781,9 @@ pub fn enclose(v: &mut Vec<A>, inside: &dyn Fn(&A) -> bool, deep: &dyn Fn(&A) ->
         let with: Vec<usize> = lists.iter().enumerate().filter(|(_, l)| l.iter().any(|a| has(a, inside))).map(|(i, _)| i).collect();
         if with.len() == 1 { return enclose(lists[with[0]], inside, deep, wrap); }
     }
+    // a lock taken in it is also released in it
+    let held = v[lo..=hi].iter().rev().find_map(|a| match a { A::S(_, S::Lock(_)) => Some(true), A::S(_, S::Unlock(_)) => Some(false), _ => None });
+    let hi = if held == Some(true) && matches!(v.get(hi + 1), Some(A::S(_, S::Unlock(_)))) { hi + 1 } else { hi };
     let part: Vec<A> = v.drain(lo..=hi).collect();
     v.insert(lo, wrap(part));
     true
