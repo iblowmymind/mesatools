@@ -587,7 +587,7 @@ modules have code and all their interfaces.
 
 A module that compiles can still have procedures that weren't written. Those
 whose source has errors that no other way of writing them avoids count as not
-written: 100 in mesa-archive and about 20 in fx_sources. The
+written: 100 in mesa-archive and 12 in fx_sources. The
 procedures that were compiled again, compared with the original code:
 
 | Compiled again | mesa-archive | fx_sources |

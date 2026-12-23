@@ -16,7 +16,7 @@ cargo build --release
 |---|---|
 | `info BCD [-v]` | Prints a BCD's header and tables; configurations, modules, imports, exports, segments, files, spaces and frame packs. `-v` adds export items and link fragments. |
 | `disassemble BCD [OUT] [-s SYMBOLS]... [-m MODULE] [--octal] [--code-only]` | Disassembles each module's code, naming procedures from the module's own symbols, a `.symbols` file, or a module `.bcd` that carries symbols. |
-| `decompile INPUT [OUT.mesa] [-s SYMBOLS]... [-m MODULE]` | Decompiles a BCD, or a `disassemble` listing, into Mesa source. Symbols can be used too. |
+| `decompile INPUT [OUT.mesa] [-s SYMBOLS]... [-m MODULE] [--once]` | Decompiles a BCD, or a `disassemble` listing, into Mesa source, and checks the source by compiling it again (not with `--once`). Symbols can be used too. |
 | `unbind BCD [-o DIR]` | Splits a bound configuration BCD into one BCD per module, plus a reconstructed C/Mesa `.config`. |
 | `unboot BOOT [-o DIR] [--split]` | Extracts every configuration MakeBoot loaded into a Pilot boot file as a stand-alone bound BCD with its code, and writes its `.config`. It also writes `BOOT.bootmesa` and the `makeboot` command that rebuilds the boot file from them. Works on the boot files of Pilot 14 and later and of the earlier Pilots, such as Star OS 5.2's. |
 | `tip SOURCE.TIP [OUT.TIPC] [--opaque] [--expand]` | Compiles a TIP table. `--expand` only runs the GPM macro pass. |
