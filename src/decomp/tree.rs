@@ -1001,6 +1001,11 @@ fn tidy(v: Vec<A>, fresh: &mut Seen) -> Vec<A> {
     }
     // `IF x THEN {...; RETURN}; RETURN`
     if let [.., A::If(_, a, b), r] = &mut out[..] { if matches!(r, A::Ret(_, v) if v.is_empty()) && b.is_empty() && a.len() > 1 { tail(a, r, &[]); } }
+    // `BEGIN ...; RETURN; EXITS L => NULL; END; rest`: only L gets to the rest
+    if let Some(i) = (0..out.len().saturating_sub(1)).find(|&i| matches!(&out[i], A::Block(_, b, h) if h.is_empty() && !falls(b) && !matches!(b.last(), Some(A::Goto(_))))) {
+        let rest = out.split_off(i + 1);
+        if let A::Block(_, _, h) = &mut out[i] { *h = rest; }
+    }
     // `IF x = 1 THEN {...; RETURN}; IF x = 2 ...` that tests one value on the stack
     for i in (0..out.len().saturating_sub(1)).rev() {
         let A::If(c, a, b) = &out[i] else { continue };
