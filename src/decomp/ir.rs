@@ -15,6 +15,14 @@ pub enum Num {
     /// For = and #: the value tested was already on the stack, from the test
     /// before: the next arm of a SELECT.
     Again,
+    /// Signed and Unsigned ones like that.
+    AgainS, AgainU,
+}
+
+impl Num {
+    /// The value tested was on the stack already.
+    pub fn again(self) -> bool { matches!(self, Num::Again | Num::AgainS | Num::AgainU) }
+    pub fn plain(self) -> Num { match self { Num::Again => Num::Any, Num::AgainS => Num::Signed, Num::AgainU => Num::Unsigned, n => n } }
 }
 
 #[derive(Clone, PartialEq, Debug)]

@@ -780,7 +780,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
         let again = self.again;
         let c = self.test(i)?;
         Ok(match &*c {
-            E::Bin { op: op @ (Op::Eq | Op::Ne), num: Num::Any, w: 1, a, b } if again == Some(self.sp) => x(E::Bin { op: *op, num: Num::Again, w: 1, a: a.clone(), b: b.clone() }),
+            E::Bin { op, num, w: 1, a, b } if op.is_rel() && again == Some(self.sp) => x(E::Bin { op: *op, num: match num { Num::Signed => Num::AgainS, Num::Unsigned => Num::AgainU, _ => Num::Again }, w: 1, a: a.clone(), b: b.clone() }),
             _ => c,
         })
     }

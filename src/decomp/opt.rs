@@ -875,7 +875,7 @@ fn first(e: &X, id: u32) -> X {
     if e.uses_tmp(id) == 0 { return e.clone(); }
     if let E::Bin { op, num, w, a, b } = &**e {
         let turned = match op { Op::Add | Op::Mul | Op::And | Op::Or | Op::Xor | Op::Eq | Op::Ne => Some(*op), Op::Lt => Some(Op::Gt), Op::Gt => Some(Op::Lt), Op::Le => Some(Op::Ge), Op::Ge => Some(Op::Le), _ => None };
-        if let (Some(op), true, true) = (turned, a.acts() && *num != Num::Again, b.uses_tmp(id) > 0) { return x(E::Bin { op, num: *num, w: *w, a: b.clone(), b: a.clone() }); }
+        if let (Some(op), true, true) = (turned, a.acts() && !num.again(), b.uses_tmp(id) > 0) { return x(E::Bin { op, num: *num, w: *w, a: b.clone(), b: a.clone() }); }
     }
     x(e.map(&mut |k| first(k, id)))
 }
@@ -883,7 +883,7 @@ fn first(e: &X, id: u32) -> X {
 /// Whether this is MIN or MAX.
 fn least(e: &X) -> bool {
     let E::Cond { c, a, b, .. } = &**e else { return false };
-    matches!(&**c, E::Bin { op: Op::Lt | Op::Le | Op::Gt | Op::Ge, a: p, b: q, num, .. } if *num != Num::Any && (p == a && q == b || p == b && q == a))
+    matches!(&**c, E::Bin { op: Op::Lt | Op::Le | Op::Gt | Op::Ge, a: p, b: q, num, .. } if num.plain() != Num::Any && (p == a && q == b || p == b && q == a))
 }
 
 /// Whether the text of `e` has temporary `id` once, though the code uses it
@@ -893,7 +893,7 @@ fn written_once(e: &X, id: u32, acts: bool) -> bool {
     match &**e {
         E::Tmp { .. } => true,
         E::Cond { c, a, b, .. } => match &**c {
-            E::Bin { op: Op::Lt | Op::Le | Op::Gt | Op::Ge, a: p, b: q, num, .. } if *num != Num::Any && (p == a && q == b || p == b && q == a) => {
+            E::Bin { op: Op::Lt | Op::Le | Op::Gt | Op::Ge, a: p, b: q, num, .. } if num.plain() != Num::Any && (p == a && q == b || p == b && q == a) => {
                 let (x, y) = (p.uses_tmp(id), q.uses_tmp(id));
                 if x > 0 && y > 0 { false } else if x > 0 { written_once(p, id, acts) } else { written_once(q, id, acts) }
             }

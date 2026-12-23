@@ -461,7 +461,7 @@ impl Ctx<'_> {
         let b = self.b;
         let into = self.header[on] || matches!(b[on].t, T::Jump(t) if self.header[t] && self.pos[t] > self.pos[on]);
         // (nor another test of the same value)
-        let more = matches!(&b[on].t, T::If(c, ..) | T::Switch(c, ..) if b[on].s.is_empty() && c.any(&mut |e| matches!(e, E::Bin { num: Num::Again, .. })));
+        let more = matches!(&b[on].t, T::If(c, ..) | T::Switch(c, ..) if b[on].s.is_empty() && (kept(c) || c.any(&mut |e| matches!(e, E::Bin { num: Num::Again, .. }))));
         !into && !more && (b[k].way == Way::Leaves || b[on].pc < b[away].pc || b[away].pc < b[k].pc)
     }
     /// Whether going to `t` is a jump away: out of a block, on in the loop.
@@ -974,12 +974,18 @@ fn tidy(v: Vec<A>, fresh: &mut Seen) -> Vec<A> {
     out
 }
 
+/// `x NOT IN [a..b]`
+pub fn outside(c: &X) -> bool {
+    let E::OrIf(p, q) = &**c else { return false };
+    let p = if let E::OrIf(_, p) = &**p { p } else { p };
+    matches!((&**p, &**q), (E::Bin { op: Op::Lt, w: 1, a, .. }, E::Bin { op: Op::Gt | Op::Ge, num, w: 1, a: b, .. }) if a == b && num.again())
+}
 /// `x = 1 OR x = 2` that tests one value on the stack.
 pub fn picks(c: &X) -> Option<(X, Vec<X>)> {
-    fn again(c: &X) -> bool { if let E::OrIf(p, q) = &**c { again(p) || again(q) || kept(q) } else { false } }
+    fn again(c: &X) -> bool { if let E::OrIf(p, q) = &**c { !outside(c) && (again(p) || again(q) || kept(q)) } else { false } }
     if again(c) { tests(c) } else { None }
 }
-pub fn kept(c: &X) -> bool { match &**c { E::Bin { num: Num::Again, .. } => true, E::AndIf(p, _) | E::OrIf(p, _) => kept(p), _ => false } }
+pub fn kept(c: &X) -> bool { match &**c { E::Bin { num, .. } => num.again(), E::AndIf(p, _) | E::OrIf(p, _) => kept(p), _ => false } }
 
 /// `IF x = 1 THEN a ELSE IF x = 2 THEN b ELSE c` that tests one value on the
 /// stack, as a SELECT.
@@ -1117,21 +1123,49 @@ fn direct(v: &mut Vec<A>, n: &BTreeMap<u32, u32>) {
 pub fn tests(c: &X) -> Option<(X, Vec<X>)> {
     match &**c {
         E::Bin { op: Op::Eq, a, b, w, .. } if *w == 1 && matches!(&**b, E::K(_)) || *w == 2 && matches!(&**b, E::KK(_) | E::SDesc(_) | E::Link(_)) => if a.acts() { None } else { Some((a.clone(), vec![b.clone()])) },
-        E::OrIf(p, q) => { let (a, mut ks) = tests(p)?; let (b, k2) = tests(q)?; if a != b { return None; } ks.extend(k2); Some((a, ks)) }
+        E::Bin { op, w: 1, a, b, .. } if op.is_rel() && *op != Op::Ne => if a.acts() || b.acts() { None } else { Some((a.clone(), vec![bare(c)])) },
+        E::OrIf(..) if outside(c) => None,
+        E::OrIf(p, q) => { let (a, mut ks) = tests(p)?; let (b, k2) = tests(q)?; if a != b || !kept(q) && !(consts(&ks) && consts(&k2)) { return None; } ks.extend(k2); Some((a, ks)) }
         // a <= x AND x <= b
         E::AndIf(p, q) => {
-            let (E::Bin { op: Op::Ge, num, w: 1, a, b: lo }, E::Bin { op: Op::Le, num: m, w: 1, a: a2, b: hi }) = (&**p, &**q) else { return None };
-            if a != a2 || num != m || a.acts() || !matches!((&**lo, &**hi), (E::K(_), E::K(_))) { return None; }
+            let (E::Bin { op: Op::Ge, num, w: 1, a, b: lo }, E::Bin { op: Op::Le, num: m, w: 1, a: a2, b: hi }) = (&**p, &**q) else {
+                let (E::Bin { op: Op::Ge, num, w: 1, a, b: lo }, E::Bin { op: Op::Lt, num: m, w: 1, a: a2, b: hi }) = (&**p, &**q) else { return None };
+                return (a == a2 && num.plain() == m.plain() && !a.acts() && !lo.acts() && !hi.acts()).then(|| (a.clone(), vec![bare(c)]));
+            };
+            if a != a2 || num.plain() != m.plain() || a.acts() || lo.acts() || hi.acts() { return None; }
+            if !matches!((&**lo, &**hi), (E::K(_), E::K(_))) { return Some((a.clone(), vec![bare(c)])); }
             Some((a.clone(), vec![x(E::Cat(vec![lo.clone(), hi.clone()]))]))
         }
         _ => None,
     }
 }
 
+/// A test without the value tested, which the SELECT says.
+fn bare(c: &X) -> X { with_value(c, &x(E::K(0))) }
+pub fn with_value(c: &X, v: &X) -> X {
+    match &**c {
+        E::Bin { op, num, w, b, .. } => x(E::Bin { op: *op, num: num.plain(), w: *w, a: v.clone(), b: b.clone() }),
+        E::AndIf(p, q) => x(E::AndIf(with_value(p, v), with_value(q, v))),
+        _ => c.clone(),
+    }
+}
+fn consts(ks: &[X]) -> bool { ks.iter().all(|k| !matches!(&**k, E::Bin { .. } | E::AndIf(..))) }
+
+/// The condition that tests of a SELECT on `v` stand for.
+pub fn untest(v: &X, ks: &[X]) -> X {
+    let rel = |op, num, b: &X| x(E::Bin { op, num, w: v.words(), a: v.clone(), b: b.clone() });
+    ks.iter().map(|k| match &**k {
+        E::Cat(r) if r.len() == 2 => x(E::AndIf(rel(Op::Ge, Num::Unsigned, &r[0]), rel(Op::Le, Num::Unsigned, &r[1]))),
+        E::Bin { op, .. } if op.is_rel() => with_value(k, v),
+        E::AndIf(..) => with_value(k, v),
+        _ => rel(Op::Eq, Num::Any, k),
+    }).reduce(|p, q| x(E::OrIf(p, q))).unwrap()
+}
+
 /// Whether a condition tests what the one before it left on the stack.
 fn again(c: &X) -> bool {
     match &**c {
-        E::Bin { op: Op::Eq | Op::Ne, num, w: 1, .. } => *num == Num::Again,
+        E::Bin { op, num, w: 1, .. } if op.is_rel() => num.again(),
         E::AndIf(p, _) | E::OrIf(p, _) => again(p),
         _ => true,
     }
@@ -1142,7 +1176,7 @@ fn select(c: &X, a: &[A], b: &[A]) -> Option<A> {
     let (v, ks) = tests(c)?;
     match b {
         [A::If(c2, a2, b2), rest @ ..] if rest.is_empty() || b2.is_empty() && !falls(a2) => {
-            if !again(c2) && !matches!(&*v, E::Tmp { .. }) { return None; }
+            if !again(c2) && !(matches!(&*v, E::Tmp { .. }) && consts(&ks) && [c2.clone(), not(c2)].iter().all(|c| tests(c).is_none_or(|t| consts(&t.1)))) { return None; }
             let other = if rest.is_empty() { &b2[..] } else { rest };
             if let Some((v2, k2)) = tests(c2) { if v2 == v { return Some(A::Select(v, vec![(ks, a.to_vec()), (k2, a2.clone())], other.to_vec())); } }
             let (v2, k2) = tests(&not(c2))?;
@@ -1164,6 +1198,7 @@ fn chain(v: Vec<A>) -> Vec<A> {
     let mut i = 0;
     while i < v.len() {
         if let A::If(c, _, b) = &v[i] {
+            let tests = |c: &X| tests(c).filter(|t| consts(&t.1));
             let t0 = tests(c).or_else(|| tests(&not(c)));
             if let Some((on, _)) = t0.filter(|t| matches!(&*t.0, E::Tmp { .. })) {
                 let mut arms = vec![];

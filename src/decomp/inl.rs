@@ -336,7 +336,7 @@ fn unify(p: &X, e: &X, m: &mut Vec<Option<X>>) -> bool {
                 (E::Sub { off, n, .. }, E::Sub { off: o, n: k, .. }) => off == o && n == k,
                 (E::Byte { off, .. }, E::Byte { off: o, .. }) => off == o,
                 (E::All(_, n), E::All(_, k)) => n == k,
-                (E::Bin { op, num, w, .. }, E::Bin { op: o, num: k, w: v, .. }) => op == o && w == v && (num == k || op == &Op::Eq || op == &Op::Ne),
+                (E::Bin { op, num, w, .. }, E::Bin { op: o, num: k, w: v, .. }) => op == o && w == v && (num.plain() == k.plain() || op == &Op::Eq || op == &Op::Ne),
                 (E::LDiv { rem, .. }, E::LDiv { rem: r, .. }) => rem == r,
                 (E::Row { st, n, .. }, E::Row { st: t, n: k, .. }) => n == k && st.iter().zip(t).all(|(a, b)| (a.0, a.1) == (b.0, b.1)),
                 (E::Inst { code, n, .. }, E::Inst { code: d, n: k, .. }) => code == d && n == k,

@@ -331,11 +331,14 @@ impl<'c, 'a> Ren<'c, 'a> {
                 }
                 V { s: format!("IF {} THEN {} ELSE {}", self.expr(c, T_BOOL), self.way(a, t), self.way(b, t)), p: ANY, ty: t, addr: None, fits: want != 0 }
             }
+            E::Case { on: Some(on), arms, other, .. } if !self.arms_fit(on, arms.iter().flat_map(|a| &a.0)) => {
+                self.val(&arms.iter().rev().fold((**other).clone(), |o, a| E::Cond { c: super::tree::untest(on, &a.0), a: a.1.clone(), b: x(o), n: e.words() }), want)
+            }
             E::Case { on, arms, other, .. } => {
                 let t = if want != 0 { want } else { self.cx.ty(e) };
                 let (head, kt) = match on { Some(x) => { let y = self.val(x, 0); (y.s.clone(), y.ty) } None => ("TRUE".into(), T_BOOL) };
                 let mut o = format!("SELECT {head} FROM ");
-                for (ks, a) in arms { o += &format!("{} => {}, ", ks.iter().map(|k| if on.is_none() { self.expr(k, T_BOOL) } else { self.test(k, kt) }).collect::<Vec<_>>().join(", "), self.way(a, t)); }
+                for (ks, a) in arms { o += &format!("{} => {}, ", ks.iter().map(|k| if on.is_none() { self.expr(k, T_BOOL) } else { self.test(on.as_ref(), k, kt) }).collect::<Vec<_>>().join(", "), self.way(a, t)); }
                 o += &format!("ENDCASE => {}", self.way(other, t));
                 V { s: o, p: ANY, ty: t, addr: None, fits: want != 0 }
             }
@@ -620,7 +623,7 @@ impl<'c, 'a> Ren<'c, 'a> {
 
     /// `IF a >= 0 THEN a ELSE -a` is ABS[a].
     fn size_of(&self, c: &X, p: &X, q: &X) -> Option<V> {
-        let E::Bin { op, num: Num::Signed, w, a, b } = &**c else { return None };
+        let E::Bin { op, num: Num::Signed | Num::AgainS, w, a, b } = &**c else { return None };
         if !matches!(&**b, E::K(0) | E::KK(0)) || a.acts() { return None; }
         let (yes, no) = match op { Op::Ge | Op::Gt => (p, q), Op::Lt | Op::Le => (q, p), _ => return None };
         if yes != a || !matches!(&**no, E::Neg(n) if n == a) { return None; }
@@ -632,6 +635,7 @@ impl<'c, 'a> Ren<'c, 'a> {
     fn least(&self, c: &X, p: &X, q: &X, want: Ty) -> Option<V> {
         let s = self.s;
         let E::Bin { op, num, w, a, b } = &**c else { return None };
+        let num = &num.plain();
         let less = match op { Op::Lt | Op::Le => true, Op::Gt | Op::Ge => false, _ => return None };
         let same = if p == a && q == b { true } else if p == b && q == a { false } else { return None };
         if *num == Num::Any { return None; }
@@ -684,7 +688,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 let mut j = i;
                 let mut on: Option<(X, Vec<X>)> = None;
                 while let Some((v, ks)) = l.get(j).and_then(|c| super::tree::tests(c)) {
-                    match &mut on { None => on = Some((v, ks)), Some((w, all)) if *w == v && super::tree::kept(l[j]) => all.extend(ks), _ => break }
+                    match &mut on { None => on = Some((v, ks)), Some((w, all)) if *w == v && super::tree::kept(l[j]) && !super::tree::outside(&x(E::OrIf(l[j - 1].clone(), l[j].clone()))) => all.extend(ks), _ => break }
                     j += 1;
                 }
                 if let (Some((on, ks)), true) = (on, j > i + 1) {
@@ -711,7 +715,8 @@ impl<'c, 'a> Ren<'c, 'a> {
     fn range(&self, p: &X, q: &X) -> Option<V> {
         let s = self.s;
         let (E::Bin { op: Op::Ge, num, w: 1, a, b: lo }, E::Bin { op: o2, num: n2, w: 1, a: a2, b: hi }) = (&**p, &**q) else { return None };
-        if a != a2 || num != n2 || a.acts() || !matches!(o2, Op::Le | Op::Lt) { return None; }
+        let num = &num.plain();
+        if a != a2 || *num != n2.plain() || a.acts() || !matches!(o2, Op::Le | Op::Lt) { return None; }
         let mut x = self.val(a, 0);
         if s.tag(x.ty) == tc::RECORD { x = self.as_int(a, false, ANY); }
         let t = x.ty;
@@ -736,7 +741,7 @@ impl<'c, 'a> Ren<'c, 'a> {
     }
 
     fn relation(&self, op: Op, num: Num, w: u32, a: &X, b: &X) -> V {
-        let s = self.s;
+        let (s, num) = (self.s, num.plain());
         if let (E::Bin { op: Op::Sub, num: n, w: super::lift::CMP, a: p, b: q }, E::K(0)) = (&**a, &**b) { return self.relation(op, *n, 2, p, q); }
         let sign = match op { Op::Eq => "=", Op::Ne => "#", Op::Lt => "<", Op::Ge => ">=", Op::Gt => ">", _ => "<=" };
         if num == Num::Real { return fit(format!("{} {sign} {}", self.at(a, T_REAL, REL + 1), self.at(b, T_REAL, REL + 1)), REL, T_BOOL); }
@@ -1868,9 +1873,24 @@ impl<'c, 'a> Ren<'c, 'a> {
 
     // ------------------------------------------------------ statements
 
+    /// A relation without the value that it tests: `< 3`, `IN [1..n)`.
+    fn after(&self, on: &X, k: &X) -> String {
+        let k = super::tree::with_value(k, on);
+        let r = match &*k { E::AndIf(p, q) => self.range(p, q).map_or(String::new(), |v| v.s), _ => self.val(&k, T_BOOL).s };
+        r.strip_prefix(&self.val(on, 0).s).and_then(|r| r.strip_prefix(' ')).unwrap_or("").to_string()
+    }
+    /// Whether tests can stand in a SELECT on `on`.
+    fn arms_fit<'e>(&self, on: &X, mut ks: impl Iterator<Item = &'e X>) -> bool {
+        ks.all(|k| match &**k { E::Bin { op: Op::Eq, .. } => true, E::Bin { op, .. } if !op.is_rel() => true, E::Bin { .. } | E::AndIf(..) => !self.after(on, k).is_empty(), _ => true })
+    }
+
     /// A test of a SELECT whose value has type `t`.
-    fn test(&self, k: &X, t: Ty) -> String {
-        match &**k { E::Cat(v) if v.len() == 2 => format!("IN [{}..{}]", self.typed(&v[0], t, 1), self.typed(&v[1], t, 1)), E::KK(z) if self.s.words(t) == 1 => format!("IN [{}..{}]", self.typed(&E::K(*z as u16), t, 1), self.typed(&E::K((*z >> 16) as u16), t, 1)), _ => self.typed(k, t, REL + 1) }
+    fn test(&self, on: Option<&X>, k: &X, t: Ty) -> String {
+        match &**k {
+            E::Bin { op: Op::Eq, b, .. } => self.typed(b, t, REL + 1),
+            E::Bin { op, .. } if op.is_rel() => self.after(on.unwrap(), k),
+            E::AndIf(..) => self.after(on.unwrap(), k),
+            E::Cat(v) if v.len() == 2 => format!("IN [{}..{}]", self.typed(&v[0], t, 1), self.typed(&v[1], t, 1)), E::KK(z) if self.s.words(t) == 1 => format!("IN [{}..{}]", self.typed(&E::K(*z as u16), t, 1), self.typed(&E::K((*z >> 16) as u16), t, 1)), _ => self.typed(k, t, REL + 1) }
     }
 
     fn exits(&self, l: usize, h: &[A], ind: usize, last: bool) -> Vec<String> { self.hang(format!("EXITS L{l} =>"), h, ind, last, ";") }
@@ -2032,13 +2052,17 @@ impl<'c, 'a> Ren<'c, 'a> {
             A::Retry => one("RETRY".into()),
             A::Leave(pc, l) => { self.bad(format!("a jump to {pc:#x} {l} levels out")); one("ERROR".into()) }
             A::Select(on, arms, other) => {
+                if !self.arms_fit(on, arms.iter().flat_map(|a| &a.0)) {
+                    let v = arms.iter().rev().fold(other.clone(), |o, a| vec![A::If(super::tree::untest(on, &a.0), a.1.clone(), o)]);
+                    return self.block(&v, ind, last);
+                }
                 if let Some(v) = self.with(on, arms, other, ind, last) { return v; }
                 let x = self.val(on, 0);
                 let mut t = x.ty;
                 if t == 0 { t = arms.iter().flat_map(|a| &a.0).map(|k| self.cx.ty(k)).find(|&t| t != 0).unwrap_or(0); }
                 let mut v = vec![format!("{pad}SELECT {} FROM", x.s)];
                 for (ks, b) in arms {
-                    let k: Vec<String> = ks.iter().map(|k| self.test(k, t)).collect();
+                    let k: Vec<String> = ks.iter().map(|k| self.test(Some(on), k, t)).collect();
                     v.extend(self.hang(format!("{} =>", k.join(", ")), b, ind + 1, last, ";"));
                 }
                 v.extend(if other.is_empty() { vec![format!("{pad}  ENDCASE;")] } else { self.hang("ENDCASE =>".into(), other, ind + 1, last, ";") });
@@ -2459,7 +2483,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             E::Case { on, arms, other, .. } => {
                 let (head, kt) = match on { Some(x) => { let y = self.val(x, 0); (y.s.clone(), y.ty) } None => ("TRUE".into(), T_BOOL) };
                 let mut o = format!("SELECT {head} FROM ");
-                for (ks, a) in arms { o += &format!("{} => {}, ", ks.iter().map(|k| if on.is_none() { self.expr(k, T_BOOL) } else { self.test(k, kt) }).collect::<Vec<_>>().join(", "), arm(a)); }
+                for (ks, a) in arms { o += &format!("{} => {}, ", ks.iter().map(|k| if on.is_none() { self.expr(k, T_BOOL) } else { self.test(on.as_ref(), k, kt) }).collect::<Vec<_>>().join(", "), arm(a)); }
                 o + &format!("ENDCASE => {}", arm(other))
             }
             _ if e.acts() => self.val(e, 0).s,
