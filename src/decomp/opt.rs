@@ -833,6 +833,16 @@ fn moves_to(es: &[&X], id: u32, e: &E) -> bool {
     false
 }
 
+/// `g[] = t`, where t is the value of a call done before: with t first.
+fn first(e: &X, id: u32) -> X {
+    if e.uses_tmp(id) == 0 { return e.clone(); }
+    if let E::Bin { op, num, w, a, b } = &**e {
+        let turned = match op { Op::Add | Op::Mul | Op::And | Op::Or | Op::Xor | Op::Eq | Op::Ne => Some(*op), Op::Lt => Some(Op::Gt), Op::Gt => Some(Op::Lt), Op::Le => Some(Op::Ge), Op::Ge => Some(Op::Le), _ => None };
+        if let (Some(op), true, true) = (turned, a.acts() && *num != Num::Again, b.uses_tmp(id) > 0) { return x(E::Bin { op, num: *num, w: *w, a: b.clone(), b: a.clone() }); }
+    }
+    x(e.map(&mut |k| first(k, id)))
+}
+
 /// Put values set once and used once where they are used.
 fn inline(p: &mut Proc) -> bool {
     let (u, d) = counts(p);
@@ -861,11 +871,13 @@ fn inline(p: &mut Proc) -> bool {
             if !ok { continue; }
             if j < b.s.len() {
                 // an assignment's own destination is written after its value
+                if v.acts() && !moves_to(&b.s[j].1.exprs(), id, &v) { b.s[j].1 = b.s[j].1.map(&mut |e| first(e, id)); }
                 if !moves_to(&b.s[j].1.exprs(), id, &v) { continue; }
                 if matches!(&b.s[j].1, S::Extract(..)) && v.words() != 1 && v.acts() { continue; }
                 b.s[j].1 = b.s[j].1.map(&mut |e| map_tmp(e, id, &v));
             } else {
                 if b.t.exprs().iter().all(|e| e.uses_tmp(id) == 0) { continue; }
+                if v.acts() && !moves_to(&b.t.exprs(), id, &v) { b.t = b.t.map(&mut |e| first(e, id)); }
                 if !moves_to(&b.t.exprs(), id, &v) { continue; }
                 b.t = b.t.map(&mut |e| map_tmp(e, id, &v));
             }
