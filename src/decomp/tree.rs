@@ -134,15 +134,15 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
     let mut v = c.node(0);
     // where catch phrases still to be put in go, and from what pcs on
     let aims = |label: usize, a: &A| extra.enables.iter().any(|&(k, lo, hi)| {
-        let (p, q) = span(a);
+        let (p, q) = reach(a);
         let mut call = false;
         each(std::slice::from_ref(a), &mut |e| call |= e.any(&mut |e| matches!(e, E::Call(c) if (lo..hi).contains(&(c.pc as usize)))));
         (call || p != usize::MAX && p < hi && q >= lo) && extra.catches.get(&k).is_some_and(|b| count(b, &A::Goto(label)) > 0)
     });
     let mut single = vec![];
     for &(k, lo, hi) in extra.enables.iter().rev() {
-        let within = |a: &A| { let (p, q) = span(a); p != usize::MAX && lo <= p && q < hi };
-        let part = |a: &A| { let (p, q) = span(a); p != usize::MAX && p < hi && q >= lo };
+        let within = |a: &A| { let (p, q) = reach(a); p != usize::MAX && lo <= p && q < hi };
+        let part = |a: &A| { let (p, q) = reach(a); p != usize::MAX && p < hi && q >= lo };
         flatten(&mut v, &|a| part(a) && !within(a), &aims);
         let mut body = extra.catches.get(&k).cloned().unwrap_or_default();
         let mut wide = false;
@@ -546,8 +546,7 @@ impl Ctx<'_> {
                 let arms = own;
                 v.push(A::Select(e.clone(), arms.into_iter().map(|(t, ks)| (ks, self.go(k, t))).collect(), self.go(k, *d)));
             }
-            // (it stands where the last call in it is)
-            T::Ret(r) => { let mut at = 0; for e in r { e.count(&mut |e| if let E::Call(c) = e { at = at.max(c.pc as usize); }); } each_way(A::Ret(if at > 0 { at } else { b.pc }, r.clone()), &mut v) }
+            T::Ret(r) => each_way(A::Ret(b.pc, r.clone()), &mut v),
             T::Never => v.push(A::Never),
             T::Reject => v.push(A::Reject),
             T::Resume(r) => v.push(A::Resume(r.clone())),
@@ -1822,14 +1821,23 @@ fn until_first(body: &mut Vec<A>, id: usize) -> Option<X> {
 }
 
 /// The pcs of the statements in `a`.
-pub fn span(a: &A) -> (usize, usize) {
+pub fn span(a: &A) -> (usize, usize) { pcs(a, false) }
+/// The same, with a RETURN where the last call in it is.
+fn reach(a: &A) -> (usize, usize) { pcs(a, true) }
+fn pcs(a: &A, last: bool) -> (usize, usize) {
     let mut r = (usize::MAX, 0);
     let mut add = |p: (usize, usize)| { r.0 = r.0.min(p.0); r.1 = r.1.max(p.1); };
     match a {
+        A::Ret(pc, v) if last => {
+            let mut at = 0;
+            for e in v { e.count(&mut |e| if let E::Call(c) = e { at = at.max(c.pc as usize); }); }
+            let at = if at > 0 { at } else { *pc };
+            add((at, at));
+        }
         A::S(pc, _) | A::Ret(pc, _) => add((*pc, *pc)),
-        A::If(_, a, b) | A::Block(_, a, b) => for k in a.iter().chain(b) { add(span(k)); },
-        A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) => for k in b { add(span(k)); },
-        A::Select(_, arms, d) => { for (_, b) in arms { for k in b { add(span(k)); } } for k in d { add(span(k)); } }
+        A::If(_, a, b) | A::Block(_, a, b) => for k in a.iter().chain(b) { add(pcs(k, last)); },
+        A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) => for k in b { add(pcs(k, last)); },
+        A::Select(_, arms, d) => { for (_, b) in arms { for k in b { add(pcs(k, last)); } } for k in d { add(pcs(k, last)); } }
         _ => {}
     }
     r
