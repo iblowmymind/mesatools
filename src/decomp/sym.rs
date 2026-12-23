@@ -782,6 +782,8 @@ impl<'a> Sym<'a> {
         let from = |t: Ty| { let i = self.under(st.arr_index_type(t)); if i == 0 { None } else if st.cons_tag(i) == tc::SUBRANGE { Some((st.sub_origin(i), self.under(st.sub_range_type(i)))) } else { Some((0, i)) } };
         st.arr_packed(a) == st.arr_packed(b) && from(a).is_some() && from(a) == from(b) && self.same(st.arr_component_type(a), st.arr_component_type(b))
     }
+    /// Where a variable begins in its frame.
+    pub fn first_word(&self, s: SEIndex) -> u32 { BitAddress::from_unspec(self.st.id_value(s)).wd }
     /// The constant of these words that a type's own interface has, if it has
     /// just one: `NSFile.nullReference`.
     pub fn named_const(&self, t: Ty, w: &[u16]) -> Option<String> {
@@ -1003,6 +1005,7 @@ impl<'a> Sym<'a> {
             tc::BASIC => num(v),
             tc::REF if v == 0 => "NIL".into(),
             tc::ZONE if v == 0 => "NIL".into(),
+            tc::TRANSFER if v == 0 && self.mode(t) == xm::PROCESS => "NIL".into(),
             tc::RECORD | tc::ARRAY | tc::REF | tc::RELATIVE | tc::TRANSFER | tc::OPAQUE => format!("LOOPHOLE[{}, {}]", num(v), self.type_text(t)),
             _ => num(v),
         }

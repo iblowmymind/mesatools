@@ -52,13 +52,45 @@ struct M<'c, 'a> {
     locks: Option<(String, String, String)>,
 }
 
+/// What writing a procedure gave: the search for other ways (ways.rs) writes
+/// a module many times over, and each time most of it is as before.
+#[derive(Default)]
+pub struct Kept {
+    inlines: Option<(Vec<super::inl::Inline>, Vec<super::inl::Cast>)>,
+    /// By entry index and all that the text depends on.
+    procs: HashMap<String, Rc<One>>,
+}
+struct One {
+    value: Rc<dyn std::any::Any>,
+    used: BTreeSet<String>,
+    shares: BTreeSet<String>,
+    ops: BTreeMap<String, String>,
+    failed: Vec<(String, String)>,
+    procs: usize,
+    texts: BTreeMap<u32, String>,
+    outside: BTreeSet<u32>,
+    inside: BTreeMap<u32, BTreeSet<u32>>,
+    names: Vec<(SEIndex, String)>,
+    inner_used: BTreeMap<SEIndex, String>,
+    locked_by: Vec<(String, String)>,
+    locks: Option<(String, String, String)>,
+    locked: usize,
+    gstrings: Strings,
+    shapes: Vec<(u32, (u32, u32))>,
+    places: Vec<(u32, u16)>,
+}
+
 pub fn module(u: &Unit) -> Output {
     let own;
     let st = match &u.syms { Some(s) => s, None => { own = super::nosym::table(u); &own } };
     let mut s = Sym::new(st);
     s.search = u.search.clone();
     let mut cx = Cx::new(u, u.syms.as_ref().map(|_| &s));
-    if u.syms.is_some() { (cx.inlines, cx.casts) = super::inl::find(u, &s); }
+    if u.syms.is_some() {
+        let known = u.kept.borrow().inlines.clone();
+        (cx.inlines, cx.casts) = known.unwrap_or_else(|| super::inl::find(u, &s));
+        if u.kept.borrow().inlines.is_none() { u.kept.borrow_mut().inlines = Some((cx.inlines.clone(), cx.casts.clone())); }
+    }
     let (catch_pcs, enables) = catch_table(u);
     let r = Ren::new(&cx, &s);
     let mut m = M { gstrings: Default::default(), u, s: &s, cx: &cx, r, catch_pcs, enables, failed: vec![], procs: 0, outside: Default::default(), inside: Default::default(), placed: Default::default(), texts: BTreeMap::new(), caught: Default::default(), descs: Default::default(), locks: None };
@@ -216,7 +248,7 @@ impl<'c, 'a> M<'c, 'a> {
         tree::chains(self.cx, &mut t);
         if let (Kind::Proc(e), false) = (kind, extra.way.is_empty()) {
             let mut n = 0;
-            t = super::ways::apply(&extra.way, t, &extra.results, &mut n);
+            t = super::ways::apply(&extra.way, t, &extra.results, &self.r, &mut n);
             self.u.places.borrow_mut().insert(e, n);
         }
         tree::by_strings(&mut t, &|c| levels[0].iter().find(|s| s.1 <= c && c < s.1 + s.2).map_or((0, c), |s| (s.1, c)), &mut vec![]);
@@ -254,7 +286,10 @@ impl<'c, 'a> M<'c, 'a> {
                 let own = &p.scope.levels[0];
                 let wide = own.iter().filter(|o| o.2.sei == f.sei).map(|o| o.1.saturating_sub(o.0)).max().unwrap_or(0);
                 if f.name.is_empty() || !own.iter().any(|o| o.2.sei != f.sei && o.2.name == f.name && o.1.saturating_sub(o.0) > wide) { continue; }
-                let n = (2..).map(|k| format!("{}{k}", f.name)).find(|n| !own.iter().any(|o| o.2.name == *n)).unwrap();
+                // (nor may the new name hide another new one)
+                let (lo, hi) = own.iter().filter(|o| o.2.sei == f.sei).fold((usize::MAX, 0), |r, o| (r.0.min(o.0), r.1.max(o.1)));
+                let given: HashSet<String> = { let names = self.r.names.borrow(); own.iter().filter(|o| o.2.sei != f.sei && o.0 < hi && lo < o.1).filter_map(|o| names.get(&o.2.sei).cloned()).collect() };
+                let n = (2..).map(|k| format!("{}{k}", f.name)).find(|n| !given.contains(n) && !own.iter().any(|o| o.2.name == *n)).unwrap();
                 self.r.names.borrow_mut().insert(f.sei, n);
             }
             // a block in the body of a loop, whose test is not in it
@@ -486,6 +521,13 @@ impl<'c, 'a> M<'c, 'a> {
         let start = *self.u.entries.get(e as usize).ok_or_else(|| anyhow::anyhow!("no entry point"))?;
         let b = lift::body_of(self.s, Kind::Proc(e));
         self.caught.borrow_mut().clear();
+        self.cx.variants.borrow_mut().clear();
+        super::ir::set_shared(None);
+        // (nothing of what was written before)
+        self.r.results.replace(vec![]);
+        self.r.own_results.replace(lift::result_vars(self.s, b).into_iter().map(|f| f.sei).collect());
+        self.r.catches.replace(HashMap::new());
+        self.r.trouble.borrow_mut().clear();
         let (t, p) = self.body(Kind::Proc(e), start, b, 0, &[])?;
         self.cx.variants.borrow_mut().clear();
         // procedures go in the blocks they are declared in
@@ -589,6 +631,70 @@ impl<'c, 'a> M<'c, 'a> {
         Ok((out, p.entry_lock.is_some()))
     }
 
+    /// What `run` gives for entry `e` and the procedures `all` in it, or what
+    /// it gave before where nothing that it depends on is different.
+    fn once<T: Clone + 'static>(&mut self, e: u32, all: &[u32], run: &mut dyn FnMut(&mut Self) -> Option<T>) -> Option<T> {
+        let u = self.u;
+        let key = {
+            let (ways, left, bare) = (u.ways.borrow(), u.left.borrow(), u.bare.borrow());
+            let own: Vec<_> = all.iter().map(|k| (k, ways.get(k).filter(|w| !w.is_empty()), left.get(k), bare.contains(k))).filter(|k| k.1.is_some() || k.2.is_some() || k.3).collect();
+            format!("{e} {own:?} {} {:?} {:?} {:?} {:?}", self.r.locked.get(), self.cx.ops.borrow(), self.locks, self.gstrings.borrow(), self.r.inner_used.borrow().keys())
+        };
+        let known = u.kept.borrow().procs.get(&key).cloned();
+        if let Some(k) = known {
+            self.s.used.borrow_mut().extend(k.used.iter().cloned());
+            self.s.shares.borrow_mut().extend(k.shares.iter().cloned());
+            self.cx.ops.replace(k.ops.clone());
+            self.failed.extend(k.failed.iter().cloned());
+            self.procs += k.procs;
+            self.texts.extend(k.texts.clone());
+            self.outside.extend(&k.outside);
+            for (i, v) in &k.inside { self.inside.entry(*i).or_default().extend(v); }
+            self.r.names.borrow_mut().extend(k.names.iter().cloned());
+            self.r.inner_used.replace(k.inner_used.clone());
+            self.r.locked_by.borrow_mut().extend(k.locked_by.iter().cloned());
+            self.locks = k.locks.clone();
+            self.r.locked.set(k.locked);
+            self.gstrings.borrow_mut().extend(k.gstrings.iter().copied());
+            self.cx.shapes.borrow_mut().extend(k.shapes.iter().copied());
+            u.places.borrow_mut().extend(k.places.iter().copied());
+            return k.value.downcast_ref::<T>().cloned();
+        }
+        let (used, shares, texts, outside, inside) = (self.s.used.take(), self.s.shares.take(), std::mem::take(&mut self.texts), std::mem::take(&mut self.outside), std::mem::take(&mut self.inside));
+        let (names, shapes) = (self.r.names.borrow().clone(), self.cx.shapes.borrow().clone());
+        let (failed, procs, locked_by, gstrings) = (self.failed.len(), self.procs, self.r.locked_by.borrow().len(), self.gstrings.borrow().len());
+        let value = run(self);
+        let one = One {
+            value: Rc::new(()),
+            used: self.s.used.replace(used), shares: self.s.shares.replace(shares), ops: self.cx.ops.borrow().clone(),
+            failed: self.failed[failed..].to_vec(), procs: self.procs - procs,
+            texts: std::mem::replace(&mut self.texts, texts), outside: std::mem::replace(&mut self.outside, outside), inside: std::mem::replace(&mut self.inside, inside),
+            names: self.r.names.borrow().iter().filter(|(i, n)| names.get(i) != Some(n)).map(|(i, n)| (*i, n.clone())).collect(),
+            inner_used: self.r.inner_used.borrow().clone(), locked_by: self.r.locked_by.borrow()[locked_by..].to_vec(), locks: self.locks.clone(), locked: self.r.locked.get(),
+            gstrings: self.gstrings.borrow()[gstrings..].to_vec(),
+            shapes: self.cx.shapes.borrow().iter().filter(|(i, n)| shapes.get(i) != Some(n)).map(|(i, n)| (*i, *n)).collect(),
+            places: { let p = u.places.borrow(); all.iter().filter_map(|k| Some((*k, *p.get(k)?))).collect() },
+        };
+        self.s.used.borrow_mut().extend(one.used.iter().cloned());
+        self.s.shares.borrow_mut().extend(one.shares.iter().cloned());
+        self.texts.extend(one.texts.clone());
+        self.outside.extend(&one.outside);
+        for (i, v) in &one.inside { self.inside.entry(*i).or_default().extend(v); }
+        if let Some(v) = &value { u.kept.borrow_mut().procs.insert(key, Rc::new(One { value: Rc::new(v.clone()), ..one })); }
+        value
+    }
+    /// The procedures declared in procedure `e`, itself, and in those.
+    fn all_in(&self, e: u32) -> Vec<u32> {
+        let mut v = vec![e];
+        let b = lift::body_of(self.s, Kind::Proc(e));
+        if b == lift::NO_BODY { return v; }
+        for (&k, _) in self.cx.procs.iter() {
+            if k == e || k == 0 { continue; }
+            let mut o = lift::body_of(self.s, Kind::Proc(k));
+            while o != lift::NO_BODY && o != crate::mesac::symtab::ROOT_BTI && o != crate::mesac::symtab::BT_NULL { o = lift::outer(self.s, o); if o == b { v.push(k); break; } }
+        }
+        v
+    }
     fn proc_decl(&mut self, id: SEIndex, e: u32, ind: usize) -> Vec<String> {
         let s = self.s;
         let pad = "  ".repeat(ind);
@@ -683,8 +789,13 @@ impl<'c, 'a> M<'c, 'a> {
         let vars: Vec<Field> = self.cx.globals.iter().filter(|g| ids.contains(&g.sei)).cloned().collect();
         let (mut main, mut inits, mut with) = (vec![], HashMap::new(), HashSet::new());
         self.procs += 1;
-        let mut body = self.main_body(&vars);
-        if matches!(&body, Err(e) if new_values(e)) { self.cx.apart.set(true); body = self.main_body(&vars); self.cx.apart.set(false); }
+        let mut wrong = None;
+        let body = self.once(0, &[0], &mut |m| {
+            let mut body = m.main_body(&vars);
+            if matches!(&body, Err(e) if new_values(e)) { m.cx.apart.set(true); body = m.main_body(&vars); m.cx.apart.set(false); }
+            body.map_err(|e| wrong = Some(e)).ok()
+        });
+        let mut body = body.ok_or_else(|| wrong.unwrap());
         if let (Some(why), Ok(_)) = (self.u.left.borrow().get(&0), &body) { body = Err(anyhow::anyhow!("{why}")); }
         match body {
             Ok((m, i, w)) => { main = m; inits = i; with = w; }
@@ -706,7 +817,8 @@ impl<'c, 'a> M<'c, 'a> {
             let lines = if s.is_type_id(id) {
                 vec![format!("  {name}: {public}TYPE = {}{};", s.type_text(st.id_info(id)), s.type_default_text(id))]
             } else if let Some(&e) = entry.get(&id) {
-                self.proc_decl(id, e, 1)
+                let all = self.all_in(e);
+                self.once(e, &all, &mut |m| Some(m.proc_decl(id, e, 1))).unwrap()
             } else if st.id_constant(id) {
                 self.constant(id, &name, public)
             } else {
@@ -857,6 +969,8 @@ impl<'c, 'a> M<'c, 'a> {
     /// The parameters and results, and the statements.
     fn bare_body(&mut self, e: u32, pc: usize) -> Result<(String, Vec<String>)> {
         self.caught.borrow_mut().clear();
+        self.cx.variants.borrow_mut().clear();
+        super::ir::set_shared(None);
         let (t, p) = self.body(Kind::Proc(e), pc, lift::NO_BODY, 0, &[])?;
         let mut ps: Vec<Proc> = self.caught.borrow().values().cloned().collect();
         ps.push(p.clone());
@@ -900,6 +1014,8 @@ impl<'c, 'a> M<'c, 'a> {
         let Some(&start) = self.u.entries.first() else { return Ok((vec![], HashMap::new(), HashSet::new())) };
         let b = lift::body_of(self.s, Kind::Proc(0));
         self.caught.borrow_mut().clear();
+        self.cx.variants.borrow_mut().clear();
+        super::ir::set_shared(None);
         let (mut t, p) = self.body(Kind::Proc(0), start, b, 0, &[])?;
         self.cx.variants.borrow_mut().clear();
         self.flat(0, &p);

@@ -20,6 +20,7 @@ use std::rc::Rc;
 #[derive(Clone, Debug)]
 pub struct Item { pub name: String, pub default: String, pub ty: Ty, pub words: u32, pub num: bool, pub text: String }
 
+#[derive(Clone)]
 pub struct Inline {
     /// As the module names it: `Space.PageFromLongPointer`.
     pub module: String,
@@ -40,6 +41,7 @@ pub struct Inline {
 
 /// An INLINE procedure that only gives its argument another type, as
 /// `XString.ReaderFromWriter`: a LOOPHOLE that has a name.
+#[derive(Clone)]
 pub struct Cast { pub name: String, pub module: String, pub private: bool, from: (Ty, String), from_ref: Option<(Ty, String)>, to: (Ty, String), to_ref: Option<(Ty, String)> }
 
 impl Cast {

@@ -61,6 +61,20 @@ pub enum Kind {
     Tails,
     /// The same with all that follows.
     Rest,
+    /// A record or an array stored part by part, as one value.
+    Built,
+    /// The same for a new object: `NEW[T ← [a, b]]`.
+    Filled,
+    /// `h.Get[a]` for `Interface.Get[h, a]`, which names Get twice.
+    Dotted,
+    /// `IF c THEN f[a] ELSE f[b]` for `f[IF c THEN a ELSE b]`.
+    Parted,
+    /// The other way round.
+    United,
+    /// Built, also where some of the fields get no value.
+    Loose,
+    /// `v ← SELECT x FROM a => p, ...` for `SELECT x FROM a => v ← p; ...`.
+    Chosen,
     /// `RETURN[(r ← a)]` as `r ← a; RETURN`.
     Stored,
     /// `IF p OR q THEN a ELSE b` as `IF p THEN a ELSE IF q THEN a ELSE b`, and AND likewise.
@@ -72,14 +86,18 @@ pub enum Kind {
 }
 use Kind::*;
 /// The order they are tried in.
-const ALL: [Kind; 26] = [Given, Stored, Length, Made, Temps, Extracts, Limit, Guard, First, Tails, Rest, Apart, Across, Shared, Inside, Before, Statements, Joined, Returns, NoSeq, Said, Selects, Tests, Turned, Swapped, OtherArm];
+const ALL: [Kind; 32] = [Built, Filled, Loose, Chosen, Parted, United, Given, Stored, Length, Made, Temps, Extracts, Limit, Guard, First, Tails, Rest, Apart, Across, Shared, Inside, Before, Statements, Joined, Returns, NoSeq, Said, Selects, Tests, Turned, Swapped, OtherArm];
 /// Places tried one by one.
 const PLACES: u16 = 10;
 
 /// Those that change what is named how often, and may leave the code the same.
-const PLAIN: [Kind; 11] = [Tails, Rest, Apart, Across, Shared, Returns, Guard, Joined, Statements, Temps, Inside];
-/// Procedures with other code that a module may have for that to be tried.
+const PLAIN: [Kind; 16] = [Dotted, Said, Parted, United, Chosen, Tails, Rest, Apart, Across, Shared, Returns, Guard, Joined, Statements, Temps, Inside];
+/// Those of them that are tried in every module.
+const MOST: [Kind; 6] = [Dotted, Said, Parted, United, Tails, Rest];
+/// Procedures with other code that a module may have for all of that to be tried.
 const LEFT: usize = 4;
+/// How often that is tried where a module has more of them.
+const TRIES: usize = 60;
 
 /// The places met in a procedure where a kind of change can be made.
 struct Sites { at: u16, seen: u16 }
@@ -90,16 +108,22 @@ pub fn has(way: &Way, k: Kind) -> bool { way.contains(&(k, 0)) }
 
 /// Change the statements of a procedure in the ways `way` says.  `seen` gets
 /// how many places there were for the last.
-pub fn apply(way: &Way, t: Vec<A>, results: &std::collections::BTreeSet<u32>, seen: &mut u16) -> Vec<A> {
+pub fn apply(way: &Way, t: Vec<A>, results: &std::collections::BTreeSet<u32>, r: &super::render::Ren, seen: &mut u16) -> Vec<A> {
     let mut t = t;
     for &(k, at) in way {
         let mut s = Sites { at, seen: 0 };
         match k {
-            Returns | Said | Limit => continue,
+            Returns | Said | Limit | Dotted => continue,
             Length => length(&mut t, &mut s),
             Extracts => extracts(&mut t, &mut s),
             Tails => tails(&mut t, false, &mut s),
             Stored => stored(&mut t, results, &mut s),
+            Built => built(&mut t, r, false, &mut s),
+            Loose => built(&mut t, r, true, &mut s),
+            Chosen => chosen(&mut t, &mut s),
+            Parted => parted(&mut t, &mut s),
+            United => united(&mut t, &mut s),
+            Filled => filled(&mut t, r, &mut s),
             Rest => tails(&mut t, true, &mut s),
             Apart => split(&mut t, false, &mut s),
             Across => split(&mut t, true, &mut s),
@@ -141,8 +165,101 @@ fn statements(v: &mut Vec<A>, s: &mut Sites) {
                 let arm = |e: &X| vec![if is_error(e) { A::S(*pc, S::Do(e.clone())) } else { A::S(*pc, S::Set(d.clone(), e.clone())) }];
                 *a = A::If(c.clone(), arm(p), arm(q));
             } }
+            else if let (E::Case { on: Some(on), arms, other, .. }, E::Loc { .. } | E::Glo { .. }) = (&**e, &**d) { if s.here() {
+                let arm = |e: &X| vec![if is_error(e) { A::S(*pc, S::Do(e.clone())) } else { A::S(*pc, S::Set(d.clone(), e.clone())) }];
+                *a = A::Select(on.clone(), arms.iter().map(|k| (k.0.clone(), arm(&k.1))).collect(), arm(other));
+            } }
         }
         each_list(a, &mut |v| statements(v, s));
+    }
+}
+
+/// Where the first thing that `v` needs is one of two values: what tells
+/// which, and `v` with either.
+fn either(v: &X) -> Option<(X, X, X)> {
+    if let E::Cond { c, a, b, .. } = &**v { return (!is_error(a) && !is_error(b)).then(|| (c.clone(), a.clone(), b.clone())); }
+    if let E::Call(k) = &**v {
+        let (c, a, b) = either(k.args.first()?)?;
+        let with = |y: X| { let mut k = (**k).clone(); k.args[0] = y; x(E::Call(k.into())) };
+        return Some((c, with(a), with(b)));
+    }
+    let k = match &**v { E::Bin { a, .. } | E::Not(a) | E::Neg(a) | E::Lint(a) | E::Lp(a) | E::Sem(a) => a, _ => return None };
+    let (c, a, b) = either(k)?;
+    let with = |y: X| { let mut first = true; x(v.map(&mut |e| if std::mem::take(&mut first) { y.clone() } else { e.clone() })) };
+    Some((c, with(a), with(b)))
+}
+
+/// `f[IF c THEN a ELSE b]` as `IF c THEN f[a] ELSE f[b]`.
+fn parted(v: &mut Vec<A>, s: &mut Sites) {
+    for a in v.iter_mut() {
+        each_list(a, &mut |v| parted(v, s));
+        let new = match &*a {
+            A::S(pc, S::Do(e)) => either(e).map(|(c, p, q)| A::If(c, vec![A::S(*pc, S::Do(p))], vec![A::S(*pc, S::Do(q))])),
+            A::S(pc, S::Set(d, e)) if matches!(&**d, E::Loc { .. } | E::Glo { .. }) && !matches!(&**e, E::Cond { .. }) => either(e).map(|(c, p, q)| A::If(c, vec![A::S(*pc, S::Set(d.clone(), p))], vec![A::S(*pc, S::Set(d.clone(), q))])),
+            A::Ret(pc, r) if r.len() == 1 && !matches!(&*r[0], E::Cond { .. }) => either(&r[0]).map(|(c, p, q)| A::If(c, vec![A::Ret(*pc, vec![p])], vec![A::Ret(*pc, vec![q])])),
+            _ => None,
+        };
+        if let Some(n) = new.filter(|_| s.here()) { *a = n; }
+    }
+}
+
+/// The other way round, also for the arms of a SELECT.
+fn united(v: &mut Vec<A>, s: &mut Sites) {
+    // the call that a statement is, and what is done with it
+    let call = |b: &[A]| -> Option<(usize, Option<X>, Call)> {
+        let [A::S(pc, k)] = b else { return None };
+        let (d, e) = match k { S::Do(e) => (None, e), S::Set(d, e) => (Some(d.clone()), e), _ => return None };
+        let E::Call(c) = &**e else { return None };
+        c.catch.is_none().then(|| (*pc, d, (**c).clone()))
+    };
+    for a in v.iter_mut() {
+        each_list(a, &mut |v| united(v, s));
+        let arms: Vec<&Vec<A>> = match &*a { A::If(_, p, q) => vec![p, q], A::Select(_, arms, d) => arms.iter().map(|k| &k.1).chain([d]).collect(), _ => continue };
+        // (an arm can be an ERROR)
+        let wrong: Vec<Option<X>> = arms.iter().map(|b| match &b[..] { [A::S(_, S::Do(e))] if is_error(e) => Some(e.clone()), _ => None }).collect();
+        let Some(calls) = arms.iter().zip(&wrong).filter(|k| k.1.is_none()).map(|k| call(k.0)).collect::<Option<Vec<_>>>() else { continue };
+        if calls.len() < 2 { continue; }
+        let (pc, d, one) = &calls[0];
+        if calls.iter().any(|(_, e, k)| e != d || k.to != one.to || k.args.len() != one.args.len()) { continue; }
+        // the argument that isn't the same in all
+        let other: Vec<usize> = (0..one.args.len()).filter(|&i| calls.iter().any(|k| k.2.args[i] != one.args[i])).collect();
+        let [i] = other[..] else { continue };
+        let n = one.args[i].words();
+        if calls.iter().any(|k| k.2.args[i].words() != n) || !s.here() { continue; }
+        let mut told = calls.iter();
+        let mut values: Vec<X> = wrong.iter().map(|w| w.clone().unwrap_or_else(|| told.next().unwrap().2.args[i].clone())).collect();
+        let last = values.pop().unwrap();
+        let value = match &*a {
+            A::If(c, ..) => E::Cond { c: c.clone(), a: values[0].clone(), b: last, n },
+            A::Select(on, arms, _) => E::Case { on: Some(on.clone()), arms: arms.iter().map(|k| k.0.clone()).zip(values).collect(), other: last, n },
+            _ => unreachable!(),
+        };
+        let mut c = one.clone();
+        c.args[i] = x(value);
+        let c = x(E::Call(c.into()));
+        *a = A::S(*pc, match d { Some(d) => S::Set(d.clone(), c), None => S::Do(c) });
+    }
+}
+
+/// `SELECT x FROM a => v ← p; ...` as `v ← SELECT x FROM a => p, ...`.
+fn chosen(v: &mut Vec<A>, s: &mut Sites) {
+    for a in v.iter_mut() {
+        each_list(a, &mut |v| chosen(v, s));
+        let A::Select(on, arms, other) = &*a else { continue };
+        let mut to: Option<(usize, X)> = None;
+        let mut value = |b: &[A]| -> Option<X> {
+            match b {
+                [A::S(pc, S::Set(d, e))] if matches!(&**d, E::Loc { .. } | E::Glo { .. }) => match &to { Some(t) if t.1 != *d => None, Some(_) => Some(e.clone()), None => { to = Some((*pc, d.clone())); Some(e.clone()) } },
+                [A::S(_, S::Do(e))] if is_error(e) => Some(e.clone()),
+                _ => None,
+            }
+        };
+        let k: Option<Vec<(Vec<X>, X)>> = arms.iter().map(|k| Some((k.0.clone(), value(&k.1)?))).collect();
+        let (Some(k), Some(other)) = (k, value(other)) else { continue };
+        let Some((pc, d)) = to else { continue };
+        if !s.here() { continue; }
+        let n = d.words();
+        *a = A::S(pc, S::Set(d, x(E::Case { on: Some(on.clone()), arms: k, other, n })));
     }
 }
 
@@ -154,6 +271,157 @@ fn given(v: &mut Vec<A>, results: &std::collections::BTreeSet<u32>, s: &mut Site
         open &= matches!(a, A::S(_, S::Set(..)));
         !(open && first && s.here())
     });
+}
+
+/// What a store puts where in a variable: the variable, where it is in the
+/// frame, the first bit and how many.
+fn part<'a>(r: &super::render::Ren, a: &'a A) -> Option<(u32, u32, u32, u32, &'a X)> {
+    let A::S(_, S::Set(d, x)) = a else { return None };
+    let (e, bits) = match &**d { E::Bits { e, pos, size } => (e, Some((*pos, *size))), _ => (d, None) };
+    let (v, wd, n) = words_of(r, e)?;
+    let (pos, size) = bits.unwrap_or((0, n * 16));
+    Some((v, wd, pos, size, x))
+}
+/// The variable these words are of, where in the frame, and how many.
+fn words_of(r: &super::render::Ren, e: &X) -> Option<(u32, u32, u32)> {
+    let global = |wd: u32, n: u32| r.cx.globals.iter().find(|g| g.bit / 16 <= wd && wd + n <= (g.bit + g.bits).div_ceil(16)).map(|g| (g.sei, wd, n));
+    match &**e {
+        E::Loc { lvl: 0, wd, n, v } if *v != 0 => Some((*v, *wd, *n)),
+        E::Glo { wd, n } => global(*wd, *n),
+        E::Mem { p, off, n } => match &**p { E::LA { lvl: 0, wd, v } if *v != 0 => Some((*v, *wd + *off, *n)), E::GA { wd, .. } => global(*wd + *off, *n), _ => None },
+        _ => None,
+    }
+}
+/// `b ← a` of the parts of an array where `b` begins an element after `a`:
+/// the variable, where the two are in the frame, and how many words.
+fn copies(r: &super::render::Ren, a: &A) -> Option<(u32, u32, u32, u32)> {
+    let A::S(_, S::Set(d, x)) = a else { return None };
+    let ((v, to, n), (w, from, m)) = (words_of(r, d)?, words_of(r, x)?);
+    (v == w && n == m && from < to && to <= from + n && n % (to - from) == 0).then_some((v, from, to, n))
+}
+
+fn built(v: &mut Vec<A>, r: &super::render::Ren, loose: bool, s: &mut Sites) {
+    let array = |t: u32| { let u = r.s.under(t); (u != 0 && r.s.st.cons_tag(u) == crate::mesac::symtab::tc::ARRAY).then(|| (r.s.st.arr_component_type(u), r.s.st.bits_per_element(r.s.st.arr_component_type(u), r.s.st.arr_packed(u)))) };
+    let mut i = 0;
+    while i < v.len() {
+        each_list(&mut v[i], &mut |v| built(v, r, loose, s));
+        let Some((id, w0, ..)) = part(r, &v[i]) else { i += 1; continue };
+        let first = r.s.first_word(id);
+        let local = matches!(&v[i], A::S(_, S::Set(d, _)) if !d.any(&mut |e| matches!(e, E::Glo { .. } | E::GA { .. })));
+        if w0 < first { i += 1; continue; }
+        let named = |x: &X| x.any(&mut |e| match e { E::Loc { v, .. } | E::LA { v, .. } => *v == id, E::Glo { wd, .. } | E::GA { wd, .. } if !local => words_of(r, &x_glo(*wd)).is_some_and(|k| k.0 == id), _ => false });
+        // what the first statements store: each more than one before
+        let mut runs: Vec<(usize, Vec<(u32, u32, X)>)> = vec![];
+        let mut st: Vec<(u32, u32, X)> = vec![];
+        for (n, a) in v[i..].iter().enumerate() {
+            if let Some((k, from, to, m)) = copies(r, a) {
+                // an element repeated
+                if k != id || from < first { break; }
+                let (lo, hi) = ((from - first) * 16, (to - first) * 16);
+                let mut e: Vec<(u32, u32, X)> = vec![];
+                let mut rest = vec![];
+                for p in &st {
+                    if p.0 >= lo && p.0 + p.1 <= hi { e.push((p.0 - lo, p.1, p.2.clone())); continue; }
+                    if p.0 + p.1 <= lo || p.0 >= hi { rest.push(p.clone()); continue; }
+                    if p.0 % 16 != 0 || p.1 % 16 != 0 { rest.clear(); break; }
+                    // one store has some of it
+                    let (a, b) = (p.0.max(lo), (p.0 + p.1).min(hi));
+                    for (a, b) in [(p.0, a), (a, b), (b, p.0 + p.1)] {
+                        if a >= b { continue; }
+                        let k = x(sub_e(p.2.clone(), (a - p.0) / 16, (b - a) / 16));
+                        if a >= lo && b <= hi { e.push((a - lo, b - a, k)); } else { rest.push((a, b - a, k)); }
+                    }
+                }
+                e.sort_by_key(|p| p.0);
+                let (step, times) = (to - from, m / (to - from) + 1);
+                let fill = match &e[..] {
+                    [] => break,
+                    [(0, n, k)] if *n == 16 && step == 1 => E::All(k.clone(), times),
+                    [(0, n, k)] if *n == step * 16 => E::Fill(k.clone(), times),
+                    _ => E::Fill(x(E::Row { t: 0, st: e, n: step }), times),
+                };
+                rest.push((lo, step * times * 16, x(fill)));
+                st = rest;
+            } else {
+                let Some((k, wd, pos, size, x)) = part(r, a) else { break };
+                if k != id || wd < first || named(x) { break; }
+                let at = (wd - first) * 16 + pos;
+                if st.iter().any(|p| p.0 < at + size && at < p.0 + p.1) { break; }
+                st.push((at, size, x.clone()));
+            }
+            if n > 0 { runs.push((n + 1, st.clone())); }
+        }
+        let mut done = None;
+        'len: for (n, st) in runs.iter().rev().take(24) {
+            let (lo, hi) = (st.iter().map(|p| p.0).min().unwrap(), st.iter().map(|p| p.0 + p.1).max().unwrap());
+            // of all of it, or of the smallest part that has them
+            let (mut t, mut base) = (r.s.st.id_type(id), 0);
+            for _ in 0..6 {
+                let mut q: Vec<(u32, u32, X)> = st.iter().map(|p| (p.0 - base, p.1, p.2.clone())).collect();
+                q.sort_by_key(|p| p.0);
+                if base % 16 == 0 && r.fits_value(t, &q, loose) { done = Some((*n, t, base / 16, q)); break 'len; }
+                if let Some((c, bits)) = array(t) {
+                    let k = (lo - base) / bits.max(1) * bits;
+                    if bits == 0 || hi > base + k + bits { break; }
+                    base += k;
+                    t = c;
+                    continue;
+                }
+                if r.s.tag(t) != crate::mesac::symtab::tc::RECORD { break; }
+                let Some(f) = r.s.fields(t).into_iter().find(|f| base + f.bit <= lo && hi <= base + f.bit + f.bits) else { break };
+                base += f.bit;
+                t = f.ty;
+            }
+        }
+        if let Some((n, t, off, q)) = done { if s.here() {
+            let size = r.s.words(t);
+            let A::S(pc, _) = &v[i + n - 1] else { unreachable!() };
+            let pc = *pc;
+            let whole = off == 0 && t == r.s.st.id_type(id);
+            let d = match (local, whole) {
+                (true, true) => E::Loc { lvl: 0, wd: first, n: size, v: id },
+                (true, false) => E::Mem { p: x(E::LA { lvl: 0, wd: first, v: id }), off, n: size },
+                _ => E::Glo { wd: first + off, n: size },
+            };
+            let k = match &q[..] { [(0, n, k)] if *n == size * 16 => k.clone(), _ => x(E::Row { t, st: q, n: size }) };
+            v[i] = A::S(pc, S::Set(x(d), k));
+            v.drain(i + 1..i + n);
+        } }
+        i += 1;
+    }
+}
+fn x_glo(wd: u32) -> X { x(E::Glo { wd, n: 1 }) }
+
+fn filled(v: &mut Vec<A>, r: &super::render::Ren, s: &mut Sites) {
+    let mut i = 0;
+    while i < v.len() {
+        each_list(&mut v[i], &mut |v| filled(v, r, s));
+        let new = match &v[i] {
+            A::S(pc, S::Set(p, e)) => match &**e {
+                E::Call(c) if c.to == Callee::Sys(super::place::SYS_NEW) && c.args.len() == 2 => {
+                    let mut sets = vec![];
+                    for a in &v[i + 1..] {
+                        let A::S(_, S::Set(d, k)) = a else { break };
+                        let (m, bits) = match &**d { E::Bits { e, pos, size } => (e, Some((*pos, *size))), _ => (d, None) };
+                        let E::Mem { p: q, off, n } = &**m else { break };
+                        if q != p || k.any(&mut |e| *e == **p) { break; }
+                        let m = x(E::Mem { p: x(E::MsgPtr), off: *off, n: *n });
+                        sets.push(x(E::Set(match bits { Some((pos, size)) => x(E::Bits { e: m, pos, size }), None => m }, k.clone())));
+                    }
+                    let t = r.s.referent(r.cx.ty(p)).map_or(0, |r| r.0);
+                    (t != 0).then(|| (1..=sets.len()).rev().take(24).find(|&n| r.fits_new(t, &sets[..n]))).flatten().map(|n| {
+                        let mut c = (**c).clone();
+                        c.args.extend(sets[..n].iter().cloned());
+                        (n, A::S(*pc, S::Set(p.clone(), x(E::Call(c.into())))))
+                    })
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((n, a)) = new.filter(|_| s.here()) { v[i] = a; v.drain(i + 1..i + 1 + n); }
+        i += 1;
+    }
 }
 
 /// A result set in a RETURN, before it.
@@ -429,6 +697,15 @@ fn no_seq(v: &mut Vec<A>, s: &mut Sites) {
     }
 }
 
+/// The call `f` with its first argument's first operand `d` set to `e` on the way.
+fn first_arg(f: &X, d: &X, e: &X) -> Option<X> {
+    let E::Call(c) = &**f else { return None };
+    let mut c = (**c).clone();
+    c.args[..].first()?;
+    c.args[0] = super::opt::set_first(&c.args[0], d, e)?;
+    Some(x(E::Call(c.into())))
+}
+
 /// `v ← a; IF v = b` as `IF (v ← a) = b`.
 fn inside(v: &mut Vec<A>, s: &mut Sites) {
     let mut i = 0;
@@ -440,7 +717,10 @@ fn inside(v: &mut Vec<A>, s: &mut Sites) {
                     let new = match &v[i + 1] {
                         A::If(c, a, b) => super::opt::set_first(c, d, e).map(|c| A::If(c, a.clone(), b.clone())),
                         A::Select(c, arms, o) => super::opt::set_first(c, d, e).map(|c| A::Select(c, arms.clone(), o.clone())),
-                        A::S(pc, S::Set(q, x)) if matches!(&**q, E::Loc { .. } | E::Glo { .. }) => super::opt::set_first(x, d, e).map(|x| A::S(*pc, S::Set(q.clone(), x))),
+                        A::S(pc, S::Set(q, x)) if matches!(&**q, E::Loc { .. } | E::Glo { .. }) => super::opt::set_first(x, d, e).or_else(|| first_arg(x, d, e)).map(|x| A::S(*pc, S::Set(q.clone(), x))),
+                        // `(p ← f[]).a ← x`
+                        A::S(pc, S::Set(q, k)) if matches!(&**q, E::Mem { p, .. } if p == d) && !k.any(&mut |k| k == &**d) => { let E::Mem { off, n, .. } = &**q else { unreachable!() }; Some(A::S(*pc, S::Set(x(E::Mem { p: x(E::Set(d.clone(), e.clone())), off: *off, n: *n }), k.clone()))) }
+                        A::S(pc, S::Do(f)) if matches!(&**f, E::Call(_)) => first_arg(f, d, e).map(|f| A::S(*pc, S::Do(f))),
                         A::Ret(pc, r) if r.len() == 1 => super::opt::set_first(&r[0], d, e).map(|x| A::Ret(*pc, vec![x])),
                         _ => None,
                     };
@@ -625,7 +905,9 @@ pub fn module(u: &Unit, original: &[u8], compile: &dyn Fn(Vec<u8>) -> Result<Vec
         // how many places each procedure has for it
         let mut places: HashMap<u32, u16> = HashMap::new();
         for at in 0..=PLACES {
-            let todo: Vec<u32> = now.iter().filter(|k| *k.1 > 0 && *k.1 < usize::MAX && (at == 0 || places.get(k.0).is_some_and(|&n| n > 1 && n >= at)) && !ways.get(k.0).is_some_and(|w| w.contains(&(kind, 0)))).map(|k| *k.0).collect();
+            // (one value is better to read than its parts)
+            let better = at == 0 && matches!(kind, Built | Filled);
+            let todo: Vec<u32> = now.iter().filter(|k| (*k.1 > 0 || better) && *k.1 < usize::MAX && (at == 0 || places.get(k.0).is_some_and(|&n| n > 1 && n >= at)) && !ways.get(k.0).is_some_and(|w| w.contains(&(kind, 0)))).map(|k| *k.0).collect();
             if todo.is_empty() { break; }
             // those that no longer compile are looked for by halves
             let mut parts = vec![(todo, 0)];
@@ -639,7 +921,7 @@ pub fn module(u: &Unit, original: &[u8], compile: &dyn Fn(Vec<u8>) -> Result<Vec
                     if part.len() > 1 && depth < 3 { let (a, b) = part.split_at(part.len() / 2); parts.push((a.to_vec(), depth + 1)); parts.push((b.to_vec(), depth + 1)); }
                     continue;
                 };
-                let good: Vec<u32> = part.iter().copied().filter(|e| new.get(e).copied().unwrap_or(usize::MAX) < now[e]).collect();
+                let good: Vec<u32> = part.iter().copied().filter(|e| { let n = new.get(e).copied().unwrap_or(usize::MAX); n < now[e] || better && n == now[e] && places.get(e).is_some_and(|&n| n > 0) }).collect();
                 if good.is_empty() { continue; }
                 if std::env::var_os("DECOMP_WAYS").is_some() { for e in &good { eprintln!("WAY {} {e} {kind:?} {at} {} {}", u.name, now[e], new[e]); } }
                 let was = ways.clone();
@@ -653,28 +935,48 @@ pub fn module(u: &Unit, original: &[u8], compile: &dyn Fn(Vec<u8>) -> Result<Vec
     // how often each link and global is named says where it is: the arms of
     // an IF share the same code whether they say it once or twice
     let look = |o: &Output| compile(source_bytes(&o.text)).ok().and_then(|b| side(&b)).map(|s| (misplaced(&theirs, &s), far(&theirs, &s)));
-    if now.values().filter(|d| **d > 0).count() <= LEFT { if let Some((mut off, _)) = look(&best) {
-        'all: for kind in PLAIN {
-            if off == 0 { break; }
+    let few = now.values().filter(|d| **d > 0).count() <= LEFT;
+    let tries = std::cell::Cell::new(if few { usize::MAX } else { TRIES });
+    { if let Some((mut off, _)) = look(&best) {
+        let fine = |o: Output, trial: HashMap<u32, Way>, off: &mut usize, best: &mut Output, ways: &mut HashMap<u32, Way>, now: &mut BTreeMap<u32, usize>, what: String| -> bool {
+            if o.text == best.text { return false; }
+            tries.set(tries.get().saturating_sub(1));
+            let Some((m, d)) = look(&o) else { return false };
+            if m >= *off || now.iter().any(|(e, was)| *was < usize::MAX && d.get(e).is_none_or(|d| d > was)) { return false; }
+            if std::env::var_os("DECOMP_WAYS").is_some() { eprintln!("PLACED {} {what} {off} {m}", u.name); }
+            (*off, *best, *ways) = (m, o, trial);
+            for (e, d) in d { if now.get(&e).is_some_and(|n| *n < usize::MAX) { now.insert(e, d); } }
+            true
+        };
+        for kind in if few { &PLAIN[..] } else { &MOST[..] }.iter().copied() {
+            if off == 0 || tries.get() == 0 { break; }
             let mut trial = ways.clone();
             for e in now.keys() { trial.entry(*e).or_default().push((kind, 0)); }
-            with(&trial);
-            let places: Vec<(u32, u16)> = now.iter().filter(|k| *k.1 == 0).map(|k| (*k.0, count(k.0))).filter(|k| k.1 > 0).collect();
+            let o = with(&trial);
+            let places: Vec<(u32, u16)> = now.iter().filter(|k| *k.1 == 0 || kind == Dotted).map(|k| (*k.0, count(k.0))).filter(|k| k.1 > 0).collect();
+            // in all of them if they are many, or else in one after the other
+            if places.len() > 8 && fine(o, trial, &mut off, &mut best, &mut ways, &mut now, format!("all {kind:?}")) { continue; }
             for (e, n) in places {
                 for at in 0..=n.min(PLACES) {
-                    if at == 1 && n == 1 { break; }
+                    if at == 1 && n == 1 || off == 0 || tries.get() == 0 { break; }
                     let mut trial = ways.clone();
                     trial.entry(e).or_default().push((kind, at));
                     let o = with(&trial);
-                    if o.text == best.text { continue; }
-                    let Some((m, d)) = look(&o) else { continue };
-                    if m >= off || now.iter().any(|(e, was)| *was < usize::MAX && d.get(e).is_none_or(|d| d > was)) { continue; }
-                    if std::env::var_os("DECOMP_WAYS").is_some() { eprintln!("PLACED {} {e} {kind:?} {at} {off} {m}", u.name); }
-                    (off, best, ways) = (m, o, trial);
-                    for (e, d) in d { if now.get(&e).is_some_and(|n| *n < usize::MAX) { now.insert(e, d); } }
-                    if off == 0 { break 'all; }
-                    if at == 0 { break; }
+                    if fine(o, trial, &mut off, &mut best, &mut ways, &mut now, format!("{e} {kind:?} {at}")) && at == 0 { break; }
                 }
+            }
+        }
+        // some of what was done before may not be needed
+        let mut tries = TRIES;
+        for e in ways.keys().copied().collect::<Vec<_>>() {
+            let mut i = ways[&e].len();
+            while i > 0 && off > 0 && tries > 0 {
+                i -= 1;
+                tries -= 1;
+                let mut trial = ways.clone();
+                let (kind, _) = trial.get_mut(&e).unwrap().remove(i);
+                let o = with(&trial);
+                fine(o, trial, &mut off, &mut best, &mut ways, &mut now, format!("{e} without {kind:?}"));
             }
         }
     } }

@@ -54,7 +54,7 @@ pub struct Ren<'c, 'a> {
     /// How deep the statement being written is.
     ind: Cell<usize>,
     /// How many INLINE procedures with a lock there are.
-    locked: Cell<usize>,
+    pub locked: Cell<usize>,
     pub scopes: RefCell<Vec<Vec<Field>>>,
     /// The procedures declared in a scope: how far they are indented, and their text.
     pub scope_procs: RefCell<HashMap<usize, Vec<(usize, Vec<String>)>>>,
@@ -249,6 +249,11 @@ impl<'c, 'a> Ren<'c, 'a> {
             }
             E::Row { t, st, .. } if st.is_empty() => v("NULL", PRIM, *t),
             E::Row { t, st, .. } => match self.fields_value(*t, st, 0).or_else(|| self.split_constants(*t, st.clone()).and_then(|st| self.fields_value(*t, &st, 0))) { Some(r) => v(r, PRIM, *t), None => { self.bad("a record's fields"); v("[]", PRIM, *t) } },
+            E::Fill(a, n) => {
+                let u = s.under(want);
+                if u == 0 || s.st.cons_tag(u) != tc::ARRAY || s.st.cardinality(s.st.arr_index_type(u)) != *n || s.st.bits_per_element(s.st.arr_component_type(u), s.st.arr_packed(u)) != a.words() * 16 { self.bad("a value repeated"); return v("NULL", PRIM, 0); }
+                v(format!("ALL[{}]", self.given(a, s.st.arr_component_type(u))), PRIM, want)
+            }
             E::All(a, n) => {
                 if let E::K(k) = &**a { if want != 0 && s.words(want) == *n { if let Some(t) = self.const_words(want, &vec![*k; *n as usize]) { return fit(t, PRIM, want); } } }
                 let u = s.under(want);
@@ -450,7 +455,7 @@ impl<'c, 'a> Ren<'c, 'a> {
     /// A constant by its name in the interface that `t` is from.
     fn named(&self, t: Ty, w: &[u16]) -> Option<String> {
         let s = self.s;
-        if w.len() as u32 != s.words(t) || w.len() == 1 || w.len() == 2 && s.const2_text(t, w[0], w[1]) == "NIL" || s.is_num(t) { return None; }
+        if w.len() as u32 != s.words(t) || w.len() == 1 && !s.const_text(t, w[0]).starts_with("LOOPHOLE[") || w.len() == 2 && s.const2_text(t, w[0], w[1]) == "NIL" || s.is_num(t) { return None; }
         let n = s.named_const(t, w)?;
         s.used.borrow_mut().insert(n.split('.').next().unwrap_or_default().to_string());
         Some(n)
@@ -1442,6 +1447,19 @@ impl<'c, 'a> Ren<'c, 'a> {
         if self.left_out(t, &st) { return None; }
         self.fields_value(t, &st, 0).or_else(|| self.split_constants(t, st).and_then(|st| self.fields_value(t, &st, 0)))
     }
+    /// Whether these values, stored one by one, can be said as one of type `t`.
+    pub fn fits_value(&self, t: Ty, st: &[(u32, u32, X)], loose: bool) -> bool {
+        if self.left_out(t, st) || self.all_defaults(t, st) { return false; }
+        let was = self.trouble.take();
+        let r = self.fields_value(t, st, 0).or_else(|| self.split_constants(t, st.to_vec()).and_then(|st| self.fields_value(t, &st, 0)));
+        self.trouble.replace(was).is_empty() && r.is_some_and(|r| loose || !r.contains(": NULL"))
+    }
+    /// The same for what a new object of type `t` gets.
+    pub fn fits_new(&self, t: Ty, sets: &[X]) -> bool {
+        let was = self.trouble.take();
+        let r = self.new_value(t, sets);
+        self.trouble.replace(was).is_empty() && r.is_some()
+    }
     /// Whether a field that must have a value has none among these.
     pub fn left_out(&self, t: Ty, st: &[(u32, u32, X)]) -> bool {
         self.s.tag(t) == tc::RECORD && self.s.fields(t).iter().any(|f| self.s.tag(f.ty) != tc::UNION && self.must(f) && !st.iter().any(|x| x.0 < f.bit + f.bits && f.bit < x.0 + x.1))
@@ -1571,8 +1589,10 @@ impl<'c, 'a> Ren<'c, 'a> {
                 if let Some(w) = st.iter().find(|x| x.0 <= lo && hi <= x.0 + x.1) { return Some(Rc::new(sub_e(w.2.clone(), lo / 16 - w.0 / 16, n))); }
                 // an element that is a record or an array of its own
                 let part: Vec<(u32, u32, X)> = st.iter().filter(|x| x.0 >= lo && x.0 + x.1 <= hi).map(|x| (x.0 - lo, x.1, x.2.clone())).collect();
-                if part.iter().map(|x| x.1).sum::<u32>() != hi - lo { return None; }
-                Some(Rc::new(E::Row { t: s.st.arr_component_type(u), st: part, n }))
+                let c = s.st.arr_component_type(u);
+                // (a record can have fields without a value, and a variant shorter than others)
+                if part.iter().map(|x| x.1).sum::<u32>() != hi - lo && (part.is_empty() || s.tag(c) != tc::RECORD || !self.fits_value(c, &part, true)) { return None; }
+                Some(Rc::new(E::Row { t: c, st: part, n }))
             });
         }
         // `s^ ← [length: 0, maxlength: n, text:]`
@@ -1857,8 +1877,33 @@ impl<'c, 'a> Ren<'c, 'a> {
                     }
                     _ => unreachable!(),
                 };
-                v(format!("{f}{}", close(self.args(t, &c.args))), PRIM, ty)
+                let args = self.args(t, &c.args);
+                // `h.Get[a]`, where what `h` is comes from the interface of `Get`
+                if let (Callee::Link(_), Some((m, name))) = (to, f.split_once('.')) {
+                    if !name.contains(|c: char| !c.is_ascii_alphanumeric()) && c.args.first().is_some_and(|a| self.cluster(self.cx.ty(a)).is_some_and(|k| k == m)) && self.cx.asks(super::ways::Kind::Dotted, &x(E::Call(c.clone().into()))) {
+                        let (first, rest) = first_item(&args);
+                        let first = first.split_once(": ").filter(|k| k.0.chars().all(|c| c.is_ascii_alphanumeric())).map_or(first, |k| k.1);
+                        if !first.is_empty() && !first.starts_with('@') {
+                            let plain = first.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '^'));
+                            return v(format!("{}.{name}{}", if plain { first.to_string() } else { format!("({first})") }, close(rest.to_string())), PRIM, ty);
+                        }
+                    }
+                }
+                v(format!("{f}{}", close(args)), PRIM, ty)
             }
+        }
+    }
+    /// The interface whose procedures can be called as `x.P[]` for an `x` of
+    /// type `t`: that of its record, or of what it points to.
+    fn cluster(&self, mut t: Ty) -> Option<String> {
+        let s = self.s;
+        while let Some((r, _)) = s.referent(t) { t = r; }
+        let u = s.under(t);
+        if u == 0 { return None; }
+        match s.st.cons_tag(u) {
+            tc::RECORD if !s.st.rec_argument(u) => s.frame_module(s.st.rec_field_ctx(u)),
+            tc::OPAQUE => s.frame_module(s.st.id_ctx(s.st.opq_id(u))),
+            _ => None,
         }
     }
 
@@ -2304,7 +2349,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             }
             let whole = if let E::Mem { p, off: 0, n } = &**d { if let E::LA { lvl: 0, wd, v } = &**p { x_loc(*wd, *n, *v) } else { None } } else { None };
             let d = whole.as_ref().unwrap_or(d);
-            if let Some(v) = var_of(d) { if let Some(i) = fs.iter().position(|f| f.sei == v) { if i + 1 >= next && self.by_type(d, x) { init.entry(v).or_default(); next = i + 1; k += 1; continue; } } }
+            if let Some(v) = var_of(d) { if let Some(i) = fs.iter().position(|f| f.sei == v) { if i + 1 >= next && self.by_type(d, x) && !(whole.is_none() && self.implied(fs[i].ty, x).is_some() && self.cx.asks(super::ways::Kind::Said, d)) { init.entry(v).or_default(); next = i + 1; k += 1; continue; } } }
             let id = match &**d { E::Loc { lvl: 0, v, .. } if *v != 0 => *v, E::Glo { .. } => match self.cx.place(d, 0) { Some(Place { root: Root::Var(id), sel, .. }) if sel.is_empty() => id, _ => break }, _ => break };
             let Some(i) = fs.iter().position(|f| f.sei == id) else { break };
             if i < next || d.words() != s.words(fs[i].ty) { break; }
@@ -3051,4 +3096,22 @@ fn longer(e: &X) -> X {
         _ if e.words() == 2 => e.clone(),
         _ => x(E::Lp(e.clone())),
     }
+}
+
+/// The first of these arguments, and the rest.
+fn first_item(a: &str) -> (&str, &str) {
+    let (mut depth, mut quoted, mut after) = (0, false, false);
+    for (i, c) in a.char_indices() {
+        if std::mem::take(&mut after) { continue; }
+        match c {
+            '"' => quoted = !quoted,
+            _ if quoted => {}
+            '\'' => after = true,
+            '[' | '(' | '{' => depth += 1,
+            ']' | ')' | '}' => depth -= 1,
+            ',' if depth == 0 => return (&a[..i], a[i + 1..].trim_start()),
+            _ => {}
+        }
+    }
+    (a, "")
 }

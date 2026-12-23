@@ -24,7 +24,6 @@ pub struct Row {
 /// when a value that is an IF is in one piece.)
 pub fn run(cx: &Cx, p: &mut Proc, first: bool) {
     let Some(s) = cx.sym else { return };
-    if cx.rows.borrow().is_empty() { return; }
     // how often each temporary is read
     let mut reads: HashMap<u32, usize> = HashMap::new();
     for b in &p.b {
@@ -57,7 +56,6 @@ pub fn run(cx: &Cx, p: &mut Proc, first: bool) {
 /// Stores through the same pointer that the ends of several ways share, a
 /// record's last fields: back into each of the ways.
 pub fn joins(cx: &Cx, p: &mut Proc) {
-    if cx.rows.borrow().is_empty() { return; }
     for j in 1..p.b.len() {
         let pr = super::opt::preds(&p.b)[j].clone();
         if pr.len() < 2 || pr.len() > 8 || pr.contains(&j) || p.b.iter().any(|b| b.x.contains(&j)) { continue; }

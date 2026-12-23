@@ -153,7 +153,7 @@ impl<'a> Cx<'a> {
     pub fn ty(&self, e: &E) -> Ty {
         let Some(s) = self.s() else { return 0 };
         match e {
-            E::K(_) | E::KK(_) | E::Cat(_) | E::All(..) | E::CodeAddr(_) | E::Code { .. } | E::MsgPtr => 0,
+            E::K(_) | E::KK(_) | E::Cat(_) | E::All(..) | E::Fill(..) | E::CodeAddr(_) | E::Code { .. } | E::MsgPtr => 0,
             E::Loc { .. } | E::Glo { .. } | E::Mem { .. } | E::Bits { .. } | E::Byte { .. } => self.place(e, 0).map_or(0, |p| p.ty),
             E::Lp(a) if matches!(&**a, E::Str { .. } | E::Room(_)) => s.long_string,
             E::LA { .. } | E::GA { .. } | E::Lp(_) => 0,

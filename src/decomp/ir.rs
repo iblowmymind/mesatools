@@ -46,6 +46,8 @@ pub enum E {
     Room(u32),
     /// `ALL[x]`: a word `n` times.
     All(X, u32),
+    /// The same of a value of several words.
+    Fill(X, u32),
     /// A field of a word: `pos` is the bit it starts at.
     Bits { e: X, pos: u32, size: u32 },
     /// Byte `i` + `off` from `p`.
@@ -170,6 +172,7 @@ impl E {
     pub fn words(&self) -> u32 {
         match self {
             E::All(_, n) => *n,
+            E::Fill(a, n) => a.words() * n,
             E::K(_) | E::Bits { .. } | E::Byte { .. } | E::LA { .. } | E::Sem(_) | E::Not(_) | E::AndIf(..) | E::OrIf(..) | E::MsgPtr => 1,
             E::CodeAddr(_) | E::Str { .. } | E::Room(_) => 1,
             E::KK(_) | E::Lp(_) | E::Lint(_) | E::Link(_) | E::PDesc(_) | E::SDesc(_) | E::MulL(..) => 2,
@@ -193,7 +196,7 @@ impl E {
             E::Code { i: Some(i), .. } => vec![i],
             E::Bits { e, .. } | E::Sub { e, .. } => vec![e],
             E::Byte { p, i, .. } => vec![p, i],
-            E::Lp(a) | E::Lint(a) | E::Neg(a) | E::Not(a) | E::Sem(a) | E::All(a, _) => vec![a],
+            E::Lp(a) | E::Lint(a) | E::Neg(a) | E::Not(a) | E::Sem(a) | E::All(a, _) | E::Fill(a, _) => vec![a],
             E::Bin { a, b, .. } | E::MulL(a, b) | E::LDiv { a, b, .. } | E::AndIf(a, b) | E::OrIf(a, b) => vec![a, b],
             E::Cat(v) => v.iter().collect(),
             E::Row { st, .. } => st.iter().map(|f| &f.2).collect(),
@@ -220,6 +223,7 @@ impl E {
             E::Not(a) => E::Not(f(a)),
             E::Sem(a) => E::Sem(f(a)),
             E::All(a, n) => E::All(f(a), *n),
+            E::Fill(a, n) => E::Fill(f(a), *n),
             E::Bin { op, num, w, a, b } => { let a = f(a); E::Bin { op: *op, num: *num, w: *w, a, b: f(b) } }
             E::MulL(a, b) => { let a = f(a); E::MulL(a, f(b)) }
             E::LDiv { rem, a, b } => { let a = f(a); E::LDiv { rem: *rem, a, b: f(b) } }
@@ -294,6 +298,7 @@ pub fn sub_e(e: X, off: u32, n: u32) -> E {
     if off == 0 && n == e.words() { return (*e).clone(); }
     match &*e {
         E::MulL(a, b) if off == 0 && n == 1 => E::Bin { op: Op::Mul, num: Num::Any, w: 1, a: a.clone(), b: b.clone() },
+        E::Fill(a, _) if n == a.words() && off % n == 0 => (**a).clone(),
         E::All(a, _) => if n == 1 { (**a).clone() } else { E::All(a.clone(), n) },
         E::KK(v) if n == 1 => E::K(if off == 0 { *v as u16 } else { (*v >> 16) as u16 }),
         E::Loc { lvl, wd, v, .. } => E::Loc { lvl: *lvl, wd: wd + off, n, v: *v },
