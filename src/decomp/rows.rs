@@ -3,7 +3,7 @@
 
 use super::ir::*;
 use super::lift::Proc;
-use super::place::Cx;
+use super::place::{Cx, SYS_NEW};
 use super::render::Ren;
 use crate::mesac::symtab::tc;
 
@@ -303,6 +303,62 @@ pub fn values(cx: &Cx, p: &mut Proc) {
             b.s.retain(|(_, s)| !matches!(s, S::Set(d, v) if matches!(&**v, E::Tmp { id: j, .. } if *j == id) && is(d)));
             for (_, s) in b.s.iter_mut() { *s = s.map(&mut |e| part(e, &is, &t)); }
             b.t = b.t.map(&mut |e| part(e, &is, &t));
+        }
+    }
+}
+
+/// New objects whose first values make no constructor: the values stored one
+/// by one after it is made.
+pub fn news(cx: &Cx, p: &mut Proc) {
+    let Some(s) = cx.sym.filter(|_| cx.apart.get()) else { return };
+    // whether this NEW can't be written, where a `t` is wanted
+    let hard = |c: &Call, t: u32| {
+        if c.to != Callee::Sys(SYS_NEW) || c.args.len() < 3 { return false; }
+        let r = Ren::new(cx, s);
+        r.val(&E::Call(c.clone().into()), t);
+        let bad = r.trouble.borrow().iter().any(|t| t.starts_with("a new object") || t.starts_with("a sequence's first"));
+        bad
+    };
+    fn find(e: &X, t: u32, hard: &dyn Fn(&Call, u32) -> bool) -> Option<X> {
+        if let E::Call(c) = &**e { if hard(c, t) { return Some(e.clone()); } }
+        e.kids().iter().find_map(|k| find(k, 0, hard))
+    }
+    fn put(e: &X, was: &X, now: &X) -> X { if e == was { return now.clone(); } x(e.map(&mut |k| put(k, was, now))) }
+    for b in p.b.iter_mut() {
+        let mut i = 0;
+        while i <= b.s.len() {
+            let found = match b.s.get(i) {
+                Some((_, S::Set(d, v))) => find(v, cx.ty(d), &hard).or_else(|| d.kids().iter().find_map(|k| find(k, 0, &hard))),
+                Some((_, s)) => s.exprs().iter().find_map(|e| find(e, 0, &hard)),
+                None => b.t.exprs().iter().find_map(|e| find(e, 0, &hard)),
+            };
+            let Some(was) = found else { i += 1; continue };
+            let E::Call(c) = &*was else { unreachable!() };
+            let plain = x(E::Call(Call { args: c.args[..2].to_vec(), ..(**c).clone() }.into()));
+            let pc = b.s.get(i).or(b.s.last()).map_or(b.pc, |s| s.0);
+            // the variable it goes to, unless the values are of what it was
+            let own = match b.s.get(i) { Some((_, S::Set(d, v))) if *v == was && matches!(&**d, E::Loc { .. } | E::Glo { .. } | E::Tmp { .. }) && !c.args[2..].iter().any(|a| a.any(&mut |e| *e == **d)) => Some(d.clone()), _ => None };
+            let q = own.clone().unwrap_or_else(|| cx.new_tmp(plain.words(), match b.s.get(i) { Some((_, S::Set(d, v))) if *v == was => cx.ty(d), _ => 0 }));
+            let mut new = vec![(pc, S::Set(q.clone(), plain))];
+            fn at(e: &X, q: &X) -> X { if matches!(&**e, E::MsgPtr) { return q.clone(); } x(e.map(&mut |k| at(k, q))) }
+            // (NEW stores the length of a sequence)
+            let tag = s.referent(cx.ty(&q)).filter(|r| s.tag(r.0) == tc::RECORD).and_then(|(r, _)| s.fields(r).last().filter(|f| s.tag(f.ty) == tc::SEQUENCE).map(|f| s.under(f.ty))).filter(|&q| s.st.seq_controlled(q))
+                .map(|q| crate::mesac::symops::BitAddress::from_unspec(s.st.id_value(s.st.seq_tag_sei(q))).wd);
+            for a in &c.args[2..] {
+                let E::Set(d, v) = &**a else { continue };
+                match (&**d, &**v) {
+                    (E::Mem { off, n: 1, .. }, _) if tag == Some(*off) => {}
+                    (E::Mem { p, off, .. }, E::Row { t: 0 | NO_TYPE, st, .. }) => for (bit, size, v) in st {
+                        let m = |n| x(E::Mem { p: at(p, &q), off: off + bit / 16, n });
+                        new.push((pc, S::Set(if size % 16 == 0 { m(size / 16) } else { x(E::Bits { e: m(1), pos: bit % 16, size: *size }) }, v.clone())));
+                    },
+                    _ => new.push((pc, S::Set(at(d, &q), v.clone()))),
+                }
+            }
+            if own.is_some() { b.s.splice(i..i + 1, new); continue; }
+            if let Some((_, s)) = b.s.get_mut(i) { *s = if let S::Set(d, v) = &*s { S::Set(x(d.map(&mut |e| put(e, &was, &q))), put(v, &was, &q)) } else { s.map(&mut |e| put(e, &was, &q)) }; }
+            else { b.t = b.t.map(&mut |e| put(e, &was, &q)); }
+            b.s.splice(i..i, new);
         }
     }
 }

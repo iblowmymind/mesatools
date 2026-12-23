@@ -1480,7 +1480,9 @@ impl<'c, 'a> Ren<'c, 'a> {
                             if n == 2 && matches!(&*l, E::K(0)) { return v(format!("{z}.NEW[StringBody[{}]{}]", self.as_int(&m, false, ANY).s, catch), PRIM, if want != 0 { want } else { T_STRING }); }
                         }
                     }
-                    if r != 0 && !s.is_unspec(r) {
+                    // (a record that must have values, and has none)
+                    let empty = sets.is_empty() && s.tag(r) == tc::RECORD && !s.st.rec_voidable(s.under(r));
+                    if r != 0 && !s.is_unspec(r) && !empty {
                         let whole = s.words(r);
                         // a record that ends in a sequence
                         let seq = s.fields(r).last().filter(|f| s.tag(f.ty) == tc::SEQUENCE).cloned();

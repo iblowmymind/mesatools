@@ -62,6 +62,7 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
     super::rows::settle(cx, p);
     super::rows::vars(cx, p);
     while dead(p) | inline(p) {}
+    super::rows::news(cx, p);
     Ok(())
 }
 

@@ -90,6 +90,9 @@ fn words_used(ps: &[&Proc], frame: bool) -> Vec<(u32, u32, bool)> {
     r
 }
 
+/// What went wrong is the first values of a new object.
+fn new_values(e: &anyhow::Error) -> bool { let e = e.to_string(); e.contains("a new object") || e.contains("a sequence's first") }
+
 fn catch_table(u: &Unit) -> (Vec<usize>, Vec<Enable>) {
     let w = |k: usize| lift::word(&u.code, k).unwrap_or(0) as usize;
     let at = w(3);
@@ -517,7 +520,8 @@ impl<'c, 'a> M<'c, 'a> {
         let mut nested = vec![];
         if b != lift::NO_BODY { self.name_hoisted(b); for (i, k) in self.inner(b) { nested.extend(self.proc_decl(i, k, ind + 1)); } }
         self.procs += 1;
-        let r = self.proc_text(e, ind + 1, nested.clone());
+        let mut r = self.proc_text(e, ind + 1, nested.clone());
+        if matches!(&r, Err(e) if new_values(e)) { self.cx.apart.set(true); r = self.proc_text(e, ind + 1, nested.clone()); self.cx.apart.set(false); }
         let attr = if b == lift::NO_BODY { "" } else if s.st.bb_entry(b) { "ENTRY " } else if s.st.bb_internal(b) { "INTERNAL " } else { "" };
         let public = if s.st.id_public(id) && ind == 1 { "PUBLIC " } else { "" };
         let head = format!("{pad}{}: {public}{attr}{} = {{", self.r.names.borrow().get(&id).cloned().unwrap_or_else(|| s.id(id)), s.type_text(s.st.id_type(id)));
@@ -579,7 +583,9 @@ impl<'c, 'a> M<'c, 'a> {
         let vars: Vec<Field> = self.cx.globals.iter().filter(|g| ids.contains(&g.sei)).cloned().collect();
         let (mut main, mut inits, mut with) = (vec![], HashMap::new(), HashSet::new());
         self.procs += 1;
-        match self.main_body(&vars) {
+        let mut body = self.main_body(&vars);
+        if matches!(&body, Err(e) if new_values(e)) { self.cx.apart.set(true); body = self.main_body(&vars); self.cx.apart.set(false); }
+        match body {
             Ok((m, i, w)) => { main = m; inits = i; with = w; }
             Err(e) => { self.failed.push((self.u.name.clone(), e.to_string())); main.push(format!("  -- NOT DECOMPILED: the main body: {e}")); }
         }

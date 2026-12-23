@@ -66,6 +66,9 @@ pub struct Cx<'a> {
     pub chained: RefCell<HashSet<usize>>,
     /// Stores through pointers that stay on the stack, by pc.
     pub rows: RefCell<HashMap<usize, super::rows::Row>>,
+    /// Whether a new object's first values are stored one by one, as they make
+    /// no constructor.
+    pub apart: Cell<bool>,
     /// Procedures with a descriptor in a frame: body and word to entry.
     pub nested: RefCell<HashMap<(u32, u32), u32>>,
     /// The type of a catch phrase's signal, while in its arm.
@@ -94,7 +97,7 @@ impl<'a> Cx<'a> {
                 for o in [false, true] { if let Some(a) = s.args(t, o) { for f in a { let r = s.vars(s.st.id_ctx(f.sei)); for v in r { if !globals.iter().any(|g: &Field| g.sei == v.sei) { globals.push(v); } } } } }
             }
         }
-        Cx { u, sym, tmps: Default::default(), next_tmp: Cell::new(1), procs, shapes: Default::default(), nested: Default::default(), signals, globals, variants: Default::default(), ops: Default::default(), frame: Default::default(), chained: Default::default(), rows: Default::default(), msg: Cell::new(0) }
+        Cx { u, sym, tmps: Default::default(), next_tmp: Cell::new(1), procs, shapes: Default::default(), nested: Default::default(), signals, globals, variants: Default::default(), ops: Default::default(), frame: Default::default(), chained: Default::default(), rows: Default::default(), apart: Cell::new(false), msg: Cell::new(0) }
     }
     pub fn new_tmp(&self, n: u32, ty: Ty) -> X {
         let id = self.next_tmp.get();
