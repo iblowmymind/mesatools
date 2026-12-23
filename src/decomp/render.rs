@@ -2083,7 +2083,8 @@ impl<'c, 'a> Ren<'c, 'a> {
                         let c = match cond { Some(c) => format!(" UNTIL {}", self.expr(c, T_BOOL)), None => String::new() };
                         let (lo, hi) = if *down { (b, a) } else { (a, b) };
                         let end = |e: &X| { let t = self.cx.ty(e); if through && e.words() == 2 { return self.long(e, 1); } if !through && !self.s.is_nat(ty) && !matches!(&**e, E::Bin { a, .. } if self.s.is_unspec(self.cx.ty(a)) || !self.s.is_num(self.cx.ty(a))) && self.s.words(ty) == 1 && self.s.is_num(ty) && self.s.is_num(t) && self.s.words(t) == 1 && !self.s.is_signed(ty) && self.s.is_signed(t) && !matches!(&**e, E::K(_)) { self.as_int(e, false, ANY).s } else if !through && self.s.words(ty) == 1 && self.s.is_num(ty) && self.s.is_signed(ty) && matches!(&**e, E::Bin { .. }) && self.s.is_num(t) && !self.s.is_signed(t) { self.as_int(e, true, ANY).s } else { self.expr(e, ty) } };
-                        let (l, r) = (end(lo), end(hi));
+                        let (l, mut r) = (end(lo), end(hi));
+                        if let E::K(k @ 0..=255) = &**hi { if self.s.is_num(ty) && self.cx.asks(super::ways::Kind::Limit, &x_pair(x, hi)) { r = format!("ORD[{k:o}C]"); } }
                         format!("{}{}{}{l}..{r}{}{c} DO", if through { "THROUGH ".to_string() } else { format!("FOR {t} ") }, match (*down, through) { (true, false) => "DECREASING IN ", (false, false) => "IN ", (true, true) => "DECREASING ", _ => "" }, if *open { "(" } else { "[" }, if *closed { "]" } else { ")" })
                     }
                     Head::Seq { v: x, a, b, cond } => {
@@ -2447,6 +2448,8 @@ impl<'c, 'a> Ren<'c, 'a> {
     /// say so: its fields have defaults, or may have none.
     fn not_set(&self, t: Ty) -> bool {
         let s = self.s;
+        // (NIL without it)
+        if s.tag(t) == tc::TRANSFER { return s.voidable(t); }
         if s.tag(t) != tc::RECORD { return false; }
         s.st.rec_default(s.under(t)) && s.st.rec_voidable(s.under(t))
     }
@@ -2911,6 +2914,8 @@ pub fn same_default(text: &str, d: &str) -> bool {
     let plain = |t: &str| { let mut o = String::new(); for w in t.split_inclusive(|c: char| !c.is_alphanumeric()) { if w.ends_with('.') && w.starts_with(|c: char| c.is_alphabetic()) { continue; } o += w; } o };
     plain(text) == plain(d)
 }
+
+fn x_pair(a: &X, b: &X) -> X { x(E::Cat(vec![a.clone(), b.clone()])) }
 
 fn is_uint(e: &E) -> Option<&X> { match e { E::Cat(v) if v.len() == 2 && v[0].words() == 1 && matches!(&*v[1], E::K(0)) => Some(&v[0]), _ => None } }
 

@@ -43,10 +43,16 @@ pub enum Kind {
     Selects,
     /// The other way round.
     Tests,
+    /// `[0..ORD[c]]`: a loop's limit that is a constant but no number.
+    Limit,
+    /// The length of a new sequence, which NEW stores.
+    Length,
+    /// `f[g[], h[]]` for `t ← h[]; f[g[], t]`.
+    Temps,
 }
 use Kind::*;
 /// The order they are tried in.
-const ALL: [Kind; 13] = [Given, Inside, Before, Statements, Joined, Returns, NoSeq, Said, Selects, Tests, Turned, Swapped, OtherArm];
+const ALL: [Kind; 16] = [Given, Length, Temps, Limit, Inside, Before, Statements, Joined, Returns, NoSeq, Said, Selects, Tests, Turned, Swapped, OtherArm];
 /// Places tried one by one.
 const PLACES: u16 = 10;
 
@@ -64,7 +70,9 @@ pub fn apply(way: &Way, t: Vec<A>, results: &std::collections::BTreeSet<u32>, se
     for &(k, at) in way {
         let mut s = Sites { at, seen: 0 };
         match k {
-            Returns | Said => continue,
+            Returns | Said | Limit => continue,
+            Length => length(&mut t, &mut s),
+            Temps => { let n = super::emit::tmps(&t); temps(&mut t, &n, &mut s) }
             Given => given(&mut t, results, &mut s),
             Joined => joined(&mut t, &mut s),
             Before => before(&mut t, &mut s),
@@ -111,6 +119,44 @@ fn given(v: &mut Vec<A>, results: &std::collections::BTreeSet<u32>, s: &mut Site
         open &= matches!(a, A::S(_, S::Set(..)));
         !(open && first && s.here())
     });
+}
+
+/// `p ← z.NEW[T[3]]; p.length ← 3`: only the first.
+fn length(v: &mut Vec<A>, s: &mut Sites) {
+    let mut i = 0;
+    while i < v.len() {
+        each_list(&mut v[i], &mut |v| length(v, s));
+        if let (Some(A::S(_, S::Set(p, e))), A::S(_, S::Set(d, k))) = (i.checked_sub(1).map(|j| &v[j]), &v[i]) {
+            if matches!(&**e, E::Call(c) if c.to == Callee::Sys(super::place::SYS_NEW)) && matches!(&**d, E::Mem { p: q, n: 1, .. } if q == p) && !k.acts() && s.here() { v.remove(i); continue; }
+        }
+        i += 1;
+    }
+}
+
+/// `t ← h[]; f[g[], t]` as `f[g[], h[]]`, where `t` has no name.
+fn temps(v: &mut Vec<A>, n: &BTreeMap<u32, u32>, s: &mut Sites) {
+    fn put(e: &X, id: u32, y: &X) -> X { if matches!(&**e, E::Tmp { id: i, .. } if *i == id) { return y.clone(); } x(e.map(&mut |k| put(k, id, y))) }
+    let mut i = v.len();
+    while i > 0 {
+        i -= 1;
+        each_list(&mut v[i], &mut |v| temps(v, n, s));
+        if i + 1 == v.len() { continue; }
+        let A::S(_, S::Set(t, y)) = &v[i] else { continue };
+        let E::Tmp { id, n: words } = &**t else { continue };
+        if n.get(id) != Some(&2) || y.words() != *words { continue; }
+        let (id, y) = (*id, y.clone());
+        let new = match &v[i + 1] {
+            A::S(pc, S::Set(d, e)) => A::S(*pc, S::Set(put(d, id, &y), put(e, id, &y))),
+            A::S(pc, s) => A::S(*pc, s.map(&mut |e| put(e, id, &y))),
+            A::Ret(pc, r) => A::Ret(*pc, r.iter().map(|e| put(e, id, &y)).collect()),
+            A::If(c, a, b) => A::If(put(c, id, &y), a.clone(), b.clone()),
+            A::Select(c, arms, d) => A::Select(put(c, id, &y), arms.clone(), d.clone()),
+            _ => continue,
+        };
+        if new == v[i + 1] || !s.here() { continue; }
+        v[i + 1] = new;
+        v.remove(i);
+    }
 }
 
 /// `IF c THEN RETURN[a]; RETURN[b]` as `RETURN[IF c THEN a ELSE b]`.
