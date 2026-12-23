@@ -459,6 +459,13 @@ pub fn round(p: &Proc) -> Vec<u32> {
         let Some((_, S::Set(d, v))) = p.b[j].s.first() else { return None };
         let id = match (&**d, &**v) {
             (E::Loc { .. } | E::Tmp { .. }, E::Tmp { id, .. }) => *id,
+            // `FOR v IN (a..b]`, `FOR v DECREASING IN [a..b)`
+            (E::Loc { lvl: 0, .. }, E::Bin { w: 1, .. }) => {
+                let Some((t, _)) = super::tree::step(v) else { return None };
+                let E::Tmp { id, .. } = &*t else { return None };
+                if !p.b.iter().flat_map(|b| &b.s).any(|(_, s)| matches!(s, S::Set(q, x) if *q == t && x == d)) { return None; }
+                *id
+            }
             // `FOR v ← a.next, v.next`, which fetch it in one place
             (E::Loc { lvl: 0, .. }, E::Mem { p: q, .. }) => {
                 let E::Tmp { id, .. } = &**q else { return None };

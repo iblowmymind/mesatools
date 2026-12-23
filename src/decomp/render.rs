@@ -2077,14 +2077,14 @@ impl<'c, 'a> Ren<'c, 'a> {
                     Head::Ever => "DO".to_string(),
                     Head::While(c) => format!("WHILE {} DO", self.expr(c, T_BOOL)),
                     Head::Until(c) => format!("UNTIL {} DO", self.expr(c, T_BOOL)),
-                    Head::For { v: x, a, b, closed, down, cond } => {
+                    Head::For { v: x, a, b, closed, open, down, cond } => {
                         let through = matches!(&**x, E::K(_));
                         let (t, ty) = if through { (String::new(), T_CARD) } else { self.control(x, &mut fresh) };
                         let c = match cond { Some(c) => format!(" UNTIL {}", self.expr(c, T_BOOL)), None => String::new() };
                         let (lo, hi) = if *down { (b, a) } else { (a, b) };
                         let end = |e: &X| { let t = self.cx.ty(e); if through && e.words() == 2 { return self.long(e, 1); } if !through && !self.s.is_nat(ty) && !matches!(&**e, E::Bin { a, .. } if self.s.is_unspec(self.cx.ty(a)) || !self.s.is_num(self.cx.ty(a))) && self.s.words(ty) == 1 && self.s.is_num(ty) && self.s.is_num(t) && self.s.words(t) == 1 && !self.s.is_signed(ty) && self.s.is_signed(t) && !matches!(&**e, E::K(_)) { self.as_int(e, false, ANY).s } else if !through && self.s.words(ty) == 1 && self.s.is_num(ty) && self.s.is_signed(ty) && matches!(&**e, E::Bin { .. }) && self.s.is_num(t) && !self.s.is_signed(t) { self.as_int(e, true, ANY).s } else { self.expr(e, ty) } };
                         let (l, r) = (end(lo), end(hi));
-                        format!("{}{}[{l}..{r}{}{c} DO", if through { "THROUGH ".to_string() } else { format!("FOR {t} ") }, match (*down, through) { (true, false) => "DECREASING IN ", (false, false) => "IN ", (true, true) => "DECREASING ", _ => "" }, if *closed { "]" } else { ")" })
+                        format!("{}{}{}{l}..{r}{}{c} DO", if through { "THROUGH ".to_string() } else { format!("FOR {t} ") }, match (*down, through) { (true, false) => "DECREASING IN ", (false, false) => "IN ", (true, true) => "DECREASING ", _ => "" }, if *open { "(" } else { "[" }, if *closed { "]" } else { ")" })
                     }
                     Head::Seq { v: x, a, b, cond } => {
                         let (t, ty) = self.control(x, &mut fresh);
