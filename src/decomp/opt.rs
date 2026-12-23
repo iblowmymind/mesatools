@@ -238,6 +238,12 @@ fn fills(cx: &Cx, p: &mut Proc) {
     for b in p.b.iter_mut() {
         let mut k = 1;
         while k < b.s.len() {
+            // (the address the copy goes to is computed in between)
+            if k > 1 {
+                if let (S::Set(a, _), S::Set(t, e), S::Set(_, c)) = (&b.s[k - 2].1, &b.s[k - 1].1, &b.s[k].1) {
+                    if matches!((&**a, &**t, &**c), (E::Mem { p, off, n: 1 }, E::Tmp { .. }, E::Mem { p: q, off: o, .. }) if p == q && off == o && matches!(&**p, E::Tmp { .. }) && p != t) && !e.acts() && !e.any(&mut |e| matches!(e, E::Mem { .. })) { b.s.swap(k - 2, k - 1); }
+                }
+            }
             // `p^ ← ALL[x]` has the pointer from the first store, and loads it again
             if let (S::Set(a, _), S::Set(d, c)) = (&b.s[k - 1].1, &b.s[k].1) {
                 if let (E::Mem { p, n: 1, .. }, E::Mem { p: q, off, n }, E::Mem { p: r, .. }) = (&**a, &**d, &**c) {

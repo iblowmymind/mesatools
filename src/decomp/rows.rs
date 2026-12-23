@@ -91,6 +91,8 @@ fn row(cx: &Cx, s: &[(usize, S)], reads: &HashMap<u32, usize>, first: bool) -> O
     // what is read from memory for one of the fields
     let mut read: Vec<(X, X)> = vec![];
     let mut k = 0;
+    // whether the pointer is still on the stack
+    let mut kept = false;
     while k < s.len() {
         // values worked out on the way
         if let (S::Set(d, v), true) = (&s[k].1, !out.is_empty()) {
@@ -110,7 +112,9 @@ fn row(cx: &Cx, s: &[(usize, S)], reads: &HashMap<u32, usize>, first: bool) -> O
             let (Some(p), S::Set(d, v)) = (&of, &s[k].1) else { break };
             if matches!(&**d, E::Loc { lvl: 0, v: 0, .. } | E::Tmp { .. }) && v == p { copies.push(s[k].clone()); k += 1; continue; }
             let E::Mem { p: q, off, n } = &**d else { break };
-            if !copies.iter().any(|c| matches!(&c.1, S::Set(t, _) if t == q)) || out.last().is_some_and(|l| l.0 + l.1 > off * 16) { break; }
+            // (words are copied from elsewhere, constant ones from the code, with the pointer loaded again)
+            let on = k > 0 && *n > 2 && q == p && !v.acts() && !v.any(&mut |e| matches!(e, E::Mem { p, .. } if p == q)) && kept && out.last().is_some_and(|l| l.0 + l.1 == off * 16);
+            if !on && !copies.iter().any(|c| matches!(&c.1, S::Set(t, _) if t == q)) || out.last().is_some_and(|l| l.0 + l.1 > off * 16) { break; }
             out.push((off * 16, n * 16, v.clone()));
             k += 1;
             continue;
@@ -133,6 +137,7 @@ fn row(cx: &Cx, s: &[(usize, S)], reads: &HashMap<u32, usize>, first: bool) -> O
         if r.bits % 16 == 0 && v.words() * 16 != r.bits { return None; }
         if of.is_none() { of = Some(own); }
         out.push((r.at, r.bits, v));
+        kept = r.keep;
         k = j;
         // (the address of a temporary is loaded again when a call comes between)
         if !r.keep && !matches!(&*r.p, E::LA { lvl: 0, v: 0, .. }) { break; }
@@ -174,7 +179,7 @@ fn whole(cx: &Cx, s: &super::sym::Sym, p: &X, sets: &[(u32, u32, X)], raw: bool)
             let d = x(mem(p.clone(), from, n));
             let Some(pl) = cx.place(&d, 0) else { continue };
             if pl.ty == 0 || s.tag(pl.ty) != tc::RECORD || s.words(pl.ty) != n { continue; }
-            let Some(part) = s.fields(pl.ty).into_iter().rfind(|f| s.tag(f.ty) == tc::UNION).filter(|f| f.bit == (first - from) * 16) else { continue };
+            let Some(part) = s.fields(pl.ty).into_iter().rfind(|f| s.tag(f.ty) == tc::UNION).filter(|f| f.bit == sets[0].0 - from * 16) else { continue };
             let st: Vec<(u32, u32, X)> = sets.iter().map(|k| (k.0 - from * 16, k.1, k.2.clone())).collect();
             if Ren::new(cx, s).variant_part(pl.ty, &st).is_some() { return Some(S::Set(d, x(E::Row { t: part.ty, st, n }))); }
         }

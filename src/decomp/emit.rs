@@ -638,15 +638,18 @@ impl<'c, 'a> M<'c, 'a> {
             Ok((m, i, w)) => { main = m; inits = i; with = w; }
             Err(e) => { self.failed.push((self.u.name.clone(), e.to_string())); main.push(format!("  -- NOT DECOMPILED: the main body: {e}")); }
         }
-        // `A, B: ERROR = CODE`: the numbers of signals declared together go down
+        // `A, B: ERROR = CODE`: signals declared together have one number
         for w in ids.windows(2) {
-            let mine = |id: SEIndex| self.cx.signals.values().any(|&k| k == id);
-            if mine(w[0]) && mine(w[1]) && st.id_public(w[0]) == st.id_public(w[1]) && s.type_text(st.id_type(w[0])) == s.type_text(st.id_type(w[1])) && st.id_value(w[1]) & 0xFF < st.id_value(w[0]) & 0xFF { with.insert(w[1]); }
+            let mine = |id: SEIndex| st.id_constant(id) && !s.is_type_id(id) && s.tag(st.id_type(id)) == tc::TRANSFER && matches!(s.mode(st.id_type(id)), xm::SIGNAL | xm::ERROR) && !st.id_extended(id);
+            if mine(w[0]) && mine(w[1]) && st.id_public(w[0]) == st.id_public(w[1]) && s.type_text(st.id_type(w[0])) == s.type_text(st.id_type(w[1])) && st.id_value(w[1]) == st.id_value(w[0]) { with.insert(w[1]); }
         }
         for &id in &ids {
             let t = st.id_type(id);
             let name = s.id(id);
             if name.is_empty() { continue; }
+            if with.contains(&id) && st.id_constant(id) {
+                if let Some((_, l)) = items.last_mut() { if let Some((names, rest)) = l.last().and_then(|l| l.split_once(": ")) { let one = format!("{names}, {name}: {rest}"); l.pop(); l.push(one); continue; } }
+            }
             let public = if st.id_public(id) { "PUBLIC " } else { "" };
             let lines = if s.is_type_id(id) {
                 vec![format!("  {name}: {public}TYPE = {}{};", s.type_text(st.id_info(id)), s.type_default_text(id))]

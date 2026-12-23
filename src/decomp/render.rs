@@ -2481,6 +2481,21 @@ impl<'c, 'a> Ren<'c, 'a> {
                         if y.starts_with('[') && !y.contains(&format!("{own}[")) { return vec![format!("LOOPHOLE[{}, {}POINTER TO {}]^ ← {y}", t.trim_end_matches('^'), if matches!(&**d, E::Mem { p, .. } if p.words() == 2) { "LONG " } else { "" }, self.s.type_text(*rt))]; }
                     }
                 }
+                // a record with a variant part and a condition variable is not assigned
+                // as a whole, nor are its words, as it has no one length
+                if let (E::Row { t: rt @ 1..NO_TYPE, st, .. }, E::Mem { .. }) = (&**x, &**d) {
+                    if self.s.tag(*rt) == tc::RECORD && !self.s.st.rec_assignable(self.s.under(*rt)) && self.s.fields(*rt).last().is_some_and(|f| self.s.tag(f.ty) == tc::UNION) && !st.iter().any(|f| f.2.acts()) {
+                        let part = self.s.fields(*rt).into_iter().rfind(|f| self.s.tag(f.ty) == tc::UNION);
+                        let from = part.as_ref().map_or(u32::MAX, |f| f.bit);
+                        let mut out: Vec<String> = st.iter().filter(|f| f.0 < from).flat_map(|(b, n, y)| {
+                            let w = Rc::new(sub_e(d.clone(), b / 16, n.div_ceil(16)));
+                            if self.s.fields(*rt).iter().any(|f| f.bit <= *b && *b < f.bit + f.bits && [T_CONDITION, T_LOCK].iter().any(|&t| self.s.under(t) == self.s.under(f.ty))) { return vec![format!("{} ← {}", self.raw(&w, None, 0).s, self.expr(y, 0))]; }
+                            self.simple(&S::Set(if n % 16 == 0 { w } else { Rc::new(E::Bits { e: w, pos: b % 16, size: *n }) }, y.clone()))
+                        }).collect();
+                        if let Some(f) = part { out.extend(self.simple(&S::Set(d.clone(), Rc::new(E::Row { t: f.ty, st: st.iter().filter(|f| f.0 >= from).cloned().collect(), n: d.words() })))); }
+                        return out;
+                    }
+                }
                 // raw words take the type of the value
                 if ty == 0 || self.s.is_unspec(ty) && t.starts_with("LOOPHOLE[") { let w = self.cx.ty(x); if w != 0 && self.s.words(w) == n && !self.transient(w) && (matches!(&**d, E::Mem { .. }) || n > 2) && self.storage(d, 0).s == t { let y = self.storage(d, w); if y.ty != 0 { t = y.s; ty = y.ty; } } }
                 // all the results of a call in one variable
