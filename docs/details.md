@@ -546,6 +546,13 @@ mesatools decompile Config.bcd -m Foo -s Foo.symbols
   The input's own directory
   is searched too.
 - The output uses `←`. For the original compiler, that is `_`.
+- `decompile` checks its source (not a `--code-only` listing's): it compiles it and compares each
+  procedure's code with the original. For a procedure whose code differs, it
+  tries other ways of writing the same thing (a RETURN or an ELSE, a statement
+  after an IF or in its arms, a temporary or none, and about 20 more), and
+  keeps one when the code gets closer to the original's. At the end it says
+  how many procedures give the original's code. This needs the interfaces
+  (see `-I`). `--once` leaves it out, and is several times faster.
 
 ### Tested
 
@@ -560,7 +567,8 @@ decompiled source with `compile` and compares the code with the original
 BCD's, procedure by procedure. `MESA_ARCHIVE` is where to look for the
 interfaces and sources (several directories are separated by `:`),
 `DECOMP_KEEP=DIR` keeps what it writes. A module whose interfaces can't all be
-found is listed as skipped.
+found is listed as skipped. With `DECOMP_ONCE=1` it doesn't look for other ways
+of writing a procedure.
 
 It was run on two sets in December 2026: mesa-archive, and fx_sources, a
 separate collection of sources with their BCDs, of which 392

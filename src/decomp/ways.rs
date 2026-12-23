@@ -61,17 +61,21 @@ pub enum Kind {
     Tails,
     /// The same with all that follows.
     Rest,
+    /// `IF p OR q THEN a ELSE b` as `IF p THEN a ELSE IF q THEN a ELSE b`, and AND likewise.
+    Apart,
+    /// The same with the condition's OR written as AND of the opposites and the arms exchanged.
+    Across,
     /// The other way round.
     Shared,
 }
 use Kind::*;
 /// The order they are tried in.
-const ALL: [Kind; 23] = [Given, Length, Made, Temps, Extracts, Limit, Guard, First, Tails, Rest, Shared, Inside, Before, Statements, Joined, Returns, NoSeq, Said, Selects, Tests, Turned, Swapped, OtherArm];
+const ALL: [Kind; 25] = [Given, Length, Made, Temps, Extracts, Limit, Guard, First, Tails, Rest, Apart, Across, Shared, Inside, Before, Statements, Joined, Returns, NoSeq, Said, Selects, Tests, Turned, Swapped, OtherArm];
 /// Places tried one by one.
 const PLACES: u16 = 10;
 
 /// Those that change what is named how often, and may leave the code the same.
-const PLAIN: [Kind; 9] = [Tails, Rest, Shared, Returns, Guard, Joined, Statements, Temps, Inside];
+const PLAIN: [Kind; 11] = [Tails, Rest, Apart, Across, Shared, Returns, Guard, Joined, Statements, Temps, Inside];
 /// Procedures with other code that a module may have for that to be tried.
 const LEFT: usize = 4;
 
@@ -94,6 +98,8 @@ pub fn apply(way: &Way, t: Vec<A>, results: &std::collections::BTreeSet<u32>, se
             Extracts => extracts(&mut t, &mut s),
             Tails => tails(&mut t, false, &mut s),
             Rest => tails(&mut t, true, &mut s),
+            Apart => split(&mut t, false, &mut s),
+            Across => split(&mut t, true, &mut s),
             Shared => shared(&mut t, &mut s),
             Made => made(&mut t, &mut s),
             Guard => guard(&mut t, &mut s),
@@ -217,6 +223,31 @@ fn tails(v: &mut Vec<A>, rest: bool, s: &mut Sites) {
     }
 }
 fn size(v: &[A]) -> usize { v.iter().map(|a| { let mut n = 1; each_list(&mut a.clone(), &mut |b| n += size(b)); n }).sum() }
+
+/// An IF on two conditions as two IFs, with the arm that both reach twice.
+fn split(v: &mut Vec<A>, across: bool, s: &mut Sites) {
+    for a in v.iter_mut() {
+        each_list(a, &mut |v| split(v, across, s));
+        let A::If(c, p, q) = &*a else { continue };
+        let c = match &**c {
+            E::Not(k) => match &**k { E::OrIf(c, d) => x(E::AndIf(not(c), not(d))), E::AndIf(c, d) => x(E::OrIf(not(c), not(d))), _ => continue },
+            _ => c.clone(),
+        };
+        let (p, q) = (p.clone(), q.clone());
+        let new = match &*c {
+            E::OrIf(c, d) if size(&p) < 12 => {
+                if !s.here() { continue; }
+                if across { A::If(not(c), vec![A::If(not(d), q, p.clone())], p) } else { A::If(c.clone(), p.clone(), vec![A::If(d.clone(), p, q)]) }
+            }
+            E::AndIf(c, d) if !q.is_empty() && size(&q) < 12 => {
+                if !s.here() { continue; }
+                if across { A::If(not(c), q.clone(), vec![A::If(not(d), q, p)]) } else { A::If(c.clone(), vec![A::If(d.clone(), p, q.clone())], q) }
+            }
+            _ => continue,
+        };
+        *a = new;
+    }
+}
 
 /// A statement that all arms end with, after them.
 fn shared(v: &mut Vec<A>, s: &mut Sites) {
