@@ -135,7 +135,9 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
     // where catch phrases still to be put in go, and from what pcs on
     let aims = |label: usize, a: &A| extra.enables.iter().any(|&(k, lo, hi)| {
         let (p, q) = span(a);
-        p != usize::MAX && p < hi && q >= lo && extra.catches.get(&k).is_some_and(|b| count(b, &A::Goto(label)) > 0)
+        let mut call = false;
+        each(std::slice::from_ref(a), &mut |e| call |= e.any(&mut |e| matches!(e, E::Call(c) if (lo..hi).contains(&(c.pc as usize)))));
+        (call || p != usize::MAX && p < hi && q >= lo) && extra.catches.get(&k).is_some_and(|b| count(b, &A::Goto(label)) > 0)
     });
     let mut single = vec![];
     for &(k, lo, hi) in extra.enables.iter().rev() {
@@ -154,7 +156,13 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
             enclose(b, &inside, &|_| false, &mut |b| A::Enable(k, vec![A::Catch(k, body.clone())].into_iter().chain(b).collect()));
         }) { continue; } }
         let was = v.clone();
-        enclose(&mut v, &inside, &|_| false, &mut |b| { if b.iter().any(|a| part(a) && !within(a) && calls(a, lo, hi)) { wide = true; } A::Enable(k, vec![A::Catch(k, body.clone())].into_iter().chain(b).collect()) });
+        let any = enclose(&mut v, &inside, &|_| false, &mut |b| { if b.iter().any(|a| part(a) && !within(a) && calls(a, lo, hi)) { wide = true; } A::Enable(k, vec![A::Catch(k, body.clone())].into_iter().chain(b).collect()) });
+        // (a phrase with calls that nothing here has)
+        if !any {
+            let mut left = false;
+            each(&v, &mut |e| left |= e.any(&mut |e| matches!(e, E::Call(c) if (lo..hi).contains(&(c.pc as usize)))));
+            if left { wide = true; }
+        }
         if wide {
             // the phrase goes to each part, or each call, that it is for
             v = was;
@@ -204,6 +212,8 @@ fn by_parts(v: &mut Vec<A>, k: u32, at: (usize, usize), body: &[A], n: &mut usiz
         each(std::slice::from_ref(a), &mut |e| e.count(&mut |e| if let E::Call(c) = e { if c.pc != 0 { if (at.0..at.1).contains(&(c.pc as usize)) { i += 1; } else { o += 1; } } }));
         (i, o)
     };
+    // the way out of a block that the phrase takes has to be around it
+    let own_exit = |a: &A| has(a, &|a| matches!(a, A::Block(k, ..) if count(body, &A::Goto(*k)) > 0));
     // (a statement goes with its own catch phrases)
     let mut units: Vec<Vec<A>> = vec![];
     let mut open = false;
@@ -220,7 +230,7 @@ fn by_parts(v: &mut Vec<A>, k: u32, at: (usize, usize), body: &[A], n: &mut usiz
         let s = sides(u.last().unwrap());
         match s {
             (0, 0) => { if run.is_empty() { out.extend(u); } else { idle.extend(u); } }
-            (_, 0) => { run.append(&mut idle); run.extend(u); }
+            (_, 0) if !own_exit(u.last().unwrap()) => { run.append(&mut idle); run.extend(u); }
             _ => {
                 close(&mut run, &mut out, k, body, n);
                 out.append(&mut idle);
@@ -536,7 +546,8 @@ impl Ctx<'_> {
                 let arms = own;
                 v.push(A::Select(e.clone(), arms.into_iter().map(|(t, ks)| (ks, self.go(k, t))).collect(), self.go(k, *d)));
             }
-            T::Ret(r) => each_way(A::Ret(b.pc, r.clone()), &mut v),
+            // (it stands where the last call in it is)
+            T::Ret(r) => { let mut at = 0; for e in r { e.count(&mut |e| if let E::Call(c) = e { at = at.max(c.pc as usize); }); } each_way(A::Ret(if at > 0 { at } else { b.pc }, r.clone()), &mut v) }
             T::Never => v.push(A::Never),
             T::Reject => v.push(A::Reject),
             T::Resume(r) => v.push(A::Resume(r.clone())),

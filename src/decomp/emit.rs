@@ -482,6 +482,7 @@ impl<'c, 'a> M<'c, 'a> {
         let s = self.s;
         let ty = self.cx.procs.get(&e).map_or(0, |&i| s.st.id_type(i));
         self.r.results.replace(s.args(ty, true).unwrap_or_default().into_iter().map(|f| f).collect());
+        self.r.own_results.replace(lift::result_vars(s, b).into_iter().map(|f| f.sei).collect());
         // the results and parameters as variables of the frame
         let mut locals = if b == lift::NO_BODY { vec![] } else { s.vars(s.st.bb_local_ctx(b)) };
         locals.extend(self.hoisted(b));

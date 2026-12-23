@@ -57,6 +57,8 @@ pub struct Ren<'c, 'a> {
     locked: Cell<usize>,
     pub scopes: RefCell<Vec<Vec<Field>>>,
     pub results: RefCell<Vec<Field>>,
+    /// The variables of the body's own that are its results.
+    pub own_results: RefCell<Vec<SEIndex>>,
     pub consts: RefCell<BTreeMap<u32, (SEIndex, Ty, u32)>>,
     /// Without symbols: the words of the frame and of the global frame in use.
     pub frame: RefCell<Vec<(u32, u32, bool)>>,
@@ -75,7 +77,7 @@ fn paren(v: &V, p: u8) -> String { if v.p < p { format!("({})", v.s) } else { v.
 
 impl<'c, 'a> Ren<'c, 'a> {
     pub fn new(cx: &'c Cx<'a>, s: &'a Sym<'a>) -> Self {
-        Ren { cx, s, locked: Cell::new(0), catches: Default::default(), inside: Default::default(), msg: Default::default(), trouble: Default::default(), names: Default::default(), declared: Default::default(), loop_vars: Default::default(), loop_tmps: Default::default(), inner: Cell::new(usize::MAX), ind: Cell::new(0), scopes: Default::default(), results: Default::default(), consts: Default::default(), inner_consts: Default::default(), inner_used: Default::default(), locked_by: Default::default(), frame: Default::default(), globs: Default::default(), depth: Cell::new(0) }
+        Ren { cx, s, own_results: Default::default(), locked: Cell::new(0), catches: Default::default(), inside: Default::default(), msg: Default::default(), trouble: Default::default(), names: Default::default(), declared: Default::default(), loop_vars: Default::default(), loop_tmps: Default::default(), inner: Cell::new(usize::MAX), ind: Cell::new(0), scopes: Default::default(), results: Default::default(), consts: Default::default(), inner_consts: Default::default(), inner_used: Default::default(), locked_by: Default::default(), frame: Default::default(), globs: Default::default(), depth: Cell::new(0) }
     }
     fn bad(&self, s: impl Into<String>) { let s = s.into(); let mut t = self.trouble.borrow_mut(); if !t.contains(&s) { t.push(s); } }
 
@@ -2067,7 +2069,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                     let all = cat_e(r.clone());
                     let n = all.words();
                     let all = Rc::new(all);
-                    rs.iter().all(|f| { let w = self.s.words(f.ty); let k = at; at += w; at <= n && matches!(sub_e(all.clone(), k, w), E::Loc { v, lvl: 0, n: m, .. } if (v == f.sei || v != 0 && self.s.id(v) == f.name) && m == w) }) && at == n
+                    rs.iter().all(|f| { let w = self.s.words(f.ty); let k = at; at += w; at <= n && matches!(sub_e(all.clone(), k, w), E::Loc { v, lvl: 0, n: m, .. } if (v == f.sei || self.own_results.borrow().contains(&v) && self.s.id(v) == f.name) && m == w) }) && at == n
                 };
                 if r.is_empty() || same { return if last { vec![] } else { one("RETURN".into()) }; }
                 if let ([e], true) = (&r[..], rs.len() > 1 && self.cx.sym.is_some()) {
