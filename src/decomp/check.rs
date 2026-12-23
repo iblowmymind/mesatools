@@ -117,7 +117,7 @@ fn one(index: &Index, path: &Path, work: &Path, show: bool) -> Report {
         switches: n.switches.clone(), search: vec![work.to_path_buf()], source_name: n.source.0.clone(),
         object_name: n.object_name.clone(), source_version: n.source.1, object_version: n.object, compiler: n.compiler, ..Default::default()
     };
-    let compile = |t: Vec<u8>| within(t, opts.clone(), 20).and_then(|c| c.ok()?.ok()?.object);
+    let compile = |t: Vec<u8>| object(within(t, opts.clone(), 20));
     let once = std::env::var_os("DECOMP_ONCE").is_some();
     let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| if once { emit::module(&u) } else { super::ways::module(&u, &bytes, &compile) })) { Ok(o) => o, Err(p) => { r.lines.push(format!("PANIC decompiling: {}", harness::panic_text(&*p))); r.t.procs = theirs.procs.len(); return r; } };
     if let Some(d) = std::env::var_os("DECOMP_KEEP") { let _ = std::fs::write(Path::new(&d).join(format!("{name}.mesa")), &out.text); }
@@ -210,7 +210,7 @@ fn one(index: &Index, path: &Path, work: &Path, show: bool) -> Report {
     r
 }
 
-type Compiled = std::thread::Result<anyhow::Result<crate::mesac::Outcome>>;
+pub type Compiled = std::thread::Result<anyhow::Result<crate::mesac::Outcome>>;
 /// Compile, for so many seconds at most: a table too long for its jumps keeps
 /// the compiler going forever.
 pub fn within(text: Vec<u8>, opts: crate::mesac::Options, secs: u64) -> Option<Compiled> {
@@ -220,6 +220,11 @@ pub fn within(text: Vec<u8>, opts: crate::mesac::Options, secs: u64) -> Option<C
         let _ = tx.send(c);
     });
     rx.recv_timeout(std::time::Duration::from_secs(secs)).ok()
+}
+
+/// The object compiled, or what the compiler said.
+pub fn object(c: Option<Compiled>) -> std::result::Result<Vec<u8>, String> {
+    match c { Some(Ok(Ok(o))) => o.object.ok_or(o.log), Some(Ok(Err(e))) => Err(format!("{e:#}")), _ => Err(String::new()) }
 }
 
 /// The text as the compiler reads it: CR line ends and `_` for the arrow.

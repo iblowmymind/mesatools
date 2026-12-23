@@ -604,6 +604,18 @@ impl<'c, 'a> M<'c, 'a> {
         self.procs += 1;
         let mut r = self.proc_text(e, ind + 1, nested.clone());
         if matches!(&r, Err(e) if new_values(e)) { self.cx.apart.set(true); r = self.proc_text(e, ind + 1, nested.clone()); self.cx.apart.set(false); }
+        // one that doesn't compile is there to read only
+        let left = self.u.left.borrow().get(&e).cloned();
+        let mut read = vec![];
+        let set_aside = left.is_some();
+        if set_aside && self.u.bare.borrow().contains(&e) {
+            for n in nested.drain(..) { let n = n.1.iter().find_map(|l| Some(l.trim_start().split_once(": ")?.0.to_string()).filter(|n| !n.starts_with('-'))); self.failed.push((n.unwrap_or_default(), "it is in one that doesn't compile".into())); }
+        }
+        if let (Some(why), Ok(_)) = (left, &r) {
+            if !nested.is_empty() { r = self.proc_text(e, ind + 1, vec![]); }
+            if let Ok((body, _)) = &r { read = body.iter().flat_map(|l| l.split('\n')).map(|l| format!("{pad}  -- {}", l.strip_prefix(&pad).unwrap_or(l).replace("--", "- -"))).collect(); }
+            r = Err(anyhow::anyhow!("{why}"));
+        }
         let attr = if b == lift::NO_BODY { "" } else if s.st.bb_entry(b) { "ENTRY " } else if s.st.bb_internal(b) { "INTERNAL " } else { "" };
         let public = if s.st.id_public(id) && ind == 1 { "PUBLIC " } else { "" };
         let head = format!("{pad}{}: {public}{attr}{} = {{", self.r.names.borrow().get(&id).cloned().unwrap_or_else(|| s.id(id)), s.type_text(s.st.id_type(id)));
@@ -616,7 +628,7 @@ impl<'c, 'a> M<'c, 'a> {
                 v.push(format!("{pad}-- NOT DECOMPILED: {}: {why}", s.id(id)));
                 v.push(head);
                 // what the procedures inside it use
-                if b != lift::NO_BODY {
+                if b != lift::NO_BODY && (!set_aside || !nested.is_empty()) {
                     let mut vars: Vec<Field> = s.vars(s.st.bb_local_ctx(b)).into_iter().filter(|f| !f.name.is_empty()).collect();
                     let mut ctxs = vec![s.st.bb_local_ctx(b)];
                     if !nested.is_empty() { ctxs.extend(lift::blocks_of(s, b).into_iter().map(|c| s.st.bb_local_ctx(c))); }
@@ -625,6 +637,7 @@ impl<'c, 'a> M<'c, 'a> {
                     for d in self.r.with_inits(&vars, &[]).0 { v.push(format!("{pad}  {d};")); }
                 }
                 v.extend(nested.into_iter().flat_map(|n| n.1));
+                v.extend(read);
                 v.push(format!("{pad}  ERROR;"));
                 v.push(format!("{pad}  }};"));
             }
@@ -672,6 +685,7 @@ impl<'c, 'a> M<'c, 'a> {
         self.procs += 1;
         let mut body = self.main_body(&vars);
         if matches!(&body, Err(e) if new_values(e)) { self.cx.apart.set(true); body = self.main_body(&vars); self.cx.apart.set(false); }
+        if let (Some(why), Ok(_)) = (self.u.left.borrow().get(&0), &body) { body = Err(anyhow::anyhow!("{why}")); }
         match body {
             Ok((m, i, w)) => { main = m; inits = i; with = w; }
             Err(e) => { self.failed.push((self.u.name.clone(), e.to_string())); main.push(format!("  -- NOT DECOMPILED: the main body: {e}")); }

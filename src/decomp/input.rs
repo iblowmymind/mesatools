@@ -67,6 +67,11 @@ pub struct Unit {
     pub again: bool,
     /// Other ways to write some procedures, by entry index (ways.rs).
     pub ways: std::cell::RefCell<HashMap<u32, super::ways::Way>>,
+    /// Procedures that don't compile as they would be written, and why: their
+    /// statements are given as comments.
+    pub left: std::cell::RefCell<HashMap<u32, String>>,
+    /// Those of them that go without the procedures declared in them.
+    pub bare: std::cell::RefCell<std::collections::HashSet<u32>>,
     /// How many places a procedure had for the last of its ways.
     pub places: std::cell::RefCell<HashMap<u32, u16>>,
 }
@@ -197,7 +202,7 @@ fn module_unit(b: &Bcd, m: &Module, file: &str, syms: &[SymSource]) -> Result<Un
         long_globals: m.flags & 0x0008 != 0,
         search: vec![],
         again: false,
-        ways: Default::default(), places: Default::default(),
+        ways: Default::default(), places: Default::default(), left: Default::default(), bare: Default::default(),
         compiler: (b.creator().0[2] as u32) << 16 | b.creator().0[1] as u32,
         switches: { let f = m.flag_names(); vec![('b', f.contains(&"boundsChecks")), ('n', f.contains(&"nilChecks")), ('j', f.contains(&"crossJumped")), ('s', !f.contains(&"initial")), ('o', m.flags & 0x0008 == 0)] },
     })
@@ -248,7 +253,7 @@ pub fn from_listing(text: &str, file: &str, syms: &[SymSource], want: Option<&st
             long_globals: false,
             search: vec![],
             again: false,
-            ways: Default::default(), places: Default::default(),
+            ways: Default::default(), places: Default::default(), left: Default::default(), bare: Default::default(),
             compiler: 0,
             switches: vec![],
         })));

@@ -501,7 +501,7 @@ pub fn checked(u: &Unit, bcd: &[u8]) -> Result<(Output, usize, usize), String> {
         switches: n.switches.clone(), search: u.search.clone(), source_name: n.source.0.clone(),
         object_name: n.object_name.clone(), source_version: n.source.1, object_version: n.object, compiler: n.compiler, ..Default::default()
     };
-    let compile = |t: Vec<u8>| super::check::within(t, opts.clone(), 20).and_then(|c| c.ok()?.ok()?.object);
+    let compile = |t: Vec<u8>| super::check::object(super::check::within(t, opts.clone(), 20));
     // (what the compiler says of a way that is wrong is of no use)
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
@@ -509,27 +509,99 @@ pub fn checked(u: &Unit, bcd: &[u8]) -> Result<(Output, usize, usize), String> {
     let again = compile(source_bytes(&o.text));
     std::panic::set_hook(hook);
     let Some(theirs) = side(bcd) else { return Err("it has no symbols".into()) };
-    let Some(ours) = again.and_then(|b| side(&b)) else { return Err("the source as decompiled has errors".into()) };
+    let Some(ours) = again.ok().and_then(|b| side(&b)) else { return Err("the source as decompiled has errors".into()) };
     let far = far(&theirs, &ours);
     Ok((o, far.values().filter(|&&d| d == 0).count(), theirs.procs.len()))
 }
 
+/// The procedures that the errors of a compilation are in, with the first of
+/// each; those around them where they have been left out.
+fn faults(text: &[u8], log: &str, theirs: &Side, left: &HashMap<u32, String>) -> BTreeMap<u32, String> {
+    let mut r = BTreeMap::new();
+    for l in log.lines() {
+        let l = l.trim_end().trim_end_matches(':');
+        let Some((what, at)) = l.strip_suffix(']').and_then(|l| l.rsplit_once('[')) else { continue };
+        let Ok(at) = at.parse::<usize>() else { continue };
+        if at >= text.len() || !(what.contains(", at ") || what.ends_with("Error ")) { continue; }
+        if what.contains("warning:") { continue; }
+        let what = what.rsplit_once(", at ").map_or(what, |k| k.0).trim_start_matches(|c: char| !c.is_ascii()).trim();
+        // the innermost heading that the place is under
+        let at = text[at..].iter().position(|&c| c == b'\r').map_or(text.len(), |k| at + k);
+        let before = String::from_utf8_lossy(&text[..at]);
+        let mut ind = usize::MAX;
+        let mut e = 0;
+        for l in before.rsplit('\r') {
+            let t = l.trim_start();
+            let k = l.len() - t.len();
+            if t.is_empty() || k >= ind { continue; }
+            let head = t.split_once(": ").filter(|h| h.0.chars().all(|c| c.is_ascii_alphanumeric()) && h.1.contains("= {"));
+            if let Some((n, _)) = head { if let Some(&k) = theirs.names.get(n) { e = k; if !left.contains_key(&k) { break; } } }
+            ind = k;
+        }
+        r.entry(e).or_insert_with(|| format!("it doesn't compile: {}", what.replace("--", "- -")));
+    }
+    r
+}
+
 /// The module written so that as many procedures as can be compile to what
 /// they were.  `compile` gives the object of a source text.
-pub fn module(u: &Unit, original: &[u8], compile: &dyn Fn(Vec<u8>) -> Option<Vec<u8>>) -> Output {
-    let first = emit::module(u);
+pub fn module(u: &Unit, original: &[u8], compile: &dyn Fn(Vec<u8>) -> Result<Vec<u8>, String>) -> Output {
+    let mut first = emit::module(u);
     if u.syms.is_none() { return first; }
     let Some(theirs) = side(original) else { return first };
+    // the procedures with errors are set aside, for the others' sake
+    for _ in 0..12 {
+        let text = source_bytes(&first.text);
+        let Err(log) = compile(text.clone()) else { break };
+        let bad = faults(&text, &log, &theirs, &u.left.borrow());
+        let more = bad.iter().any(|(e, _)| !u.left.borrow().contains_key(e));
+        if std::env::var_os("DECOMP_WAYS").is_some() { eprintln!("FAULTS {} {bad:?}{}", u.name, if more { String::new() } else { format!(" no others {:?}", log.lines().rev().take(6).collect::<Vec<_>>()) }); }
+        if bad.is_empty() {
+            // the compiler fails without a word: with which of them?
+            let Some((e, o)) = theirs.names.values().filter(|e| !u.left.borrow().contains_key(e)).find_map(|&e| {
+                u.left.borrow_mut().insert(e, "the compiler fails on it".into());
+                let o = emit::module(u);
+                if compile(source_bytes(&o.text)).is_ok() { return Some((e, o)); }
+                u.left.borrow_mut().remove(&e);
+                None
+            }) else { u.left.borrow_mut().clear(); return emit::module(u) };
+            if std::env::var_os("DECOMP_WAYS").is_some() { eprintln!("FAILS {} {e}", u.name); }
+            first = o;
+            break;
+        }
+        // (what is declared in one goes with it when that didn't help)
+        let bare = !more && bad.keys().fold(false, |a, e| u.bare.borrow_mut().insert(*e) || a);
+        if !more && !bare { u.left.borrow_mut().clear(); return emit::module(u); }
+        for (e, why) in bad { u.left.borrow_mut().entry(e).or_insert(why); }
+        first = emit::module(u);
+    }
     // (what could not be written is as far as can be)
-    let look = |o: &Output| compile(source_bytes(&o.text)).and_then(|b| side(&b)).map(|s| {
+    let look = |o: &Output| compile(source_bytes(&o.text)).ok().and_then(|b| side(&b)).map(|s| {
         let mut r = far(&theirs, &s);
         for (p, _) in &o.failed { if let Some(e) = theirs.names.get(p) { if r.contains_key(e) { r.insert(*e, usize::MAX); } } }
         r
     });
     let with = |w: &HashMap<u32, Way>| { *u.ways.borrow_mut() = w.clone(); u.places.borrow_mut().clear(); emit::module(u) };
-    let Some(mut now) = look(&first) else { return first };
+    let Some(mut now) = look(&first) else { u.left.borrow_mut().clear(); return emit::module(u) };
     let mut best = first;
     let mut ways: HashMap<u32, Way> = HashMap::new();
+    // some other way may have no errors
+    let left: Vec<(u32, String)> = u.left.borrow().iter().map(|k| (*k.0, k.1.clone())).collect();
+    for (e, why) in left {
+        u.left.borrow_mut().remove(&e);
+        let mut found = false;
+        for kind in ALL {
+            let mut trial = ways.clone();
+            trial.insert(e, vec![(kind, 0)]);
+            let o = with(&trial);
+            if u.places.borrow().get(&e).is_none_or(|&n| n == 0) { continue; }
+            let Some(n) = look(&o) else { continue };
+            if std::env::var_os("DECOMP_WAYS").is_some() { eprintln!("COMPILES {} {e} {kind:?}", u.name); }
+            (now, best, ways, found) = (n, o, trial, true);
+            break;
+        }
+        if !found { u.left.borrow_mut().insert(e, why); }
+    }
     let count = |e: &u32| u.places.borrow().get(e).copied().unwrap_or(0);
     for kind in ALL {
         // how many places each procedure has for it
@@ -562,7 +634,7 @@ pub fn module(u: &Unit, original: &[u8], compile: &dyn Fn(Vec<u8>) -> Option<Vec
     }
     // how often each link and global is named says where it is: the arms of
     // an IF share the same code whether they say it once or twice
-    let look = |o: &Output| compile(source_bytes(&o.text)).and_then(|b| side(&b)).map(|s| (misplaced(&theirs, &s), far(&theirs, &s)));
+    let look = |o: &Output| compile(source_bytes(&o.text)).ok().and_then(|b| side(&b)).map(|s| (misplaced(&theirs, &s), far(&theirs, &s)));
     if now.values().filter(|d| **d > 0).count() <= LEFT { if let Some((mut off, _)) = look(&best) {
         'all: for kind in PLAIN {
             if off == 0 { break; }
@@ -589,7 +661,7 @@ pub fn module(u: &Unit, original: &[u8], compile: &dyn Fn(Vec<u8>) -> Option<Vec
         }
     } }
     if std::env::var_os("DECOMP_WAYS").is_some() {
-        if let Some(s) = compile(source_bytes(&best.text)).and_then(|b| side(&b)) {
+        if let Some(s) = compile(source_bytes(&best.text)).ok().and_then(|b| side(&b)) {
             for (p, &at) in &theirs.procs {
                 let (Some(&us), Some(d)) = (s.procs.get(p), theirs.names.get(p).and_then(|e| now.get(e))) else { continue };
                 if *d == 0 || *d > 12 { continue; }

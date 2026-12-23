@@ -377,6 +377,8 @@ impl<'a> Sym<'a> {
     pub fn qualified(&self, sei: SEIndex) -> String {
         let (n, c) = (self.id(sei), self.st.id_ctx(sei));
         if !self.ctx_ok(c) { return n; }
+        // (an interface's name in another's DIRECTORY)
+        if self.home.is_some() && !self.is_type_id(sei) && self.tag(self.st.id_type(sei)) == tc::DEFINITION { return n; }
         let q = match self.st.ctx_tag(c) {
             // a variable of an INLINE procedure that was expanded here
             ctx_tag::INCLUDED if !self.st.id_constant(sei) && !self.is_type_id(sei) && !self.st.id_link_space(sei) => return n,
@@ -485,7 +487,7 @@ impl<'a> Sym<'a> {
                 format!("{m}{}", self.signature(t, d))
             }
             tc::DEFINITION => "DEFINITIONS".into(),
-            tc::UNION => self.union_text(t, d, false),
+            tc::UNION => self.union_text(t, 0, d, false),
             tc::SEQUENCE => {
                 let tag = st.seq_tag_sei(t);
                 let tt = self.type_n(st.id_type(tag), d + 1);
@@ -579,15 +581,15 @@ impl<'a> Sym<'a> {
         let ind = "  ".repeat(d as usize + 2);
         // a variant part without a tag shows no positions: none were given
         let at = md && !self.ids(st.rec_field_ctx(t)).iter().any(|&s| self.id(s).is_empty() && self.tag(st.id_type(s)) == tc::UNION && !st.union_controlled(self.under(st.id_type(s))));
-        let mut fs = self.field_list(st.rec_field_ctx(t), at, d);
+        let mut fs = self.field_list(st.rec_field_ctx(t), at, 0, d);
         if st.rec_monitored(t) && fs.first().is_some_and(|f| f.starts_with("LOCK: ")) { fs.remove(0); }
         let pre = if st.rec_monitored(t) { "MONITORED " } else if md { "MACHINE DEPENDENT " } else { "" };
         let one = fs.join(", ");
         if one.len() < 72 && !one.contains('\n') { format!("{pre}RECORD [{one}]") } else { format!("{pre}RECORD [\n{ind}{}]", fs.join(&format!(",\n{ind}"))) }
     }
-    fn field_list(&self, ctx: CTXIndex, md: bool, d: u32) -> Vec<String> {
+    fn field_list(&self, ctx: CTXIndex, md: bool, from: u32, d: u32) -> Vec<String> {
         let mut v = Vec::new();
-        let mut end = 0;
+        let mut end = from;
         for s in self.ids(ctx) {
             if self.filler(s) { continue; }
             let n = self.id(s);
@@ -600,7 +602,7 @@ impl<'a> Sym<'a> {
                 if end < at && v.is_empty() && at < 16 { v.push(format!("unused{}: {}", self.position(end, at - end), if at == 16 { "UNSPECIFIED".to_string() } else { format!("[0..{}]", (1u32 << at) - 1) })); }
                 end = at + bits;
             }
-            let text = if self.tag(ty) == tc::UNION { self.union_text(self.under(ty), d + 1, md) }
+            let text = if self.tag(ty) == tc::UNION { self.union_text(self.under(ty), a.wd * 16 + a.bd, d + 1, md) }
                 else if md && self.tag(ty) == tc::SEQUENCE { self.seq_text(self.under(ty), d + 1) }
                 else { self.type_n(ty, d + 1) };
             let p = if md && !n.is_empty() {
@@ -620,7 +622,7 @@ impl<'a> Sym<'a> {
         let c = if st.seq_controlled(t) { format!("{}{}: {tt}", self.id(tag), self.position(a.wd * 16 + a.bd, st.id_info(tag))) } else { format!("COMPUTED {tt}") };
         format!("{}SEQUENCE {c} OF {}", if st.seq_packed(t) { "PACKED " } else { "" }, self.type_n(st.seq_component_type(t), d + 1))
     }
-    fn union_text(&self, t: Ty, d: u32, md: bool) -> String {
+    fn union_text(&self, t: Ty, from: u32, d: u32, md: bool) -> String {
         let st = self.st;
         let tag = st.union_tag_sei(t);
         let tty = st.id_type(tag);
@@ -632,6 +634,7 @@ impl<'a> Sym<'a> {
                 a.len() == b.len() && a.iter().zip(&b).all(|(&x, &y)| st.id_hash(x) == st.id_hash(y))
             }
         };
+        let from = if st.union_controlled(t) { from + st.id_info(tag) } else { from };
         let tt = if own_enum { "*".to_string() } else { self.type_n(tty, d + 1) };
         let head = if st.union_controlled(t) {
             let a = BitAddress::from_unspec(st.id_value(tag));
@@ -642,7 +645,7 @@ impl<'a> Sym<'a> {
         let mut arms: Vec<(Vec<String>, String)> = Vec::new();
         for c in self.ids(st.union_case_ctx(t)) {
             let u = self.under(c);
-            let fs = if u != 0 && st.cons_tag(u) == tc::RECORD { self.field_list(st.rec_field_ctx(u), md, d + 1).join(", ") } else { String::new() };
+            let fs = if u != 0 && st.cons_tag(u) == tc::RECORD { self.field_list(st.rec_field_ctx(u), md, from, d + 1).join(", ") } else { String::new() };
             let same = u != 0 && !st.se_is_cons(st.id_info(c)); // `a, b => [...]` equates b to a
             match arms.last_mut() { Some((n, _)) if same => n.push(self.id(c)), _ => arms.push((vec![self.id(c)], fs)) }
         }
@@ -858,6 +861,17 @@ impl<'a> Sym<'a> {
                         let v: Option<Vec<String>> = items.iter().enumerate().map(|(i, &x)| self.tree_text(x, fs.get(i).map_or(0, |f| f.ty), d + 1)).collect();
                         Some(format!("[{}]", v?.join(", ")))
                     }
+                    // `[body: char[]]`
+                    nn::UNION => match st.son(n, 1).kind() {
+                        L::Symbol(s) if self.se_ok(s) => {
+                            let fs = self.fields(s);
+                            let l = st.son(n, 2);
+                            let items: Vec<Link> = match l.kind() { L::Subtree(0) => vec![], L::Subtree(m) if st.tn_name(m) == nn::LIST => (1..=st.son_count(m)).map(|i| st.son(m, i)).collect(), _ => vec![l] };
+                            let v: Option<Vec<String>> = items.iter().enumerate().map(|(i, &x)| self.tree_text(x, fs.get(i).map_or(0, |f| f.ty), d + 1)).collect();
+                            Some(format!("{}[{}]", self.id(s), v?.join(", ")))
+                        }
+                        _ => None,
+                    },
                     nn::ROWCONS => {
                         let c = if self.tag(ty) == tc::ARRAY { st.arr_component_type(self.under(ty)) } else { 0 };
                         let l = st.son(n, 2);
