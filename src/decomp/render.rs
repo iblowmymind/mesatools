@@ -2067,7 +2067,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                     let all = Rc::new(all);
                     rs.iter().all(|f| { let w = self.s.words(f.ty); let k = at; at += w; at <= n && matches!(sub_e(all.clone(), k, w), E::Loc { v, lvl: 0, n: m, .. } if (v == f.sei || v != 0 && self.s.id(v) == f.name) && m == w) }) && at == n
                 };
-                if r.is_empty() && rs.is_empty() || same { return if last { vec![] } else { one("RETURN".into()) }; }
+                if r.is_empty() || same { return if last { vec![] } else { one("RETURN".into()) }; }
                 if let ([e], true) = (&r[..], rs.len() > 1 && self.cx.sym.is_some()) {
                     let fs = self.results_of(e);
                     if fs.len() == rs.len() { let t = self.several(e, &fs); return one(if matches!(&**e, E::Call(_)) { format!("RETURN {t}") } else { format!("RETURN ({t})") }); }

@@ -760,6 +760,25 @@ impl<'a> Sym<'a> {
         let d = self.type_default_text(s);
         if d.is_empty() { self.abroad(s, |t, i| t.type_default_text(i)).unwrap_or_default() } else { d }
     }
+    /// The number of a default that is one constant.
+    pub fn default_const(&self, s: SEIndex) -> Option<u16> {
+        fn of(s: &Sym, i: SEIndex) -> Option<u16> {
+            let st = s.st;
+            if !st.id_extended(i) || st.id_constant(i) { return None; }
+            let (k, mut t) = st.find_extension(i);
+            if k != ext_type::DEFAULT && k != ext_type::VALUE { return None; }
+            for _ in 0..8 {
+                match t.kind() {
+                    L::Symbol(c) if s.se_ok(c) && st.id_constant(c) && !st.id_extended(c) && !matches!(s.tag(st.id_type(c)), tc::TRANSFER) => return Some(st.id_value(c) as u16),
+                    L::Lit(l) if st.lit_words(l).len() == 1 => return Some(st.lit_words(l)[0]),
+                    L::Subtree(n) if n != 0 && matches!(st.tn_name(n), nn::MWCONST | nn::CAST) => t = st.son(n, 1),
+                    _ => return None,
+                }
+            }
+            None
+        }
+        of(self, s)
+    }
     pub fn default_text(&self, s: SEIndex) -> String {
         if !self.st.id_extended(s) || self.st.id_constant(s) { return String::new(); }
         let (k, t) = self.st.find_extension(s);

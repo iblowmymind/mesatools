@@ -426,6 +426,37 @@ impl<'c, 'a> M<'c, 'a> {
         m
     }
 
+    /// Results without a name that get their defaults at the start: what
+    /// `RETURN` gives, with no variable for them.
+    fn unnamed_defaults(&self, t: &mut Vec<A>) {
+        let rs = self.r.results.borrow().clone();
+        if rs.is_empty() || !rs.iter().all(|f| f.name.is_empty()) { return; }
+        let mut given: Vec<X> = vec![];
+        for f in &rs {
+            let d = self.s.default_known(f.sei);
+            match t.get(given.len()) {
+                Some(A::S(_, S::Set(v, k))) if matches!(&**v, E::Tmp { .. }) && !d.is_empty() && (super::render::same_default(&self.r.expr(k, f.ty), &d) || matches!(&**k, E::K(k) if self.s.default_const(f.sei) == Some(*k))) => given.push(v.clone()),
+                _ => return,
+            }
+        }
+        fn returns(v: &mut [A], given: &[X], n: &mut u32, go: bool) {
+            for a in v { match a {
+                A::Ret(_, r) if *r == given => { *n += 1; if go { r.clear(); } }
+                A::If(_, a, b) | A::Block(_, a, b) => { returns(a, given, n, go); returns(b, given, n, go); }
+                A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => returns(b, given, n, go),
+                A::Select(_, arms, d) => { for a in arms { returns(&mut a.1, given, n, go); } returns(d, given, n, go); }
+                _ => {}
+            } }
+        }
+        let mut n = 0;
+        returns(t, &given, &mut n, false);
+        let mut uses = 0;
+        tree::each(&t[given.len()..], &mut |e| e.count(&mut |e| if let E::Tmp { id, .. } = e { if given.iter().any(|g| matches!(&**g, E::Tmp { id: i, .. } if i == id)) { uses += 1; } }));
+        if uses != n * given.len() as u32 { return; }
+        returns(t, &given, &mut n, true);
+        t.drain(..given.len());
+    }
+
     /// The text of a procedure's body: declarations and statements.
     fn proc_text(&mut self, e: u32, ind: usize, nested: Vec<String>) -> Result<(Vec<String>, bool)> {
         let start = *self.u.entries.get(e as usize).ok_or_else(|| anyhow::anyhow!("no entry point"))?;
@@ -457,6 +488,7 @@ impl<'c, 'a> M<'c, 'a> {
         let mut t = t;
         names(self, &t, &p, e);
         self.r.catches.replace(collect(&t));
+        self.unnamed_defaults(&mut t);
         // a result's default is stored first
         let rs = self.r.results.borrow().clone();
         let mut k = 0;
@@ -465,7 +497,7 @@ impl<'c, 'a> M<'c, 'a> {
             while let Some(A::S(_, S::Set(d, v))) = t.get(k) { if d0.is_empty() && super::render::var_of(d).is_some_and(|v| v == f.sei || s.id(v) == f.name) && self.r.by_type(d, v) { k += 1; } else { break; } }
             if d0.is_empty() { continue; }
             if let Some(A::S(_, S::Set(d, v))) = t.get(k) {
-                if matches!(&**d, E::Loc { v, lvl: 0, .. } if *v == f.sei || s.id(*v) == f.name) && super::render::same_default(&self.r.expr(v, f.ty), &d0) { k += 1; }
+                if matches!(&**d, E::Loc { v, lvl: 0, .. } if *v == f.sei || s.id(*v) == f.name) && (super::render::same_default(&self.r.expr(v, f.ty), &d0) || matches!(&**v, E::K(k) if s.default_const(f.sei) == Some(*k))) { k += 1; }
             }
         }
         // (inside an ENABLE too)
