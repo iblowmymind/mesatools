@@ -133,7 +133,14 @@ pub struct Block {
     pub t: T,
     /// Where catch phrases of its calls can go.
     pub x: Vec<usize>,
+    /// How the code has the test at its end.
+    pub way: Way,
 }
+
+/// What follows a conditional jump: the statements of the IF, or a jump of
+/// its own to somewhere else, `IF c THEN GO TO x`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Way { #[default] Unknown, Falls, Leaves }
 
 thread_local! {
     /// Frame words that others can reach while the procedure at hand runs

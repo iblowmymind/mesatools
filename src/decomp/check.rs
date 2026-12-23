@@ -27,6 +27,16 @@ struct Side { code: Vec<u8>, procs: BTreeMap<String, (usize, usize)>, entries: B
     /// Globals: first word, words, name.
     globals: Vec<(u32, u32, String)>, links: BTreeMap<u32, String>, signals: BTreeMap<u32, String> }
 
+impl Side {
+    /// Name the string literals in the global frame by what they say.
+    fn name_strings(&mut self, v: &emit::Strings) {
+        for &(at, n, wd) in v {
+            let text: Vec<String> = (wd..wd + n).filter_map(|k| lift::word(&self.code, k as usize)).map(|w| format!("{w:x}")).collect();
+            if !self.globals.iter().any(|g| g.0 <= at && at < g.0 + g.1) { self.globals.push((at, n, format!("[{}]", text.join(" ")))); }
+        }
+    }
+}
+
 fn side(bytes: &[u8]) -> Option<Side> {
     let b = Bcd::parse(&to_words(bytes)).ok()?;
     let (_, u) = input::from_bcd(&b, "", &[], None).into_iter().next()?;
@@ -78,7 +88,7 @@ fn one(index: &Index, path: &Path, work: &Path, show: bool) -> Report {
     let name = path.file_stem().unwrap().to_string_lossy().into_owned();
     let mut r = Report { t: Tally::default(), lines: vec![], name: name.clone(), like: vec![] };
     let Ok(bytes) = std::fs::read(path) else { return r };
-    let Some(theirs) = side(&bytes) else { return r };
+    let Some(mut theirs) = side(&bytes) else { return r };
     let Ok(n) = harness::needs(&bytes) else { return r };
     let _ = std::fs::remove_dir_all(work);
     let missing = harness::search_dir(index, &n.files, work).unwrap_or_else(|e| vec![e.to_string()]);
@@ -124,12 +134,14 @@ fn one(index: &Index, path: &Path, work: &Path, show: bool) -> Report {
         Err(p) => { r.lines.push(format!("PANIC compiling: {}", harness::panic_text(&*p))); return r; }
     };
     r.t.compiled = 1;
-    let Some(ours) = side(&obj) else { r.lines.push("our object is unreadable".into()); return r };
+    let Some(mut ours) = side(&obj) else { r.lines.push("our object is unreadable".into()); return r };
     // what our object decompiles to: the same statements and jumps, or not
     let twice = Bcd::parse(&to_words(&obj)).ok().and_then(|b| input::from_bcd(&b, "", &[], None).into_iter().next()).and_then(|u| u.1.ok()).map(|u| input::Unit { search: vec![work.to_path_buf()], ..u })
         .and_then(|u| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| emit::module(&u))).ok());
     let _ = std::fs::remove_dir_all(work);
     if let (Some(d), Some(t)) = (std::env::var_os("DECOMP_KEEP"), &twice) { let _ = std::fs::write(Path::new(&d).join(format!("{name}.again")), &t.text); let _ = std::fs::write(Path::new(&d).join(format!("{name}.bcd")), &obj); }
+    theirs.name_strings(&out.strings);
+    if let Some(t) = &twice { ours.name_strings(&t.strings); }
     let failed: Vec<&String> = out.failed.iter().map(|f| &f.0).collect();
     for (p, &at) in &theirs.procs {
         if failed.iter().any(|f| *f == p) || p == "(main body)" && failed.iter().any(|f| f.eq_ignore_ascii_case(&u.name)) { continue; }
@@ -273,22 +285,27 @@ fn meaning(s: &Side, p: (usize, usize), slots: bool) -> Vec<String> {
             ("RLILP" | "WLILP" | "RLILPF" | "RLDILP" | "WLDILP", _) => { let (a, b) = (slot(hi), slot(hi + 1)); put(format!("LLD {a} {b}")); put(format!("{} {lo}{}", match base { "RLILP" => "RL", "WLILP" => "WL", "RLDILP" => "RDL", "WLDILP" => "WDL", _ => "RLF" }, if base == "RLILPF" { format!(" {:x}", ops[1]) } else { String::new() })); }
             ("RGIP", _) => { put(format!("LG {}", global(hi))); put(format!("R {lo}")); }
             ("RGILP", _) => { put(format!("LGD {}", global(hi))); put(format!("RL {lo}")); }
-            ("BLTC" | "BLTCL", _) => {
-                // the source, the count
-                if let Some(&(c, m)) = last.last() { if let Some(&(a, wd)) = last.iter().rev().nth(1) { if c == a + 1 {
+            ("BLTC" | "BLTCL" | "BLEC" | "BLECL", _) => {
+                // the source and the count, before where it goes
+                let pair = (1..last.len()).rev().map(|k| (last[k - 1], last[k])).find(|(a, c)| c.0 == a.0 + 1 && c.1 > 0 && ((a.1 + c.1) as usize) * 2 <= s.code.len());
+                if let Some(((a, wd), (_, m))) = pair.filter(|p| p.0.0 + 16 > v.len()) {
                     let words: Vec<String> = (wd..wd + m.min(64)).filter_map(|k| lift::word(&s.code, k as usize)).map(|k| format!("{k:x}")).collect();
                     v[a].1 = format!("CODE [{}]", words.join(" "));
-                } } }
+                }
                 put(base.to_string());
             }
             ("CATCH" | "RCFS" | "CAW" | "JIB" | "JIW", _) => put(base.to_string()),
             ("R" | "RL" | "RD" | "RDL" | "W" | "WL" | "WD" | "WDL" | "PS" | "PSL" | "PSD" | "PSDL", _) => put(format!("{base} {n}")),
             (_, "R" | "RL" | "RD" | "RDL" | "W" | "WL" | "WD" | "WDL" | "PS" | "PSL" | "PSD" | "PSDL") => put(format!("{f} {n}")),
             // a constant of several words in the code
-            ("RC/L", _) if v.len() > 1 && v[v.len() - 1].1 == "ADD " => {
-                if let Some(&(a, wd)) = last.last() { if a + 2 == v.len() { v[a].1 = format!("CODE {:x}", lift::word(&s.code, wd as usize + n as usize).unwrap_or(0)); } }
+            ("RC/L", _) => {
+                if let Some(&(a, wd)) = last.iter().rev().find(|l| l.0 + 8 > v.len() && v.get(l.0 + 1).is_some_and(|t| t.1 == "ADD ")) {
+                    if v[a].1.starts_with("LI") { v[a].1 = format!("CODE {:x}", lift::word(&s.code, wd as usize + n as usize).unwrap_or(0)); }
+                }
                 put(format!("{} {}", i.name, n));
             }
+            // through the first word of the frame: a word of the frame around
+            ("AL0IB", _) => { let a = slot(0); put(format!("LL {a}")); put(format!("ADDSB {:x}", ops[0])); }
             _ => put(format!("{} {}", i.name, ops.iter().map(|b| format!("{b:x}")).collect::<Vec<_>>().join(" "))),
         }
         v.extend(new);

@@ -1147,9 +1147,10 @@ fn thread(p: &mut Proc) -> bool {
             if !pr[j].iter().all(|&q| q == i) { // merged already: its only pred was folded into i
                 break;
             }
-            let b = std::mem::replace(&mut p.b[j], Block { pc: 0, s: vec![], t: T::Never, x: vec![] });
+            let b = std::mem::replace(&mut p.b[j], Block { pc: 0, s: vec![], t: T::Never, x: vec![], way: Way::Unknown });
             p.b[i].s.extend(b.s);
             p.b[i].t = b.t;
+            p.b[i].way = b.way;
             return true;
         }
     }
@@ -1168,7 +1169,7 @@ fn shorts(p: &mut Proc) -> bool {
             let t = if first {
                 if db == other { Some(T::If(x(E::AndIf(c.clone(), d)), da, db)) } else if da == other { Some(T::If(x(E::AndIf(c.clone(), not(&d))), db, da)) } else { None }
             } else if da == other { Some(T::If(x(E::OrIf(c.clone(), d)), da, db)) } else if db == other { Some(T::If(x(E::OrIf(c.clone(), not(&d))), db, da)) } else { None };
-            if let Some(t) = t { p.b[i].t = t; p.b[k] = Block { pc: 0, s: vec![], t: T::Never, x: vec![] }; return true; }
+            if let Some(t) = t { p.b[i].t = t; p.b[i].way = p.b[k].way; p.b[k] = Block { pc: 0, s: vec![], t: T::Never, x: vec![], way: Way::Unknown }; return true; }
         }
     }
     false
@@ -1336,7 +1337,8 @@ fn pull(p: &mut Proc) -> bool {
         if n != total { continue; }
         let t = p.b[j].t.clone();
         let Some(ids) = more(&|i| t.exprs().iter().map(|e| e.uses_tmp(i)).sum()) else { continue };
-        for &q in &pr[j] { p.b[q].t = t.clone(); }
+        let way = p.b[j].way;
+        for &q in &pr[j] { p.b[q].t = t.clone(); p.b[q].way = way; }
         for id in ids { split_tmp(p, &pr[j], id); }
         return true;
     }

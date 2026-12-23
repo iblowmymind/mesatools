@@ -302,6 +302,10 @@ impl Ctx<'_> {
         for e in b.t.exprs() { self.catch(e, &mut v); }
         match &b.t {
             T::Jump(t) => v.extend(self.go(k, *t)),
+            T::If(c, a, d) if b.way != Way::Unknown && !self.header[k] && self.goes(k, *a) != self.goes(k, *d) && self.apart(k, *a, *d) && !kept(c) && !signal(c) && picks(c).is_none() && picks(&not(c)).is_none() => {
+                let (c, away, on) = if self.goes(k, *a) { (c.clone(), *a, *d) } else { (not(c), *d, *a) };
+                if b.way == Way::Leaves { v.push(A::If(c, self.go(k, away), vec![])); v.extend(self.go(k, on)); } else { v.push(A::If(not(&c), self.go(k, on), vec![])); v.extend(self.go(k, away)); }
+            }
             // the part after THEN comes first in the code
             T::If(c, a, d) if self.b[*d].pc < self.b[*a].pc && ![a, d].iter().any(|&&t| self.label[t] || self.header[t] && self.pos[t] <= self.pos[k]) => v.push(A::If(not(c), self.go(k, *d), self.go(k, *a))),
             T::If(c, a, d) => v.push(A::If(c.clone(), self.go(k, *a), self.go(k, *d))),
@@ -326,6 +330,23 @@ impl Ctx<'_> {
         }
         v
     }
+    /// Whether the way that isn't a jump away comes first in the code, and is
+    /// not a loop whose test this is.
+    fn apart(&self, k: usize, a: usize, d: usize) -> bool {
+        let (away, on) = if self.goes(k, a) { (a, d) } else { (d, a) };
+        let b = self.b;
+        let into = self.header[on] || matches!(b[on].t, T::Jump(t) if self.header[t] && self.pos[t] > self.pos[on]);
+        // (nor another test of the same value)
+        let more = matches!(&b[on].t, T::If(c, ..) | T::Switch(c, ..) if b[on].s.is_empty() && c.any(&mut |e| matches!(e, E::Bin { num: Num::Again, .. })));
+        !into && !more && (b[k].way == Way::Leaves || b[on].pc < b[away].pc || b[away].pc < b[k].pc)
+    }
+    /// Whether going to `t` is a jump away: out of a block, on in the loop.
+    fn goes(&self, from: usize, t: usize) -> bool {
+        if self.header[t] && self.pos[t] <= self.pos[from] { return true; }
+        // (the compiler makes one of several RETURNs of the same value, and
+        // tests that go to it no longer tell)
+        match &self.b[t].t { T::Ret(v) if self.b[t].s.len() < 3 => v.is_empty() && (self.label[t] || self.b[t].s.is_empty()), _ => self.label[t] }
+    }
     fn catch(&self, e: &X, v: &mut Vec<A>) {
         e.count(&mut |e| if let E::Call(c) = e { if let Some(k) = c.catch { v.push(A::Catch(k, self.extra.catches.get(&k).cloned().unwrap_or_default())); } });
     }
@@ -337,6 +358,9 @@ impl Ctx<'_> {
 }
 
 // ---------------------------------------------------------- tidying
+
+/// Whether a test is of which signal a catch phrase has.
+fn signal(c: &X) -> bool { c.any(&mut |e| matches!(e, E::Loc { lvl: 0, wd: 1, n: 2, v: 0 })) }
 
 /// Whether control can come out of the end of these statements.
 pub fn falls(v: &[A]) -> bool {
@@ -813,6 +837,8 @@ fn tidy(v: Vec<A>, fresh: &mut Seen) -> Vec<A> {
             a => out.push(a),
         }
     }
+    // `IF x THEN {...; RETURN}; RETURN`
+    if let [.., A::If(_, a, b), r] = &mut out[..] { if matches!(r, A::Ret(_, v) if v.is_empty()) && b.is_empty() && a.len() > 1 { tail(a, r, &[]); } }
     // `IF x = 1 THEN {...; RETURN}; IF x = 2 ...` that tests one value on the stack
     for i in (0..out.len().saturating_sub(1)).rev() {
         let A::If(c, a, b) = &out[i] else { continue };

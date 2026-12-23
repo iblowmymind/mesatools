@@ -439,10 +439,19 @@ impl<'c, 'a> Lifter<'c, 'a> {
             self.out = vec![];
             let bpc = leaders[b];
             let t = self.block(&f, bpc, last[b], &index)?;
-            blocks[b] = Some(Block { pc: bpc, s: std::mem::take(&mut self.out), t, x: vec![] });
+            let way = if let T::If(..) = &t {
+                let i = &f.insts[&last[b]];
+                let next = last[b] + i.len;
+                match f.insts.get(&next) {
+                    // (a jump far away is made of two, whatever the source)
+                    Some(j) if is_goto(&j.name) => if j.len == 2 && jump_target(i) == Some(next + 2) { Way::Leaves } else { Way::Unknown },
+                    _ => Way::Falls,
+                }
+            } else { Way::Unknown };
+            blocks[b] = Some(Block { pc: bpc, s: std::mem::take(&mut self.out), t, x: vec![], way });
             exits[b] = Some((self.st.clone(), self.sp));
         }
-        let mut b: Vec<Block> = blocks.into_iter().enumerate().map(|(i, b)| b.unwrap_or(Block { pc: leaders[i], s: vec![], t: T::Never, x: vec![] })).collect();
+        let mut b: Vec<Block> = blocks.into_iter().enumerate().map(|(i, b)| b.unwrap_or(Block { pc: leaders[i], s: vec![], t: T::Never, x: vec![], way: Way::Unknown })).collect();
         // set the temporaries on the way into each join
         for &j in &order {
             let Some((want, ts)) = phis.get(&j) else { continue };
@@ -470,7 +479,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
                 if matches!(b[p].t, T::Jump(_)) { b[p].s.extend(sets); }
                 else {
                     let nb = b.len();
-                    b.push(Block { pc, s: sets, t: T::Jump(j), x: vec![] });
+                    b.push(Block { pc, s: sets, t: T::Jump(j), x: vec![], way: Way::Unknown });
                     b[p].t.retarget(&mut |t| if t == j { nb } else { t });
                 }
             }

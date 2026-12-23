@@ -17,13 +17,15 @@ use std::rc::Rc;
 /// A module's text, and the procedures that could not be written.
 pub struct Output { pub text: String, pub failed: Vec<(String, String)>, pub procs: usize,
     /// The statements and jumps of each procedure written, by entry index.
-    pub texts: BTreeMap<u32, String> }
+    pub texts: BTreeMap<u32, String>,
+    /// String literals in the global frame.
+    pub strings: Strings }
 
 /// ENABLE: catch index, first pc, pc after, level.
 struct Enable { catch: u32, lo: usize, hi: usize, level: usize }
 
 /// String literals copied into a frame: word there, word in the code, count.
-type Strings = Vec<(u32, u32, u32)>;
+pub type Strings = Vec<(u32, u32, u32)>;
 
 struct M<'c, 'a> {
     gstrings: RefCell<Strings>,
@@ -655,7 +657,7 @@ impl<'c, 'a> M<'c, 'a> {
             let head = format!("  {}: ", self.r.names.borrow().get(&id).cloned().unwrap_or_else(|| s.id(id)));
             for l in out.iter_mut().filter(|l| l.starts_with(&head)) { *l = l.replacen("INTERNAL PROC", "PROC", 1); }
         }
-        Output { text: out.join("\n") + "\n", failed: std::mem::take(&mut self.failed), procs: self.procs, texts: std::mem::take(&mut self.texts) }
+        Output { text: out.join("\n") + "\n", failed: std::mem::take(&mut self.failed), procs: self.procs, texts: std::mem::take(&mut self.texts), strings: self.gstrings.take() }
     }
 
     /// A module without symbols: its procedures as statements, with names made
@@ -708,7 +710,7 @@ impl<'c, 'a> M<'c, 'a> {
         out.extend(procs.into_iter().flatten());
         out.extend(main);
         out.push("  END.".into());
-        Output { text: out.join("\n") + "\n", failed: std::mem::take(&mut self.failed), procs: self.procs, texts: std::mem::take(&mut self.texts) }
+        Output { text: out.join("\n") + "\n", failed: std::mem::take(&mut self.failed), procs: self.procs, texts: std::mem::take(&mut self.texts), strings: self.gstrings.take() }
     }
     /// The parameters and results, and the statements.
     fn bare_body(&mut self, e: u32, pc: usize) -> Result<(String, Vec<String>)> {
