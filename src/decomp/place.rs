@@ -114,7 +114,12 @@ impl<'a> Cx<'a> {
         match c {
             Callee::Entry(e) => self.procs.get(e).map_or(0, |&id| s.st.id_type(id)),
             Callee::Link(n) => s.link_id(*n as usize).map_or(0, |id| s.st.id_type(id)),
-            Callee::Value(v) => { let t = self.ty(v); self.alone(t).map_or(t, |f| f.ty) }
+            Callee::Value(v) => {
+                let t = self.ty(v);
+                // (which variant it is in isn't known yet while the code is read)
+                let vague = self.variants.borrow().is_empty() && self.place(v, 0).is_some_and(|p| p.sel.iter().any(|x| matches!(x, Sel::Variant(_))));
+                match self.alone(t) { Some(_) if vague => 0, Some(f) => f.ty, None => t }
+            }
             Callee::Sys(_) => 0,
         }
     }

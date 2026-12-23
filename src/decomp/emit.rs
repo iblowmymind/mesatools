@@ -659,6 +659,11 @@ impl<'c, 'a> M<'c, 'a> {
         let ops = self.cx.ops.borrow();
         for (n, d) in ops.iter() { out.push(format!("  {n}: {d};")); }
         if !ops.is_empty() { out.push(String::new()); }
+        // what the module's own code declares inside
+        if root != lift::NO_BODY {
+            let mut seen: BTreeSet<String> = ids.iter().map(|&i| s.id(i)).collect();
+            for c in lift::all_blocks(s, root) { for l in self.local_types(st.bb_local_ctx(c), "  ") { if l.split(':').next().is_some_and(|n| seen.insert(n.trim().to_string())) { out.push(l); } } }
+        }
         let mut was_proc = false;
         for (_, l) in items { let p = l.len() > 1; if p && !was_proc && !out.last().is_some_and(|l| l.is_empty()) { out.push(String::new()); } was_proc = p; out.extend(l); }
         if !main.is_empty() { if !out.last().is_some_and(|l| l.is_empty()) { out.push(String::new()); } out.extend(main); }

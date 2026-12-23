@@ -112,6 +112,12 @@ pub fn blocks_of(s: &Sym, b: u32) -> Vec<u32> {
     for c in sons(s, b) { if s.st.bb_kind(c) == body::OTHER { v.push(c); v.extend(blocks_of(s, c)); } }
     v
 }
+/// The same with those in catch phrases, and the catch phrases themselves.
+pub fn all_blocks(s: &Sym, b: u32) -> Vec<u32> {
+    let mut v = vec![];
+    for c in sons(s, b) { if s.st.bb_kind(c) == body::OTHER || s.st.bb_nesting(c) == body::CATCH { v.push(c); v.extend(all_blocks(s, c)); } }
+    v
+}
 /// Whether a body has procedures inside it.
 pub fn has_inner(s: &Sym, b: u32) -> bool {
     sons(s, b).into_iter().any(|c| if s.st.bb_kind(c) == body::CALLABLE && s.st.bb_nesting(c) != body::CATCH { !s.st.bb_inline(c) } else { has_inner(s, c) })

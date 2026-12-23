@@ -736,6 +736,7 @@ impl<'a> Sym<'a> {
                 let info = st.tn_info(n);
                 let bin = |op: &str| -> Option<String> { Some(format!("({} {op} {})", k(1, info)?, k(2, info)?)) };
                 match st.tn_name(n) {
+                    nn::NIL if self.words(ty) == 2 && (self.is_unspec(ty) || self.is_num(ty)) => Some("LONG[NIL]".into()),
                     nn::NIL => Some("NIL".into()),
                     nn::VOID => Some("NULL".into()),
                     nn::ALL => { let c = if self.tag(ty) == tc::ARRAY { st.arr_component_type(self.under(ty)) } else { 0 }; Some(format!("ALL[{}]", k(1, c)?)) }
@@ -807,6 +808,7 @@ impl<'a> Sym<'a> {
             tc::BASIC if self.is_signed(t) => signed_dec(v, true),
             tc::BASIC => num(v),
             tc::REF if v == 0 => "NIL".into(),
+            tc::ZONE if v == 0 => "NIL".into(),
             tc::RECORD | tc::ARRAY | tc::REF | tc::RELATIVE | tc::TRANSFER | tc::OPAQUE => format!("LOOPHOLE[{}, {}]", num(v), self.type_text(t)),
             _ => num(v),
         }
