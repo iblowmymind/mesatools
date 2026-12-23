@@ -1159,7 +1159,9 @@ pub fn case(e: &E) -> Option<E> {
         let Some(r) = l.add(c, a, b, n) else { break };
         (arms, rest) = (l.arms, r);
     }
-    if arms.len() < 2 || arms.len() == given { return None; }
+    // (one arm for several values too)
+    let several = || arms.len() == 1 && arms[0].0.len() > 1 && matches!(e, E::Cond { c, .. } if picks(c).is_some() || picks(&not(c)).is_some());
+    if arms.len() == given || arms.len() < 2 && !several() { return None; }
     Some(E::Case { on: Some(on), arms, other: rest, n })
 }
 
