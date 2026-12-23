@@ -108,14 +108,14 @@ impl<'c, 'a> Ren<'c, 'a> {
 
     /// A procedure of Inline, or one like it declared here.
     fn inline(&self, name: &str, args: &str, res: &str, bytes: &[&[u8]]) -> String {
-        if let Some(id) = self.s.included("Inline", name) { return self.s.qualified(id); }
+        if let Some(n) = self.s.named("Inline", name) { return n; }
         self.op(name, args, res, bytes)
     }
 
     /// Inline's LowHalf or HighHalf, or one like it.
     fn half(&self, low: bool) -> String {
         let (name, field) = if low { ("LowHalf", "low") } else { ("HighHalf", "high") };
-        if let Some(id) = self.s.included("Inline", name) { return self.s.qualified(id); }
+        if let Some(n) = self.s.named("Inline", name) { return n; }
         self.long_words();
         self.cx.ops.borrow_mut().insert(name.into(), format!("PROCEDURE [u: LONG UNSPECIFIED] RETURNS [UNSPECIFIED] = INLINE {{RETURN[LOOPHOLE[u, LongWords].{field}]}}"));
         name.into()
@@ -1517,6 +1517,22 @@ impl<'c, 'a> Ren<'c, 'a> {
         let ty = self.cx.result_ty(c);
         let close = |a: String| -> String { if catch.is_empty() { format!("[{a}]") } else if a.is_empty() { format!("[{}]", catch.trim_start()) } else { format!("[{a}{catch}]") } };
         match &c.to {
+            Callee::Inline(k) => {
+                let i = &self.cx.inlines[*k as usize];
+                let mut a: Vec<String> = i.params.iter().zip(&c.args).map(|(p, a)| {
+                    let zero = matches!(&**a, E::K(0) | E::KK(0)) || matches!(&**a, E::Lp(z) if matches!(**z, E::K(0)));
+                    if zero && matches!(p.default.as_str(), " ← NIL" | " ← LONG[NIL]" | " ← 0") { return p.default[" ← ".len()..].to_string(); }
+                    if p.ty != 0 { return self.given(a, p.ty); }
+                    if p.num && p.words == 2 && !p.text.contains("UNSPECIFIED") { return self.long(a, ANY); }
+                    let x = self.val(a, 0);
+                    if x.ty != 0 && s.type_text(x.ty) == p.text || p.num && x.fits { x.s } else { format!("LOOPHOLE[{}]", x.s) }
+                }).collect();
+                while let (Some(l), Some(p)) = (a.last(), i.params.get(a.len().wrapping_sub(1))) { if same_default(l, &p.default) { a.pop(); } else { break; } }
+                if i.private { s.shares.borrow_mut().insert(i.module.clone()); }
+                s.used.borrow_mut().insert(i.module.clone());
+                let t = format!("{}.{}{}", i.module, i.name, close(a.join(", ")));
+                v(t, PRIM, ty)
+            }
             Callee::Sys(k) => match *k {
                 SYS_NEW => {
                     let z = self.at(&c.args[0], 0, PRIM);
@@ -2247,7 +2263,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 // raw words take the type of the value
                 if ty == 0 || self.s.is_unspec(ty) && t.starts_with("LOOPHOLE[") { let w = self.cx.ty(x); if w != 0 && self.s.words(w) == n && !self.transient(w) && (matches!(&**d, E::Mem { .. }) || n > 2) { let y = self.storage(d, w); if y.ty != 0 { t = y.s; ty = y.ty; } } }
                 let ty = if ty != 0 && self.s.words(ty) != n && !(self.s.words(ty) == 1 && n == 1) { 0 } else { ty };
-                vec![format!("{t} ← {}", if ty == 0 { let y = self.expr(x, ty); if t.ends_with("LONG UNSPECIFIED]^") && self.s.tag(self.cx.ty(x)) == tc::TRANSFER { format!("LOOPHOLE[{y}, LONG UNSPECIFIED]") } else if !t.ends_with(".BASE") { y } else if y == "LONG[0]" { "NIL".into() } else if y.contains("NEW[") || matches!(&**x, E::Bin { .. }) { format!("LOOPHOLE[{}]", y.replace("THEN LONG[0] ELSE", "THEN NIL ELSE")) } else { y } } else { self.given(x, ty) })]
+                vec![format!("{t} ← {}", if ty == 0 { let y = self.expr(x, ty); if self.foreign(x) { format!("LOOPHOLE[{y}, {}]", raw_type(n)) } else if t.ends_with("LONG UNSPECIFIED]^") && self.s.tag(self.cx.ty(x)) == tc::TRANSFER { format!("LOOPHOLE[{y}, LONG UNSPECIFIED]") } else if !t.ends_with(".BASE") { y } else if y == "LONG[0]" { "NIL".into() } else if y.contains("NEW[") || matches!(&**x, E::Bin { .. }) { format!("LOOPHOLE[{}]", y.replace("THEN LONG[0] ELSE", "THEN NIL ELSE")) } else { y } } else { self.given(x, ty) })]
             }
             S::Extract(ds, x) => {
                 let fs = self.results_of(x);
@@ -2315,6 +2331,8 @@ impl<'c, 'a> Ren<'c, 'a> {
         if s.assignable(to, from) || s.words(to) != s.words(from) { return false; }
         match (s.referent(to), s.referent(from)) { (Some(p), Some(q)) => !s.is_unspec(p.0) && !s.is_unspec(q.0) && !s.same(p.0, q.0) && s.enough(p.0) && s.enough(q.0), (None, None) => s.tag(s.range_root(to)) != s.tag(s.range_root(from)), _ => true }
     }
+    /// A value of a type that this module has no name for.
+    fn foreign(&self, e: &X) -> bool { matches!(&**e, E::Call(c) if matches!(c.to, Callee::Inline(k) if self.cx.inlines[k as usize].results.first().is_some_and(|r| r.ty == 0 && !r.num))) }
     fn call_results(&self, c: &Call) -> Vec<Field> {
         let t = match &c.to {
             Callee::Sys(0o41) => c.args.last().map_or(0, |d| self.cx.ty(d)),

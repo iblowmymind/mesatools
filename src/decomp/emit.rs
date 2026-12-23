@@ -55,7 +55,8 @@ pub fn module(u: &Unit) -> Output {
     let st = match &u.syms { Some(s) => s, None => { own = super::nosym::table(u); &own } };
     let mut s = Sym::new(st);
     s.search = u.search.clone();
-    let cx = Cx::new(u, u.syms.as_ref().map(|_| &s));
+    let mut cx = Cx::new(u, u.syms.as_ref().map(|_| &s));
+    if u.syms.is_some() { cx.inlines = super::inl::find(u, &s); }
     let (catch_pcs, enables) = catch_table(u);
     let r = Ren::new(&cx, &s);
     let mut m = M { gstrings: Default::default(), u, s: &s, cx: &cx, r, catch_pcs, enables, failed: vec![], procs: 0, outside: Default::default(), inside: Default::default(), texts: BTreeMap::new(), caught: Default::default(), descs: Default::default(), locks: None };
@@ -198,6 +199,7 @@ impl<'c, 'a> M<'c, 'a> {
         }
         super::opt::run(self.cx, &mut p)?;
         super::opt::reduce(&mut p);
+        super::inl::calls(self.cx, &mut p);
         far_strings(&mut p, outer);
         if let Kind::Catch(k) = kind { self.caught.borrow_mut().insert(k, p.clone()); }
         let extra = Extra { catches: phrases, enables: en.iter().map(|e| (e.catch, e.lo, e.hi)).collect(), spill: Default::default() };

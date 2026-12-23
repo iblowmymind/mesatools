@@ -498,7 +498,7 @@ fn gotos(v: &[A], m: &mut BTreeMap<usize, usize>, top: bool) {
 fn calls(a: &A, lo: usize, hi: usize) -> bool {
     let mut n = false;
     let one = std::slice::from_ref(a);
-    each(one, &mut |e| n |= e.any(&mut |e| matches!(e, E::Call(c) if (c.pc as usize) < lo || c.pc as usize >= hi)));
+    each(one, &mut |e| n |= e.any(&mut |e| matches!(e, E::Call(c) if !(c.pc == 0 && matches!(c.to, Callee::Inline(_))) && ((c.pc as usize) < lo || c.pc as usize >= hi))));
     n
 }
 

@@ -1,0 +1,313 @@
+//! Calls of other modules' INLINE procedures.  The compiler expands them where
+//! they are, but a module's symbols keep the names it used of each interface,
+//! so the procedures are known.  Each is compiled by itself, in a procedure
+//! that only returns its call, and lifted like any other code: that is the
+//! pattern looked for in the module's own procedures.
+
+use super::input::{self, Unit};
+use super::ir::*;
+use super::lift::{Kind, Lifter};
+use super::place::Cx;
+use super::sym::*;
+use crate::bcd::Bcd;
+use crate::mesac::symtab::*;
+use crate::words::to_words;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
+
+/// What a parameter or result is of: its type here (0: the module has no name
+/// for it), its words, and whether any number will do.
+#[derive(Clone, Debug)]
+pub struct Item { pub name: String, pub default: String, pub ty: Ty, pub words: u32, pub num: bool, pub text: String }
+
+pub struct Inline {
+    /// As the module names it: `Space.PageFromLongPointer`.
+    pub module: String,
+    pub name: String,
+    pub params: Vec<Item>,
+    pub results: Vec<Item>,
+    /// Its statements and results, with a temporary `HOLE + n` for parameter n.
+    pub s: Vec<S>,
+    pub ret: Vec<X>,
+    pub weight: i32,
+    /// Not PUBLIC: the module that uses it SHARES the interface.
+    pub private: bool,
+}
+
+/// Temporaries that stand for the parameters of a pattern.
+pub const HOLE: u32 = 1 << 30;
+
+/// One procedure to try, before it is compiled.
+struct Try { module: String, real: String, name: String, private: bool, params: Vec<Item>, results: Vec<Item>, used: BTreeSet<String>, shares: BTreeSet<String> }
+
+/// The INLINE procedures of other modules that this one used, as patterns.
+pub fn find(u: &Unit, s: &Sym) -> Vec<Inline> {
+    if s.search.is_empty() { return vec![]; }
+    let mut tries = vec![];
+    let names = s.names();
+    for (module, real, o) in s.interfaces() {
+        if !s.imported(&module) { continue; }
+        let mut t = Sym::new(&o);
+        t.set_home(&real);
+        for i in t.ids(t.outer_ctx()) {
+            let n = t.id(i);
+            let ty = t.st.id_type(i);
+            if !t.st.id_constant(i) || t.is_type_id(i) || t.mode(ty) != xm::PROC || !names.contains(&n) { continue; }
+            let (Some(a), Some(r)) = (t.args(ty, false), t.args(ty, true)) else { continue };
+            t.used.borrow_mut().clear();
+            t.shares.borrow_mut().clear();
+            let mut item = |f: &Field| Item { name: f.name.clone(), default: t.default_text(f.sei), ty: here(s, &t, &real, f.ty), words: t.words(f.ty), num: t.is_num(f.ty), text: t.type_text(f.ty) };
+            let (params, results): (Vec<Item>, Vec<Item>) = (a.iter().map(&mut item).collect(), r.iter().map(&mut item).collect());
+            if !t.st.id_public(i) { t.shares.borrow_mut().insert(real.clone()); }
+            tries.push(Try { module: module.clone(), real: real.clone(), name: n, private: !t.st.id_public(i), params, results, used: t.used.borrow().clone(), shares: t.shares.borrow().clone() });
+        }
+    }
+    let mut out = vec![];
+    for (t, body) in compiled(u, tries, s) {
+        let Some((st, ret)) = body else { continue };
+        let (mut weight, mut holes) = (0, BTreeSet::new());
+        for e in st.iter().flat_map(|s| s.exprs()).chain(ret.iter()) { e.count(&mut |e| { match e { E::Tmp { id, .. } if *id >= HOLE => { holes.insert(*id - HOLE); } E::Tmp { .. } => weight -= 1000, E::K(_) | E::KK(_) | E::Cat(_) | E::Sub { .. } | E::Lp(_) | E::Lint(_) => {} _ => weight += 1 } }); }
+        // one that does nothing, or not with all it is given, can't be told
+        if weight <= 0 || holes.len() != t.params.len() || t.results.len() > 1 { continue; }
+        // calls of one procedure with the same arguments are that procedure's
+        if let ([S::Do(e)], []) | ([], [e]) = (&st[..], &ret[..]) { if weight == 1 && matches!(&**e, E::Call(c) if c.args.iter().all(|a| matches!(&**a, E::Tmp { .. }))) { continue; } }
+        out.push(Inline { module: t.module, name: t.name, params: t.params, results: t.results, s: st, ret, weight, private: t.private });
+    }
+    out.sort_by_key(|i| std::cmp::Reverse(i.weight));
+    out
+}
+
+/// A type of another module, in this one's symbols.
+fn here(s: &Sym, t: &Sym, real: &str, ty: Ty) -> Ty {
+    if ty == 0 { return 0; }
+    if !t.st.se_is_cons(ty) {
+        let c = t.st.id_ctx(ty);
+        let m = if c == t.outer_ctx() { Some(real.to_string()) } else { t.real_module(c) };
+        if let Some(i) = m.and_then(|m| s.included(&m, &t.id(ty))) { return i; }
+    }
+    let u = t.under(ty);
+    [T_BOOL, T_CHAR, T_INT, T_CARD, T_UNSPEC, T_REAL, T_STRING].into_iter().find(|&k| u != 0 && t.under(k) == u).unwrap_or(0)
+}
+
+type Body = Option<(Vec<S>, Vec<X>)>;
+
+/// Compile the procedures' calls, and lift them.
+fn compiled(u: &Unit, mut v: Vec<Try>, s: &Sym) -> Vec<(Try, Body)> {
+    let mut out = vec![];
+    for round in 0..6 {
+        if v.is_empty() { break; }
+        let (mut dir, mut imports, mut shares) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        for t in &v { dir.insert(t.real.clone()); dir.extend(t.used.iter().cloned()); imports.insert(t.real.clone()); shares.extend(t.shares.iter().cloned()); }
+        dir.extend(shares.iter().cloned());
+        let list = |x: &BTreeSet<String>| x.iter().cloned().collect::<Vec<_>>().join(", ");
+        let mut text = format!("DIRECTORY {};\nInlines0: PROGRAM IMPORTS {}{} = {{\n", list(&dir), list(&imports), if shares.is_empty() { String::new() } else { format!(" SHARES {}", list(&shares)) });
+        for (k, t) in v.iter().enumerate() {
+            let p: Vec<String> = t.params.iter().enumerate().map(|(i, p)| format!("a{i}: {}", p.text)).collect();
+            let r: Vec<String> = t.results.iter().map(|p| p.text.clone()).collect();
+            let a: Vec<String> = (0..p.len()).map(|i| format!("a{i}")).collect();
+            let call = format!("{}.{}[{}]", t.real, t.name, a.join(", "));
+            text += &format!("  P{k}x: PROCEDURE [{}]{} = {{{}}};\n", p.join(", "), if r.is_empty() { String::new() } else { format!(" RETURNS [{}]", r.join(", ")) }, if r.is_empty() { call } else { format!("RETURN[{call}]") });
+        }
+        text += "  }.\n";
+        let opts = crate::mesac::Options { switches: u.switches.clone(), search: s.search.clone(), source_name: "Inlines0.mesa".into(), object_name: "Inlines0.bcd".into(), compiler: u.compiler, ..Default::default() };
+        let src = super::check::source_bytes(&text);
+        let c = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::mesac::compile(&src, &opts)));
+        let (obj, log) = match c { Ok(Ok(o)) => (o.object, o.log), Ok(Err(e)) => (None, format!("{e:#}")), Err(_) => (None, String::new()) };
+        if let Some(b) = obj { let l = lifted(&b, v.len(), s); out.extend(v.into_iter().zip(l)); break; }
+        // leave out what doesn't compile
+        let mut bad: BTreeSet<usize> = BTreeSet::new();
+        for w in log.split("at P").skip(1) { if let Some(k) = w.split_once('x').and_then(|k| k.0.parse().ok()) { bad.insert(k); } }
+        if bad.is_empty() { break; }
+        let mut k = 0;
+        v.retain(|_| { k += 1; !bad.contains(&(k - 1)) });
+    }
+    out
+}
+
+fn lifted(obj: &[u8], n: usize, s: &Sym) -> Vec<Body> {
+    let none = || (0..n).map(|_| None).collect();
+    let Ok(b) = Bcd::parse(&to_words(obj)) else { return none() };
+    let Some((_, Ok(u))) = input::from_bcd(&b, "", &[], None).into_iter().next() else { return none() };
+    let Some(st) = &u.syms else { return none() };
+    let y = Sym::new(st);
+    let cx = Cx::new(&u, Some(&y));
+    // links are the module's own, by name
+    let mut links: HashMap<u32, u32> = HashMap::new();
+    let theirs: BTreeMap<String, u32> = (0..256).filter_map(|k| Some((s.link_name(k)?, k as u32))).collect();
+    for k in 0..256 { if let Some(m) = y.link_name(k).and_then(|n| theirs.get(&n)) { links.insert(k as u32, *m); } }
+    (0..n).map(|k| {
+        let (&e, &id) = cx.procs.iter().find(|p| y.id(*p.1) == format!("P{k}x"))?;
+        let body = super::lift::bodies(&y).into_iter().find(|&b| st.bb_id(b) == id)?;
+        let mut p = Lifter::lift(&cx, Kind::Proc(e), *u.entries.get(e as usize)?, body, &[]).ok()?;
+        super::opt::run(&cx, &mut p).ok()?;
+        super::opt::reduce(&mut p);
+        let [b] = &p.b[..] else { return None };
+        let T::Ret(ret) = &b.t else { return None };
+        let params = y.args(st.id_type(id), false)?;
+        let at: Vec<u32> = params.iter().map(|f| y.word_of(f.sei)).collect();
+        let ok = std::cell::Cell::new(true);
+        let pat = |e: &X| pattern(e, &params, &at, &links, &ok);
+        let r = (b.s.iter().map(|s| s.1.map(&mut |e| pat(e))).collect(), ret.iter().map(pat).collect());
+        ok.get().then_some(r)
+    }).collect()
+}
+
+/// An expression of the procedure compiled alone, as a pattern.
+fn pattern(e: &X, params: &[Field], at: &[u32], links: &HashMap<u32, u32>, ok: &std::cell::Cell<bool>) -> X {
+    let link = |n: u32| links.get(&n).copied().unwrap_or_else(|| { ok.set(false); 0 });
+    match &**e {
+        E::Loc { lvl: 0, wd, n, v } if *v != 0 => {
+            let Some((i, f)) = params.iter().enumerate().find(|p| p.1.sei == *v) else { ok.set(false); return e.clone() };
+            let w = f.bits / 16;
+            let h = x(E::Tmp { id: HOLE + i as u32, n: w });
+            if *n == w { return h; }
+            // the parameters are one after the other in the frame
+            let first = at.get(i).copied().unwrap_or(0);
+            if *wd < first || wd + n > first + w { ok.set(false); return e.clone(); }
+            x(E::Sub { e: h, off: wd - first, n: *n })
+        }
+        E::Loc { .. } | E::Glo { .. } | E::LA { .. } | E::GA { .. } | E::Code { .. } | E::CodeAddr(_) | E::Str { .. } | E::PDesc(_) | E::SDesc(_) | E::Room(_) => { ok.set(false); e.clone() }
+        E::Link(n) => x(E::Link(link(*n))),
+        E::Call(c) => {
+            let mut c = (**c).clone();
+            c.pc = 0;
+            if c.catch.is_some() { ok.set(false); }
+            c.args = c.args.iter().map(|a| pattern(a, params, at, links, ok)).collect();
+            c.to = match &c.to { Callee::Link(n) => Callee::Link(link(*n)), Callee::Entry(_) => { ok.set(false); c.to.clone() } Callee::Value(v) => Callee::Value(pattern(v, params, at, links, ok)), t => t.clone() };
+            x(E::Call(Rc::new(c)))
+        }
+        _ => x(e.map(&mut |k| pattern(k, params, at, links, ok))),
+    }
+}
+
+// ------------------------------------------------------------ matching
+
+/// Write the calls of `cx.inlines` where their code is.
+pub fn calls(cx: &Cx, p: &mut super::lift::Proc) {
+    if cx.inlines.is_empty() { return; }
+    for b in p.b.iter_mut() {
+        // those that are statements
+        for (k, i) in cx.inlines.iter().enumerate().filter(|i| !i.1.s.is_empty()) {
+            let mut at = 0;
+            while at + i.s.len() <= b.s.len() {
+                let mut m = vec![None; i.params.len()];
+                let n = i.s.len();
+                if !i.s.iter().zip(&b.s[at..at + n]).all(|(p, s)| statement(p, &s.1, &mut m)) { at += 1; continue; }
+                let end = b.s[at + n - 1].0;
+                let pc = pc_of(&b.s[at..at + n].iter().flat_map(|s| s.1.exprs()).collect::<Vec<_>>());
+                match &i.ret[..] {
+                    [] => {
+                        let Some(c) = call(k as u32, m, 0, pc) else { at += 1; continue };
+                        b.s.splice(at..at + n, [(end, S::Do(c))]);
+                    }
+                    // its value is in the statement after
+                    [r] => {
+                        let mut hit = None;
+                        let mut f = |e: &X| -> X { let v = value(r, e, &mut hit, &|m2| { let mut m = m.clone(); let y = unify(r, m2, &mut m); (y && m.iter().all(|a| a.is_some())).then_some(m) }); v.map_or(e.clone(), |m| call(k as u32, m, r.words(), pc).unwrap_or(e.clone())) };
+                        if let Some((_, s)) = b.s.get(at + n) { let t = s.map(&mut f); if t.exprs().iter().any(|e| e.any(&mut |e| matches!(e, E::Call(c) if c.to == Callee::Inline(k as u32)))) { let pc = b.s[at + n].0; b.s.splice(at..at + n + 1, [(pc, t)]); } }
+                        else { let t = b.t.map(&mut f); if t.exprs().iter().any(|e| e.any(&mut |e| matches!(e, E::Call(c) if c.to == Callee::Inline(k as u32)))) { b.t = t; b.s.truncate(at); } }
+                    }
+                    _ => {}
+                }
+                at += 1;
+            }
+        }
+        for (_, s) in b.s.iter_mut() { *s = s.map(&mut |e| expr(cx, e)); }
+        b.t = b.t.map(&mut |e| expr(cx, e));
+    }
+}
+
+/// The first place in `e` that `r` is.
+fn value(_r: &X, e: &X, hit: &mut Option<()>, f: &dyn Fn(&X) -> Option<Vec<Option<X>>>) -> Option<Vec<Option<X>>> {
+    if hit.is_some() { return None; }
+    let m = f(e)?;
+    *hit = Some(());
+    Some(m)
+}
+
+/// (`pc`: where the first call in its code is, which says what ENABLE it is in)
+fn call(k: u32, m: Vec<Option<X>>, n: u32, pc: u32) -> Option<X> {
+    let args: Vec<X> = m.into_iter().collect::<Option<_>>()?;
+    Some(x(E::Call(Rc::new(Call { to: Callee::Inline(k), args, n, catch: None, pc }))))
+}
+fn pc_of(es: &[&X]) -> u32 { let mut pc = 0; for e in es { e.count(&mut |e| if let E::Call(c) = e { if pc == 0 { pc = c.pc; } }); } pc }
+
+fn expr(cx: &Cx, e: &X) -> X {
+    for (k, i) in cx.inlines.iter().enumerate() {
+        let ([], [r]) = (&i.s[..], &i.ret[..]) else { continue };
+        if std::mem::discriminant(&**r) != std::mem::discriminant(&**e) { continue; }
+        let mut m = vec![None; i.params.len()];
+        if !unify(r, e, &mut m) || !sure(cx, i, &m) { continue; }
+        let m = m.into_iter().map(|a| a.map(|a| expr(cx, &a))).collect();
+        if let Some(c) = call(k as u32, m, r.words(), pc_of(&[e])) { return c; }
+    }
+    x(e.map(&mut |k| expr(cx, k)))
+}
+
+/// Whether what little an INLINE does must be its: the arguments' types say so.
+fn sure(cx: &Cx, i: &Inline, m: &[Option<X>]) -> bool {
+    if i.weight > 2 { return true; }
+    let Some(s) = cx.sym else { return false };
+    if i.ret.iter().any(|r| r.any(&mut |e| matches!(e, E::Inst { .. } | E::Call(_) | E::Link(_)))) { return true; }
+    let far = i.ret.iter().any(|r| r.any(&mut |e| matches!(e, E::Mem { .. })));
+    i.params.iter().zip(m).all(|(p, a)| {
+        let Some(a) = a else { return false };
+        let t = cx.ty(a);
+        if t == 0 { return false; }
+        s.type_text(t) == p.text && p.text.contains('.') || !far && !p.num && s.referent(t).is_some()
+    })
+}
+
+fn statement(p: &S, s: &S, m: &mut Vec<Option<X>>) -> bool {
+    match (p, s) {
+        (S::Set(a, b), S::Set(c, d)) => unify(a, c, m) && unify(b, d, m),
+        (S::Do(a), S::Do(b)) => unify(a, b, m),
+        _ => false,
+    }
+}
+
+/// Whether `e` is what the pattern `p` says, with `m` for its parameters.
+fn unify(p: &X, e: &X, m: &mut Vec<Option<X>>) -> bool {
+    let mut bind = |i: u32, v: X| match &mut m[i as usize] { Some(w) => *w == v, w => { *w = Some(v); true } };
+    match (&**p, &**e) {
+        (E::Tmp { id, n }, _) if *id >= HOLE => e.words() == *n && bind(id - HOLE, e.clone()),
+        (E::Sub { e: h, off, n }, _) if matches!(&**h, E::Tmp { id, .. } if *id >= HOLE) => {
+            let E::Tmp { id, n: w } = &**h else { return false };
+            if e.words() != *n { return false; }
+            let v = match &**e {
+                E::Sub { e: a, off: o, n: k } if o == off && k == n && a.words() == *w => a.clone(),
+                E::Loc { lvl, wd, v, .. } if *v != 0 && wd >= off => x(E::Loc { lvl: *lvl, wd: wd - off, n: *w, v: *v }),
+                E::Glo { wd, .. } if wd >= off => x(E::Glo { wd: wd - off, n: *w }),
+                E::Mem { p, off: o, .. } if o >= off => x(E::Mem { p: p.clone(), off: o - off, n: *w }),
+                _ => return false,
+            };
+            bind(id - HOLE, v)
+        }
+        (E::Call(a), E::Call(b)) => {
+            if a.n != b.n || b.catch.is_some() || a.args.len() != b.args.len() { return false; }
+            match (&a.to, &b.to) { (Callee::Value(f), Callee::Value(g)) => if !unify(f, g, m) { return false; }, (f, g) => if f != g { return false; } }
+            a.args.iter().zip(&b.args).all(|(a, b)| unify(a, b, m))
+        }
+        _ => {
+            if std::mem::discriminant(&**p) != std::mem::discriminant(&**e) { return false; }
+            let (a, b) = (p.kids(), e.kids());
+            if a.len() != b.len() { return false; }
+            if a.is_empty() { return p == e; }
+            // the same but for the operands
+            let same = match (&**p, &**e) {
+                (E::Mem { off, n, .. }, E::Mem { off: o, n: k, .. }) => off == o && n == k,
+                (E::Bits { pos, size, .. }, E::Bits { pos: o, size: k, .. }) => pos == o && size == k,
+                (E::Sub { off, n, .. }, E::Sub { off: o, n: k, .. }) => off == o && n == k,
+                (E::Byte { off, .. }, E::Byte { off: o, .. }) => off == o,
+                (E::All(_, n), E::All(_, k)) => n == k,
+                (E::Bin { op, num, w, .. }, E::Bin { op: o, num: k, w: v, .. }) => op == o && w == v && (num == k || op == &Op::Eq || op == &Op::Ne),
+                (E::LDiv { rem, .. }, E::LDiv { rem: r, .. }) => rem == r,
+                (E::Row { st, n, .. }, E::Row { st: t, n: k, .. }) => n == k && st.iter().zip(t).all(|(a, b)| (a.0, a.1) == (b.0, b.1)),
+                (E::Inst { code, n, .. }, E::Inst { code: d, n: k, .. }) => code == d && n == k,
+                (E::Lp(_), _) | (E::Lint(_), _) | (E::Neg(_), _) | (E::Not(_), _) | (E::Sem(_), _) | (E::MulL(..), _) | (E::AndIf(..), _) | (E::OrIf(..), _) | (E::Cat(_), _) | (E::Cond { .. }, _) => true,
+                _ => false,
+            };
+            same && a.iter().zip(&b).all(|(a, b)| unify(a, b, m))
+        }
+    }
+}

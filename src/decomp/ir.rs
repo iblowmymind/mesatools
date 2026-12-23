@@ -85,7 +85,7 @@ pub enum E {
 }
 
 #[derive(Clone, PartialEq, Debug)]
-pub enum Callee { Entry(u32), Link(u32), Value(X), Sys(u32) }
+pub enum Callee { Entry(u32), Link(u32), Value(X), Sys(u32), /** One of `Cx::inlines`. */ Inline(u32) }
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Call {

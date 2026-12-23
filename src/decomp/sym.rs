@@ -647,13 +647,48 @@ impl<'a> Sym<'a> {
 
     // -------------------------------------------------- defaults and constants
 
+    /// The interfaces in the DIRECTORY that can be found: their names here,
+    /// their own names and their symbols.
+    pub fn interfaces(&self) -> Vec<(String, String, std::rc::Rc<SymTab>)> {
+        self.alias.iter().filter_map(|(&m, n)| Some((n.clone(), self.st.ht_name(self.st.md_module_id(m)), self.other(m)?))).collect()
+    }
+    pub fn imported(&self, n: &str) -> bool { self.import_names.values().any(|i| i == n || *i == self.before(n)) }
+    pub fn set_home(&mut self, n: &str) { self.home = Some(n.into()); }
+    /// The real name of the module an included context is from.
+    pub fn real_module(&self, c: CTXIndex) -> Option<String> { if !self.ctx_ok(c) || self.st.ctx_tag(c) != ctx_tag::INCLUDED { return None; } Some(self.st.ht_name(self.st.md_module_id(self.st.ctx_module(c)))) }
+    /// The names in the module's text: the symbols keep them all, even those of
+    /// things that left nothing else, as INLINE procedures.
+    pub fn names(&self) -> BTreeSet<String> { (1..self.st.ht_len).map(|h| self.st.ht_name(h)).collect() }
+    /// `Inline.LowHalf`, if the module's text can have had it.
+    pub fn named(&self, module: &str, name: &str) -> Option<String> {
+        let (&m, n) = self.alias.iter().find(|(&m, _)| self.st.ht_name(self.st.md_module_id(m)) == module)?;
+        if !(1..self.st.ht_len).any(|h| self.st.ht_name(h) == name) { return None; }
+        let o = self.other(m)?;
+        let t = Sym::new(&o);
+        if !t.ids(t.outer_ctx()).into_iter().any(|i| t.id(i) == name) { return None; }
+        self.used.borrow_mut().insert(n.clone());
+        Some(format!("{n}.{name}"))
+    }
+    /// Where a variable is, in words.
+    pub fn word_of(&self, i: SEIndex) -> u32 { BitAddress::from_unspec(self.st.id_value(i)).wd as u32 }
+    /// An import by its interface's own name and its own.
+    pub fn link_name(&self, n: usize) -> Option<String> {
+        let i = self.link_id(n)?;
+        let c = self.st.id_ctx(i);
+        let c = if self.ctx_ok(c) && self.st.ctx_tag(c) == ctx_tag::IMPORTED { self.st.ctx_include_link(c) } else { c };
+        Some(format!("{}.{}", self.real_module(c)?, self.id(i)))
+    }
+    fn other(&self, m: MDIndex) -> Option<std::rc::Rc<SymTab>> {
+        self.others.borrow_mut().entry(m).or_insert_with(|| super::input::interface(&self.search, &self.st.ht_name(self.st.md_file_id(m)), { let w = self.st.md_stamp(m).to_words(); crate::bcd::Stamp([w[0], w[1], w[2]]) }).map(std::rc::Rc::new)).clone()
+    }
+
     /// ` ← NIL` after an id's type, if it has a default.
     /// What `f` finds in the interface that an included id is from.
     fn abroad<T>(&self, s: SEIndex, f: impl Fn(&Sym, SEIndex) -> T) -> Option<T> {
         let c = self.st.id_ctx(s);
         if self.search.is_empty() || !self.ctx_ok(c) || self.st.ctx_tag(c) != ctx_tag::INCLUDED { return None; }
         let m = self.st.ctx_module(c);
-        let o = self.others.borrow_mut().entry(m).or_insert_with(|| super::input::interface(&self.search, &self.st.ht_name(self.st.md_file_id(m)), { let w = self.st.md_stamp(m).to_words(); crate::bcd::Stamp([w[0], w[1], w[2]]) }).map(std::rc::Rc::new)).clone()?;
+        let o = self.other(m)?;
         let mut t = Sym::new(&o);
         t.home = Some(self.module_name(m));
         let n = self.id(s);

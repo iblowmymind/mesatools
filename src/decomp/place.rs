@@ -73,6 +73,8 @@ pub struct Cx<'a> {
     pub nested: RefCell<HashMap<(u32, u32), u32>>,
     /// The type of a catch phrase's signal, while in its arm.
     pub msg: Cell<Ty>,
+    /// INLINE procedures of other modules that it calls.
+    pub inlines: Vec<super::inl::Inline>,
 }
 
 fn dyn_ok(v: &[(X, u32)]) -> bool { v.is_empty() }
@@ -97,7 +99,7 @@ impl<'a> Cx<'a> {
                 for o in [false, true] { if let Some(a) = s.args(t, o) { for f in a { let r = s.vars(s.st.id_ctx(f.sei)); for v in r { if !globals.iter().any(|g: &Field| g.sei == v.sei) { globals.push(v); } } } } }
             }
         }
-        Cx { u, sym, tmps: Default::default(), next_tmp: Cell::new(1), procs, shapes: Default::default(), nested: Default::default(), signals, globals, variants: Default::default(), ops: Default::default(), frame: Default::default(), chained: Default::default(), rows: Default::default(), apart: Cell::new(false), msg: Cell::new(0) }
+        Cx { u, sym, tmps: Default::default(), next_tmp: Cell::new(1), procs, shapes: Default::default(), nested: Default::default(), signals, globals, variants: Default::default(), ops: Default::default(), frame: Default::default(), chained: Default::default(), rows: Default::default(), apart: Cell::new(false), msg: Cell::new(0), inlines: vec![] }
     }
     pub fn new_tmp(&self, n: u32, ty: Ty) -> X {
         let id = self.next_tmp.get();
@@ -120,7 +122,7 @@ impl<'a> Cx<'a> {
                 let vague = self.variants.borrow().is_empty() && self.place(v, 0).is_some_and(|p| p.sel.iter().any(|x| matches!(x, Sel::Variant(_))));
                 match self.alone(t) { Some(_) if vague => 0, Some(f) => f.ty, None => t }
             }
-            Callee::Sys(_) => 0,
+            Callee::Sys(_) | Callee::Inline(_) => 0,
         }
     }
     /// The procedure that is all there is in a record.
@@ -195,6 +197,7 @@ impl<'a> Cx<'a> {
     pub fn result_ty(&self, c: &Call) -> Ty {
         let Some(s) = self.s() else { return 0 };
         match &c.to {
+            Callee::Inline(k) => self.inlines.get(*k as usize).and_then(|i| i.results.first()).map_or(0, |r| r.ty),
             Callee::Sys(k) => match *k {
                 0o41 | 0o40 => c.args.last().map_or(0, |d| self.one_result(self.ty(d))),
                 SYS_NEW => c.args.get(2).map_or(0, |_| 0),

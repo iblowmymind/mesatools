@@ -4,6 +4,7 @@ pub mod big;
 pub mod check;
 pub mod like;
 pub mod emit;
+pub mod inl;
 pub mod input;
 pub mod ir;
 pub mod lift;
