@@ -1560,6 +1560,13 @@ fn for_loop(id: usize, head: &Head, body: &[A], before: &[A]) -> Option<(Head, V
     }
     if uses(&body, *tid) != 0 || next.uses_tmp(*tid) != 0 { return None; }
     let cond = until_first(&mut body, id);
+    // `FOR v IN [a..b)` over long numbers: the limit has a temporary
+    if let (Some((s, down)), Some(c), 2) = (step(&next), &cond, vx.words()) {
+        let (c, more) = match &**c { E::OrIf(p, q) => (p, Some(q.clone())), _ => (c, None) };
+        if let E::Bin { op, a, b, .. } = &**c {
+            if s == vx && *a == vx && !down && *op == Op::Ge && matches!(&**b, E::Tmp { .. } | E::KK(_)) { return Some((Head::For { v: vx, a: init.clone(), b: b.clone(), closed: false, down, cond: more }, body)); }
+        }
+    }
     Some((Head::Seq { v: vx, a: init.clone(), b: next, cond }, body))
 }
 /// Statements with every expression mapped.
