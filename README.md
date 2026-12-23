@@ -15,8 +15,8 @@ cargo build --release
 | Command | Does |
 |---|---|
 | `info BCD [-v]` | Prints a BCD's header and tables; configurations, modules, imports, exports, segments, files, spaces and frame packs. `-v` adds export items and link fragments. |
-| `disassemble BCD [OUT] [-s SYMBOLS]... [-m MODULE] [--octal] [--code-only]` | Disassembles each module's code, naming procedures from the module's own symbols, a `.symbols` file, or a module `.bcd` that carries symbols. The rest of the BCD follows in hex, so the listing alone assembles back into the `.bcd`; `--code-only` leaves it out. |
-| `decompile INPUT [OUT.mesa] [-s SYMBOLS]... [-m MODULE]` | Decompiles a BCD, or a `disassemble` listing, into Mesa source: declarations, types, expressions, loops, SELECTs, signals and catch phrases. With symbols (the module's own, or `-s`) names and types are the original ones; without them it still works, with made-up names. |
+| `disassemble BCD [OUT] [-s SYMBOLS]... [-m MODULE] [--octal] [--code-only]` | Disassembles each module's code, naming procedures from the module's own symbols, a `.symbols` file, or a module `.bcd` that carries symbols. |
+| `decompile INPUT [OUT.mesa] [-s SYMBOLS]... [-m MODULE]` | Decompiles a BCD, or a `disassemble` listing, into Mesa source. Symbols can be used too. |
 | `unbind BCD [-o DIR]` | Splits a bound configuration BCD into one BCD per module, plus a reconstructed C/Mesa `.config`. |
 | `unboot BOOT [-o DIR] [--split]` | Extracts every configuration MakeBoot loaded into a Pilot boot file as a stand-alone bound BCD with its code, and writes its `.config`. It also writes `BOOT.bootmesa` and the `makeboot` command that rebuilds the boot file from them. Works on the boot files of Pilot 14 and later and of the earlier Pilots, such as Star OS 5.2's. |
 | `tip SOURCE.TIP [OUT.TIPC] [--opaque] [--expand]` | Compiles a TIP table. `--expand` only runs the GPM macro pass. |
