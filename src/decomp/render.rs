@@ -560,6 +560,8 @@ impl<'c, 'a> Ren<'c, 'a> {
                     return v(format!("{l} {sign} {r}"), ADD, if op == Op::Sub && s.is_char(tb) { T_INT } else { T_CHAR });
                 }
             }
+            // (what NOT of a value is in the code)
+            Op::Xor if w == 1 && s.is_bool(ta) && matches!(&**b, E::K(1)) => return v(format!("NOT {}", self.at(a, T_BOOL, NOT)), NOT, T_BOOL),
             Op::And | Op::Or | Op::Xor => {
                 let (n, b1, d) = match op { Op::And => ("AND", vec![0o262u8], 0o23u8), Op::Or => ("OR", vec![0o263], 0o24), _ => ("XOR", vec![0o370, 0o22], 0o25) };
                 // x MOD 2^k

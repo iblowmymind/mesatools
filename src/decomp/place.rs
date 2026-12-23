@@ -162,6 +162,7 @@ impl<'a> Cx<'a> {
                         self.num_ty(p, q, a, b, *w)
                     }
                     Op::Mul | Op::Div | Op::Mod => self.num_ty(p, q, a, b, *w),
+                    Op::Xor if *w == 1 && s.is_bool(p) && matches!(&**b, E::K(1)) => T_BOOL,
                     _ => if *w == 1 { T_UNSPEC } else { 0 },
                 }
             }
