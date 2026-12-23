@@ -1981,6 +1981,15 @@ impl<'c, 'a> Ren<'c, 'a> {
                     if same_default(&self.expr(v, ty), &t) { return true; }
                 }
             }
+            // several fields at once
+            let many: Vec<&Field> = fs.iter().filter(|f| off <= f.bit && f.bit + f.bits <= off + size).collect();
+            if many.len() > 1 && bits.is_none() && many.iter().map(|f| f.bits).sum::<u32>() == size && many.iter().all(|f| f.bit % 16 == 0 && f.bits % 16 == 0) {
+                return many.iter().all(|f| {
+                    let d = s.default_known(f.sei);
+                    let v = x(sub_e(v.clone(), (f.bit - off) / 16, f.bits / 16));
+                    !d.is_empty() && same_default(&self.expr(&v, f.ty), &d)
+                });
+            }
             let Some(f) = fs.iter().find(|f| f.bit <= off && off + size <= f.bit + f.bits) else { return false };
             if f.bit == off && f.bits == size { let d = s.default_known(f.sei); if !d.is_empty() { return same_default(&self.expr(v, f.ty), &d); } }
             off -= f.bit;
