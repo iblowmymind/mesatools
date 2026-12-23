@@ -106,6 +106,12 @@ pub fn outer(s: &Sym, b: u32) -> u32 {
     p
 }
 
+/// The catch phrases inside a body, also those in one another.
+pub fn catches_of(s: &Sym, b: u32) -> Vec<u32> {
+    let mut v = vec![];
+    for c in sons(s, b) { if s.st.bb_kind(c) == body::OTHER { v.extend(catches_of(s, c)); } else if s.st.bb_nesting(c) == body::CATCH { v.push(c); v.extend(catches_of(s, c)); } }
+    v
+}
 /// The blocks inside a body, outer ones first.
 pub fn blocks_of(s: &Sym, b: u32) -> Vec<u32> {
     let mut v = vec![];
@@ -1368,7 +1374,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
 fn large(w: Vec<u32>, max: u32) -> Vec<u32> { if w.iter().sum::<u32>() > max { vec![1] } else { w } }
 
 /// The width that marks a comparison's -1, 0, 1 before it meets the 0.
-const CMP: u32 = 3;
+pub const CMP: u32 = 3;
 
 enum BltFrom { Ptr(X), Code(X) }
 

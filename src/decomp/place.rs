@@ -358,7 +358,8 @@ impl<'a> Cx<'a> {
                 E::Link(n) => {
                     let id = s.link_id(*n as usize)?;
                     let t = super::render::var_type(s, id);
-                    if s.tag(t) == tc::TRANSFER { continue; }
+                    // (what is in a variable that holds a procedure)
+                    if s.tag(t) == tc::TRANSFER { if d.is_empty() && at == 0 && bits == s.words(t) * 16 { return Some(Place { root: Root::Var(id), sel: vec![], ty: t }); } continue; }
                     let c = if d.is_empty() && at == 0 && bits == 16 && s.bits(t) <= 16 { (vec![], t) } else { self.inside(t, at, bits, &d, want)? };
                     return Some(Place { root: Root::Var(id), sel: c.0, ty: c.1 });
                 }

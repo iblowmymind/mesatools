@@ -521,6 +521,12 @@ impl<'c, 'a> M<'c, 'a> {
         let b = lift::body_of(s, Kind::Proc(e));
         let mut nested = vec![];
         if b != lift::NO_BODY { self.name_hoisted(b); for (i, k) in self.inner(b) { nested.extend(self.proc_decl(i, k, ind + 1)); } }
+        if b != lift::NO_BODY {
+            for c in lift::catches_of(s, b) {
+                let v = self.inner(c).into_iter().map(|(i, k)| { let t = self.proc_decl(i, k, ind + 2); (self.r.names.borrow().get(&i).cloned().unwrap_or_else(|| s.id(i)), t) }).collect::<Vec<_>>();
+                if !v.is_empty() { self.r.inside.borrow_mut().insert(s.st.bb_catch_index(c), v); }
+            }
+        }
         self.procs += 1;
         let mut r = self.proc_text(e, ind + 1, nested.clone());
         if matches!(&r, Err(e) if new_values(e)) { self.cx.apart.set(true); r = self.proc_text(e, ind + 1, nested.clone()); self.cx.apart.set(false); }

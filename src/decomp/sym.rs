@@ -139,7 +139,7 @@ impl<'a> Sym<'a> {
 
     /// The ids of a context that occupy storage, in declaration order.
     pub fn vars(&self, ctx: CTXIndex) -> Vec<Field> {
-        let mut v: Vec<Field> = self.ids(ctx).into_iter().filter(|&s| !self.st.id_constant(s) && !self.is_type_id(s)).map(|s| {
+        let mut v: Vec<Field> = self.ids(ctx).into_iter().filter(|&s| !self.st.id_constant(s) && !self.is_type_id(s) && !self.filler(s)).map(|s| {
             let a = BitAddress::from_unspec(self.st.id_value(s));
             Field { sei: s, name: self.id(s), bit: a.wd * 16 + a.bd, bits: self.st.id_info(s), ty: self.st.id_type(s) }
         }).collect();
@@ -155,6 +155,9 @@ impl<'a> Sym<'a> {
         }
         v
     }
+    /// What the compiler puts before the fields of a variant that don't
+    /// start next to the tag.
+    fn filler(&self, s: SEIndex) -> bool { self.st.id_hash(s) == 0 && self.st.id_info(s) < 16 && self.is_unspec(self.st.id_type(s)) }
     /// The fields of a record, those of the records it is a variant of first.
     pub fn fields(&self, rec: Ty) -> Vec<Field> {
         let u = self.under(rec);
@@ -517,7 +520,8 @@ impl<'a> Sym<'a> {
     /// `t` names a case of a union (its record type `u` is linked).
     fn is_case_id(&self, t: SEIndex, u: Ty) -> bool {
         let link = self.under(self.st.rec_link_type(u));
-        self.union_of(link).is_some_and(|un| self.ids(self.st.union_case_ctx(un)).iter().any(|&c| c == t || self.st.id_hash(c) == self.st.id_hash(t)))
+        // (the declaration of the record of a variant is in the union)
+        self.st.se_is_cons(self.st.id_info(t)) || self.union_of(link).is_some_and(|un| self.ids(self.st.union_case_ctx(un)).iter().any(|&c| c == t || self.st.id_hash(c) == self.st.id_hash(t)))
     }
     /// The union in a record's variant part.
     pub fn union_of(&self, rec: Ty) -> Option<Ty> {
@@ -585,6 +589,7 @@ impl<'a> Sym<'a> {
         let mut v = Vec::new();
         let mut end = 0;
         for s in self.ids(ctx) {
+            if self.filler(s) { continue; }
             let n = self.id(s);
             let ty = self.st.id_type(s);
             let a = BitAddress::from_unspec(self.st.id_value(s));
@@ -829,11 +834,14 @@ impl<'a> Sym<'a> {
         for _ in 0..8 {
             if t == 0 { return None; }
             if self.st.se_is_cons(t) { if self.st.cons_tag(t) != tc::SUBRANGE { return None; } t = self.st.sub_range_type(t); continue; }
-            if let Some(Some(n)) = self.abroad(t, |s, i| {
+            if let Some(Some((n, public))) = self.abroad(t, |s, i| {
                 let r = s.range_root(i);
                 if r == 0 || s.st.cons_tag(r) != tc::ENUMERATED { return None; }
-                s.ids(s.st.enum_value_ctx(r)).into_iter().find(|&k| s.st.id_value(k) == v as u32).map(|k| s.id(k)).filter(|n| !n.is_empty())
-            }) { return Some(n); }
+                s.ids(s.st.enum_value_ctx(r)).into_iter().find(|&k| s.st.id_value(k) == v as u32).map(|k| (s.id(k), s.st.id_public(k))).filter(|n| !n.0.is_empty())
+            }) {
+                if !public { let m = self.module_name(self.st.ctx_module(self.st.id_ctx(t))); self.shares.borrow_mut().insert(m); }
+                return Some(n);
+            }
             t = self.st.id_info(t);
         }
         None
@@ -848,7 +856,7 @@ impl<'a> Sym<'a> {
             tc::ENUMERATED => {
                 if self.is_bool(r) && v < 2 { return if v == 0 { "FALSE" } else { "TRUE" }.into(); }
                 match self.ids(self.st.enum_value_ctx(r)).into_iter().find(|&s| self.st.id_value(s) == v as u32) {
-                    Some(s) if !self.id(s).is_empty() => self.id(s),
+                    Some(s) if !self.id(s).is_empty() => { self.share(s); self.id(s) }
                     // only the names that a module uses are in its symbols
                     _ => self.far_name(t, v).unwrap_or_else(|| format!("LOOPHOLE[{}, {}]", num(v), self.type_text(t))),
                 }
