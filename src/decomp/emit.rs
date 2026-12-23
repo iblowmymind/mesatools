@@ -459,7 +459,7 @@ impl<'c, 'a> M<'c, 'a> {
         for f in &rs {
             let d = self.s.default_known(f.sei);
             match t.get(given.len()) {
-                Some(A::S(_, S::Set(v, k))) if matches!(&**v, E::Tmp { .. }) && !d.is_empty() && (super::render::same_default(&self.r.expr(k, f.ty), &d) || matches!(&**k, E::K(k) if self.s.default_const(f.sei) == Some(*k))) => given.push(v.clone()),
+                Some(A::S(_, S::Set(v, k))) if matches!(&**v, E::Tmp { .. }) && !d.is_empty() && (self.r.is_default(k, &self.r.expr(k, f.ty), f.sei, &d) || matches!(&**k, E::K(k) if self.s.default_const(f.sei) == Some(*k))) => given.push(v.clone()),
                 _ => return,
             }
         }
@@ -531,7 +531,7 @@ impl<'c, 'a> M<'c, 'a> {
             while let Some(A::S(_, S::Set(d, v))) = t.get(k) { if d0.is_empty() && super::render::var_of(d).is_some_and(|v| v == f.sei || s.id(v) == f.name) && self.r.by_type(d, v) { k += 1; } else { break; } }
             if d0.is_empty() { continue; }
             if let Some(A::S(_, S::Set(d, v))) = t.get(k) {
-                if matches!(&**d, E::Loc { v, lvl: 0, .. } if *v == f.sei || s.id(*v) == f.name) && (super::render::same_default(&self.r.expr(v, f.ty), &d0) || matches!(&**v, E::K(k) if s.default_const(f.sei) == Some(*k))) { k += 1; }
+                if matches!(&**d, E::Loc { v, lvl: 0, .. } if *v == f.sei || s.id(*v) == f.name) && (self.r.is_default(v, &self.r.expr(v, f.ty), f.sei, &d0) || matches!(&**v, E::K(k) if s.default_const(f.sei) == Some(*k))) { k += 1; }
             }
         }
         // (inside an ENABLE too)

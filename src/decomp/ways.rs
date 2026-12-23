@@ -4,7 +4,7 @@
 //! again, and a procedure that comes out different is written in other ways,
 //! until one gives the original's instructions.
 
-use super::check::{meaning, side, source_bytes, Side};
+use super::check::{meaning, misplaced, side, source_bytes, Side};
 use super::emit::{self, Output};
 use super::input::Unit;
 use super::ir::*;
@@ -59,14 +59,21 @@ pub enum Kind {
     First,
     /// `IF c THEN {a; c} ELSE {b; c}` for `IF c THEN a ELSE b; c`.
     Tails,
+    /// The same with all that follows.
+    Rest,
     /// The other way round.
     Shared,
 }
 use Kind::*;
 /// The order they are tried in.
-const ALL: [Kind; 22] = [Given, Length, Made, Temps, Extracts, Limit, Guard, First, Tails, Shared, Inside, Before, Statements, Joined, Returns, NoSeq, Said, Selects, Tests, Turned, Swapped, OtherArm];
+const ALL: [Kind; 23] = [Given, Length, Made, Temps, Extracts, Limit, Guard, First, Tails, Rest, Shared, Inside, Before, Statements, Joined, Returns, NoSeq, Said, Selects, Tests, Turned, Swapped, OtherArm];
 /// Places tried one by one.
 const PLACES: u16 = 10;
+
+/// Those that change what is named how often, and may leave the code the same.
+const PLAIN: [Kind; 9] = [Tails, Rest, Shared, Returns, Guard, Joined, Statements, Temps, Inside];
+/// Procedures with other code that a module may have for that to be tried.
+const LEFT: usize = 4;
 
 /// The places met in a procedure where a kind of change can be made.
 struct Sites { at: u16, seen: u16 }
@@ -85,7 +92,8 @@ pub fn apply(way: &Way, t: Vec<A>, results: &std::collections::BTreeSet<u32>, se
             Returns | Said | Limit => continue,
             Length => length(&mut t, &mut s),
             Extracts => extracts(&mut t, &mut s),
-            Tails => tails(&mut t, &mut s),
+            Tails => tails(&mut t, false, &mut s),
+            Rest => tails(&mut t, true, &mut s),
             Shared => shared(&mut t, &mut s),
             Made => made(&mut t, &mut s),
             Guard => guard(&mut t, &mut s),
@@ -194,18 +202,21 @@ fn guard(v: &mut Vec<A>, s: &mut Sites) {
     }
 }
 
-/// The statement after an IF or a SELECT, in each of the arms that go on to it.
-fn tails(v: &mut Vec<A>, s: &mut Sites) {
+/// The statement after an IF or a SELECT, in each of the arms that go on to
+/// it; or all that follow.
+fn tails(v: &mut Vec<A>, rest: bool, s: &mut Sites) {
     let mut i = v.len();
     while i > 0 {
         i -= 1;
-        if matches!(v[i], A::If(..) | A::Select(..)) && matches!(v.get(i + 1), Some(A::S(..) | A::Ret(..))) && s.here() {
-            let next = v.remove(i + 1);
-            each_list(&mut v[i], &mut |b| if super::tree::falls(b) { b.push(next.clone()); });
+        let more = v.len() - i - 1;
+        if matches!(v[i], A::If(..) | A::Select(..)) && if rest { more > 1 && size(&v[i + 1..]) < 12 } else { matches!(v.get(i + 1), Some(A::S(..) | A::Ret(..))) } && s.here() {
+            let next: Vec<A> = v.drain(i + 1..if rest { v.len() } else { i + 2 }).collect();
+            each_list(&mut v[i], &mut |b| if super::tree::falls(b) { b.extend(next.iter().cloned()); });
         }
-        each_list(&mut v[i], &mut |v| tails(v, s));
+        each_list(&mut v[i], &mut |v| tails(v, rest, s));
     }
 }
+fn size(v: &[A]) -> usize { v.iter().map(|a| { let mut n = 1; each_list(&mut a.clone(), &mut |b| n += size(b)); n }).sum() }
 
 /// A statement that all arms end with, after them.
 fn shared(v: &mut Vec<A>, s: &mut Sites) {
@@ -411,7 +422,7 @@ fn turned(e: &X, sums: bool, s: &mut Sites) -> X {
 }
 
 /// How far two listings are apart: lines to take out and put in, at most `max`.
-fn apart(a: &[String], b: &[String], max: usize) -> usize {
+pub fn apart(a: &[String], b: &[String], max: usize) -> usize {
     let mut n: HashMap<&str, u32> = HashMap::new();
     let mut num = |l: &'_ [String]| -> Vec<u32> { l.iter().map(|_| 0).collect::<Vec<u32>>() };
     let (mut p, mut q) = (num(a), num(b));
@@ -518,6 +529,34 @@ pub fn module(u: &Unit, original: &[u8], compile: &dyn Fn(Vec<u8>) -> Option<Vec
             }
         }
     }
+    // how often each link and global is named says where it is: the arms of
+    // an IF share the same code whether they say it once or twice
+    let look = |o: &Output| compile(source_bytes(&o.text)).and_then(|b| side(&b)).map(|s| (misplaced(&theirs, &s), far(&theirs, &s)));
+    if now.values().filter(|d| **d > 0).count() <= LEFT { if let Some((mut off, _)) = look(&best) {
+        'all: for kind in PLAIN {
+            if off == 0 { break; }
+            let mut trial = ways.clone();
+            for e in now.keys() { trial.entry(*e).or_default().push((kind, 0)); }
+            with(&trial);
+            let places: Vec<(u32, u16)> = now.iter().filter(|k| *k.1 == 0).map(|k| (*k.0, count(k.0))).filter(|k| k.1 > 0).collect();
+            for (e, n) in places {
+                for at in 0..=n.min(PLACES) {
+                    if at == 1 && n == 1 { break; }
+                    let mut trial = ways.clone();
+                    trial.entry(e).or_default().push((kind, at));
+                    let o = with(&trial);
+                    if o.text == best.text { continue; }
+                    let Some((m, d)) = look(&o) else { continue };
+                    if m >= off || now.iter().any(|(e, was)| *was < usize::MAX && d.get(e).is_none_or(|d| d > was)) { continue; }
+                    if std::env::var_os("DECOMP_WAYS").is_some() { eprintln!("PLACED {} {e} {kind:?} {at} {off} {m}", u.name); }
+                    (off, best, ways) = (m, o, trial);
+                    for (e, d) in d { if now.get(&e).is_some_and(|n| *n < usize::MAX) { now.insert(e, d); } }
+                    if off == 0 { break 'all; }
+                    if at == 0 { break; }
+                }
+            }
+        }
+    } }
     if std::env::var_os("DECOMP_WAYS").is_some() {
         if let Some(s) = compile(source_bytes(&best.text)).and_then(|b| side(&b)) {
             for (p, &at) in &theirs.procs {

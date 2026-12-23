@@ -1622,6 +1622,23 @@ impl<'c, 'a> Ren<'c, 'a> {
 
     // ------------------------------------------------------ calls
 
+    /// Whether `x`, written `text`, is the default `d` of a parameter or a
+    /// result, or the same constant.
+    pub fn is_default(&self, x: &X, text: &str, sei: SEIndex, d: &str) -> bool {
+        same_default(text, d) || self.words(x).is_some_and(|v| self.s.default_words(sei).is_some_and(|w| w == v))
+    }
+    /// The words of a constant.
+    fn words(&self, x: &X) -> Option<Vec<u16>> {
+        Some(match &**x {
+            E::K(k) => vec![*k],
+            E::KK(k) => vec![*k as u16, (*k >> 16) as u16],
+            E::All(x, n) => { let w = self.words(x)?; w.iter().copied().cycle().take(w.len() * *n as usize).collect() }
+            E::Cat(v) => { let v: Option<Vec<Vec<u16>>> = v.iter().map(|x| self.words(x)).collect(); v?.concat() }
+            E::Code { wd, i: None, n } => (0..*n).map(|k| super::lift::word(&self.cx.u.code, (wd + k) as usize)).collect::<Option<Vec<u16>>>()?,
+            _ => return None,
+        })
+    }
+
     fn args(&self, t: Ty, args: &[X]) -> String {
         let s = self.s;
         let fs = s.args(t, false).unwrap_or_default();
@@ -1643,14 +1660,14 @@ impl<'c, 'a> Ren<'c, 'a> {
         while let Some(l) = out.last() {
             let Some(f) = fs.get(out.len() - 1) else { break };
             let d = s.default_known(f.sei);
-            if fs.len() == args.len() && !d.is_empty() && same_default(l, &d) { out.pop(); } else { break; }
+            if fs.len() == args.len() && !d.is_empty() && self.is_default(&args[out.len() - 1], l, f.sei, &d) { out.pop(); } else { break; }
         }
         // names make short lists of constants readable
         if out.len() == fs.len() || !fs.is_empty() {
             let named = fs.iter().take(out.len()).all(|f| !f.name.is_empty());
             let consts = args.iter().take(out.len()).filter(|a| matches!(&***a, E::K(_) | E::KK(_))).count();
 // with names those in the middle can go too
-            let usual: Vec<bool> = out.iter().zip(&fs).map(|(o, f)| { let d = s.default_known(f.sei); fs.len() == args.len() && !d.is_empty() && same_default(o, &d) }).collect();
+            let usual: Vec<bool> = out.iter().zip(&fs).zip(args).map(|((o, f), a)| { let d = s.default_known(f.sei); fs.len() == args.len() && !d.is_empty() && self.is_default(a, o, f.sei, &d) }).collect();
             if named && (out.len() > 2 && consts > 1 || usual.contains(&true)) { out = out.iter().zip(&fs).zip(&usual).filter(|x| !x.1).map(|((o, f), _)| format!("{}: {o}", f.name)).collect(); }
         }
         out.join(", ")
@@ -2435,11 +2452,11 @@ impl<'c, 'a> Ren<'c, 'a> {
                 return many.iter().all(|f| {
                     let d = s.default_known(f.sei);
                     let v = x(sub_e(v.clone(), (f.bit - off) / 16, f.bits / 16));
-                    !d.is_empty() && same_default(&self.expr(&v, f.ty), &d)
+                    !d.is_empty() && self.is_default(&v, &self.expr(&v, f.ty), f.sei, &d)
                 });
             }
             let Some(f) = fs.iter().find(|f| f.bit <= off && off + size <= f.bit + f.bits) else { return false };
-            if f.bit == off && f.bits == size { let d = s.default_known(f.sei); if !d.is_empty() { return same_default(&self.expr(v, f.ty), &d); } }
+            if f.bit == off && f.bits == size { let d = s.default_known(f.sei); if !d.is_empty() { return self.is_default(v, &self.expr(v, f.ty), f.sei, &d); } }
             off -= f.bit;
             ty = f.ty;
         }

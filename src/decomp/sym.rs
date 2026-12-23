@@ -760,6 +760,37 @@ impl<'a> Sym<'a> {
         let d = self.type_default_text(s);
         if d.is_empty() { self.abroad(s, |t, i| t.type_default_text(i)).unwrap_or_default() } else { d }
     }
+    /// The words of a default that is a constant.
+    pub fn default_words(&self, s: SEIndex) -> Option<Vec<u16>> {
+        let own = |s: &Sym, i: SEIndex| -> Option<Vec<u16>> {
+            if !s.st.id_extended(i) || s.st.id_constant(i) { return None; }
+            let (k, t) = s.st.find_extension(i);
+            if k != ext_type::DEFAULT && k != ext_type::VALUE { return None; }
+            s.tree_words(t, s.st.id_type(i), 0)
+        };
+        own(self, s).or_else(|| self.abroad(s, own).flatten())
+    }
+    fn tree_words(&self, t: Link, ty: Ty, d: u32) -> Option<Vec<u16>> {
+        let st = self.st;
+        if d > 8 { return None; }
+        let v = match t.kind() {
+            L::Lit(l) => st.lit_words(l).to_vec(),
+            L::Symbol(c) if self.se_ok(c) && st.id_constant(c) && !matches!(self.tag(st.id_type(c)), tc::TRANSFER) => {
+                if !st.id_extended(c) { vec![st.id_value(c) as u16] } else {
+                    let (k, t) = st.find_extension(c);
+                    if k != ext_type::VALUE { return None; }
+                    self.tree_words(t, st.id_type(c), d + 1)?
+                }
+            }
+            L::Subtree(n) if n != 0 => match st.tn_name(n) {
+                nn::MWCONST | nn::CAST | nn::LOOPHOLE => self.tree_words(st.son(n, 1), ty, d + 1)?,
+                nn::NIL => vec![0; self.words(ty) as usize],
+                _ => return None,
+            },
+            _ => return None,
+        };
+        (v.len() == self.words(ty) as usize).then_some(v)
+    }
     /// The number of a default that is one constant.
     pub fn default_const(&self, s: SEIndex) -> Option<u16> {
         fn of(s: &Sym, i: SEIndex) -> Option<u16> {
@@ -839,7 +870,21 @@ impl<'a> Sym<'a> {
                     nn::LOOPHOLE => Some(format!("LOOPHOLE[{}]", k(1, 0)?)),
                     nn::PLUS => bin("+"), nn::MINUS => bin("-"), nn::TIMES => bin("*"), nn::DIV => bin("/"), nn::MOD => bin("MOD"),
                     nn::UMINUS => Some(format!("-{}", k(1, ty)?)),
-                    nn::CDOT | nn::DOLLAR | nn::DOT => match st.son(n, 2).kind() { L::Symbol(s) => Some(format!("{}.{}", k(1, 0)?, self.id(s))), _ => None },
+                    nn::CDOT | nn::DOLLAR | nn::DOT => match st.son(n, 2).kind() {
+                        L::Symbol(s) => Some(format!("{}.{}", k(1, 0)?, self.id(s))),
+                        // (a variable of an interface, which its link points to)
+                        L::Subtree(m) if m != 0 && st.tn_name(m) == nn::UPARROW => match st.son(m, 1).kind() { L::Symbol(s) => Some(format!("{}.{}", k(1, 0)?, self.id(s))), _ => None },
+                        _ => None,
+                    },
+                    nn::UPARROW => match st.son(n, 1).kind() { 
+                        L::Symbol(s) if self.se_ok(s) => {
+                            let t = self.under(st.id_type(s));
+                            let far = self.tag(t) == tc::LONG && { let r = self.under(st.long_range_type(t)); self.tag(r) == tc::REF && st.ref_var(r) };
+                            Some(self.qualified(s) + if far { "" } else { "^" })
+                        }
+                        _ => None,
+                    },
+                    nn::FIRST | nn::LAST => match st.son(n, 1).kind() { L::Symbol(s) if self.se_ok(s) => Some(format!("{}[{}]", if st.tn_name(n) == nn::FIRST { "FIRST" } else { "LAST" }, self.type_text(s))), _ => None },
                     nn::CLIT => k(1, T_CHAR),
                     nn::LLIT => k(1, ty),
                     _ => None,

@@ -41,6 +41,18 @@ impl Side {
     }
 }
 
+/// How far the places of links and globals are from the original's, and how
+/// many procedures have other bytes for it.
+pub fn misplaced(theirs: &Side, ours: &Side) -> usize {
+    let order = |s: &Side| -> Vec<String> {
+        let mut g: Vec<_> = s.globals.iter().map(|g| (g.0, &g.2)).collect();
+        g.sort();
+        s.links.values().map(|l| format!("link {l}")).chain(g.into_iter().map(|g| g.1.clone())).collect()
+    };
+    let other = theirs.procs.iter().filter(|(p, &at)| ours.procs.get(*p).is_none_or(|&us| listing(theirs, at) != listing(ours, us))).count();
+    super::ways::apart(&order(theirs), &order(ours), 400) + other
+}
+
 pub fn side(bytes: &[u8]) -> Option<Side> {
     let b = Bcd::parse(&to_words(bytes)).ok()?;
     let (_, u) = input::from_bcd(&b, "", &[], None).into_iter().next()?;
