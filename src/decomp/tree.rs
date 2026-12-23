@@ -162,7 +162,29 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
     each(&v, &mut |e| tmps_in(e, &mut n));
     for b in extra.catches.values() { each(b, &mut |e| tmps_in(e, &mut n)); }
     limits(&mut v, &n);
+    outer_loops(&mut v, None, &mut BTreeMap::new(), &mut fresh.label);
     v
+}
+
+/// LOOP is for the innermost loop: the next turn of a loop around that is a
+/// jump to the end of its body.
+fn outer_loops(v: &mut Vec<A>, inner: Option<usize>, to: &mut BTreeMap<usize, usize>, label: &mut usize) {
+    for a in v {
+        match a {
+            A::Next(l) if inner != Some(*l) => {
+                let k = *to.entry(*l).or_insert_with(|| { *label += 1; *label });
+                *a = A::Goto(k);
+            }
+            A::If(_, a, b) | A::Block(_, a, b) => { outer_loops(a, inner, to, label); outer_loops(b, inner, to, label); }
+            A::Loop(l, _, b) => {
+                outer_loops(b, Some(*l), to, label);
+                if let Some(k) = to.remove(l) { *b = vec![A::Block(k, std::mem::take(b), vec![])]; }
+            }
+            A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => outer_loops(b, inner, to, label),
+            A::Select(_, arms, d) => { for k in arms { outer_loops(&mut k.1, inner, to, label); } outer_loops(d, inner, to, label); }
+            _ => {}
+        }
+    }
 }
 fn tmps_in(e: &X, n: &mut BTreeMap<u32, u32>) { e.count(&mut |e| if let E::Tmp { id, .. } = e { *n.entry(*id).or_default() += 1; }); }
 

@@ -208,7 +208,7 @@ pub fn jump_target(i: &Inst) -> Option<usize> {
 }
 
 fn is_goto(n: &str) -> bool { n == "JB" || n == "JW" || matches!(split(n), ("J", Some(_))) }
-fn never_returns(i: &Inst) -> bool { i.name == "KFCB" && (0o42..=0o47).contains(&i.operands[0]) }
+fn never_returns(i: &Inst) -> bool { i.name == "KFCB" && (0o42..=0o47).contains(&i.operands[0]) || i.name == "XF/L" }
 
 pub fn word(code: &[u8], wd: usize) -> Option<u16> { Some((*code.get(wd * 2)? as u16) << 8 | *code.get(wd * 2 + 1)? as u16) }
 
@@ -280,7 +280,7 @@ fn esc_shape(a: u8) -> Option<(&'static [u32], u32)> {
         0o52 => (&[1, 1, 2], 1), 0o53 => (&[1], 0), 0o54 => (&[1, 1, 2, 1, 1, 1, 1], 1), 0o55 | 0o56 => (&[2, 1, 1, 2, 1], 0), 0o57 => (&[], 2),
         0o100..=0o103 | 0o112 => (&[2, 2], 2), 0o104 => (&[2, 2], 1), 0o105 | 0o106 | 0o113 | 0o116 => (&[2], 2), 0o107 | 0o110 | 0o114 | 0o115 => (&[2], 1), 0o111 => (&[1], 1), 0o117 => (&[2, 1], 2),
         0o165 => (&[2], 0), 0o175 => (&[], 2), 0o160..=0o163 | 0o167 => (&[1], 0), 0o164 => (&[1], 0), 0o166 => (&[1], 0), 0o170..=0o173 | 0o177 => (&[], 1), 0o174 | 0o176 => (&[], 1),
-        0o200 => (&[1], 1), 0o201 => (&[1, 1], 0), 0o213 => (&[], 0),
+        0o200 => (&[1], 1), 0o201 => (&[1, 1], 0), 0o207 => (&[1], 1), 0o210 => (&[1, 1, 1, 1], 1), 0o211 => (&[1], 0), 0o212 => (&[1, 2, 1, 1], 0), 0o213 => (&[], 0),
         _ => return None,
     })
 }
@@ -1119,8 +1119,29 @@ impl<'c, 'a> Lifter<'c, 'a> {
         self.emit(S::Do(x(E::Inst { code, args: vec![s, c, d], n: 0 })));
     }
 
+    /// The address of a table in the code that was put in a temporary.
+    fn table(&self, p: &X) -> X {
+        if !matches!(&**p, E::Loc { v: 0, lvl: 0, .. } | E::Tmp { .. }) { return p.clone(); }
+        for (_, s) in self.out.iter().rev() {
+            match s {
+                S::Set(d, v) if d == p => return if code_at(v, 0).is_some() { v.clone() } else { p.clone() },
+                S::Set(d, _) if matches!(&**d, E::Loc { v: 0, .. } | E::Tmp { .. }) => {}
+                _ => break,
+            }
+        }
+        p.clone()
+    }
+
     fn esc(&mut self, i: &Inst, f: &Flow) -> Result<()> {
         let code = &self.cx.u.code;
+        if code[i.pc] == 0o371 && matches!(code[i.pc + 1], 0o40..=0o43) {
+            // a variable gets STATE, or STATE gets it; a transfer with one
+            let wd = code[i.pc + 2] as u32;
+            let p = x(self.name(E::LA { lvl: 0, wd, v: 0 }));
+            self.flush_reads();
+            self.emit(S::Do(x(E::Inst { code: vec![0o371, code[i.pc + 1]], args: vec![p], n: 0 })));
+            return Ok(());
+        }
         if code[i.pc] != 0o370 && code[i.pc] != 0o371 { bail!("{} at {:#x}", i.name, i.pc) }
         let a = code[i.pc + 1];
         let op = i.operands.first().copied().unwrap_or(0);
@@ -1144,6 +1165,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
             0o33 => {
                 // read a word of the code
                 let p = self.pop(1)?;
+                let p = self.table(&p);
                 self.push(x(code_at(&p, op as u32).ok_or_else(|| anyhow!("a computed code address at {:#x}", i.pc))?));
             }
             0o32 => {
@@ -1156,6 +1178,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
                     self.push(t);
                     return Ok(());
                 };
+                let p = self.table(&p);
                 let w = code_at(&p, (d >> 8) as u32).ok_or_else(|| anyhow!("a computed code address at {:#x}", i.pc))?;
                 self.push(x(self.field(w, *d as u8)));
             }
@@ -1232,15 +1255,20 @@ const CMP: u32 = 3;
 enum BltFrom { Ptr(X), Code(X) }
 
 fn code_at(p: &X, off: u32) -> Option<E> {
-    match &**p {
-        E::K(w) => Some(E::Code { wd: *w as u32 + off, i: None, n: 1 }),
-        E::Bin { op: Op::Add, a, b, .. } => match (&**a, &**b) {
-            (E::K(w), _) => Some(E::Code { wd: *w as u32 + off, i: Some(b.clone()), n: 1 }),
-            (_, E::K(w)) => Some(E::Code { wd: *w as u32 + off, i: Some(a.clone()), n: 1 }),
+    if let E::K(w) = &**p { return Some(E::Code { wd: *w as u32 + off, i: None, n: 1 }); }
+    // the table's address is the constant in the sum; the rest is the index
+    fn without(p: &X) -> Option<(u16, Option<X>)> {
+        let E::Bin { op: Op::Add, num, w: 1, a, b } = &**p else { return if let E::K(w) = &**p { Some((*w, None)) } else { None } };
+        let both = |k: Option<X>, o: &X| match k { None => o.clone(), Some(k) => x(E::Bin { op: Op::Add, num: *num, w: 1, a: k, b: o.clone() }) };
+        match (without(a), without(b)) {
+            (Some((v, _)), Some((w, k))) if w > v => Some((w, Some(both(k, a)))),
+            (Some((v, k)), _) => Some((v, Some(both(k, b)))),
+            (None, Some((w, k))) => Some((w, Some(both(k, a)))),
             _ => None,
-        },
-        _ => None,
+        }
     }
+    let (w, i) = without(p)?;
+    Some(E::Code { wd: w as u32 + off, i, n: 1 })
 }
 
 /// Compare, seeing through a three way comparison with 0.

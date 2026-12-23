@@ -397,8 +397,10 @@ impl<'c, 'a> Ren<'c, 'a> {
         let u = &self.cx.u.code;
         if let Some((_, &(id, t, _))) = self.consts.borrow().range(..=wd).next_back().filter(|(&w, c)| wd < w + c.2) {
             let base = *self.consts.borrow().range(..=wd).next_back().unwrap().0;
-            let d: Vec<(X, u32)> = i.iter().map(|i| (i.clone(), 16)).collect();
-            if let Some((sel, ty)) = self.cx.inside(t, (wd - base) as i64 * 16, n * 16, &d, want) {
+            let mut at = (wd - base) as i64 * 16;
+            let mut d: Vec<(X, u32)> = vec![];
+            for i in i { self.cx.terms(i, 16, &mut at, &mut d); }
+            if let Some((sel, ty)) = self.cx.inside(t, at, n * 16, &d, want) {
                 if let Some(w) = self.inner_consts.borrow().get(&id) {
                     if let Some(x) = self.const_words(t, w) { self.cx.ops.borrow_mut().insert(self.s.id(id), format!("{} = {x}", self.s.type_text(t))); }
                 }
@@ -1543,6 +1545,12 @@ impl<'c, 'a> Ren<'c, 'a> {
                 _ => {}
             }
         }
+        if let ([0o371, k @ 0o40..=0o43], [a]) = (code, args) {
+            let E::LA { lvl, wd, v: id } = &**a else { self.bad("STATE of no variable"); return v("NULL", PRIM, 0) };
+            // its type is one the instruction doesn't tell
+            let p = self.state_place(*lvl, *wd, *id, if matches!(k, 0o40 | 0o43) { STATE_LEAST } else { 2 });
+            return v(match k { 0o40 => format!("{p} ← STATE"), 0o41 => format!("TRANSFER WITH {p}"), 0o42 => format!("RETURN WITH {p}"), _ => format!("STATE ← {p}") }, ANY, 0);
+        }
         if let ([0o244], [a]) = (code, args) {
             if matches!(&**a, E::Call(_)) { return v(format!("LOOPHOLE[{}, {}].low", self.val(a, 0).s, self.long_words()), PRIM, T_UNSPEC); }
             let f = self.op("LowWord", "LONG UNSPECIFIED", "UNSPECIFIED", &[code]);
@@ -1553,6 +1561,27 @@ impl<'c, 'a> Ren<'c, 'a> {
         let f = self.op(&i, &types.join(", "), &if n == 0 { String::new() } else { raw_type(n) }, &[code]);
         let a: Vec<String> = args.iter().map(|a| { let x = self.val(a, 0); if a.words() == 1 && (x.ty == 0 && x.addr.is_none() || x.ty != 0 && self.s.assignable(T_UNSPEC, x.ty)) { x.s } else { format!("LOOPHOLE[{}, {}]", x.s, raw_type(a.words())) } }).collect();
         v(format!("{f}[{}]", a.join(", ")), PRIM, if n == 1 { T_UNSPEC } else { 0 })
+    }
+
+    /// The variable or field at a word of the frame that is a state vector.
+    fn state_place(&self, lvl: u32, wd: u32, id: SEIndex, least: u32) -> String {
+        if id != 0 && lvl == 0 {
+            let t = self.s.st.id_type(id);
+            let at = crate::mesac::symops::BitAddress::from_unspec(self.s.st.id_value(id)).wd;
+            if wd == at && self.s.words(t) <= STATE_MOST { return self.id(id); }
+            // or a field of it
+            let (mut t, mut at, mut sel) = (t, wd.wrapping_sub(at) * 16, vec![]);
+            while let Some(f) = self.s.fields(t).into_iter().find(|f| f.bit <= at && at < f.bit + f.bits && f.bits >= least * 16) {
+                if !f.name.is_empty() { sel.push(Sel::Field(f.name.clone())); }
+                (t, at) = (f.ty, at - f.bit);
+                if at == 0 && f.bits <= STATE_MOST * 16 {
+                    if let Some(x) = self.place_text(&Place { root: Root::Var(id), sel, ty: t }) { return x; }
+                    break;
+                }
+            }
+        }
+        self.bad("STATE of an unknown variable");
+        "NULL".into()
     }
 
     // ------------------------------------------------------ comparing
@@ -2281,6 +2310,9 @@ fn until(c: &X) -> (bool, X) { if matches!(&**c, E::Bin { op, .. } if *op != Op:
 pub fn raw_type(n: u32) -> String { match n { 1 => "UNSPECIFIED".into(), 2 => "LONG UNSPECIFIED".into(), n => format!("ARRAY [0..{n}) OF UNSPECIFIED") } }
 fn nbits(n: u32) -> String { format!("[0..{}]", (1u32 << n) - 1) }
 /// A name for an instruction as a procedure: its mnemonic.
+/// The size of state vectors, of any kind.
+const STATE_LEAST: u32 = 15;
+const STATE_MOST: u32 = 40;
 fn inst_name(code: &[u8]) -> String {
     let i = crate::disasm::decode(code, 0);
     let mut n: String = i.name.chars().filter(|c| c.is_ascii_alphanumeric()).collect();

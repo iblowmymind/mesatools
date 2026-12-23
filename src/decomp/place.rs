@@ -224,7 +224,7 @@ impl<'a> Cx<'a> {
     // ------------------------------------------------------ places
 
     /// The terms of an address: constant, scaled indices, and the rest.
-    fn terms(&self, p: &X, scale: u32, k: &mut i64, out: &mut Vec<(X, u32)>) {
+    pub fn terms(&self, p: &X, scale: u32, k: &mut i64, out: &mut Vec<(X, u32)>) {
         match &**p {
             E::K(v) => *k += (*v as i16 as i64) * scale as i64,
             E::KK(v) => *k += (*v as i32 as i64) * scale as i64,
