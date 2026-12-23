@@ -130,3 +130,49 @@ pub fn settle(cx: &Cx, p: &mut Proc) {
         }
     }
 }
+
+/// `v ← [a, b, c]`, with the parts stored one after the other in a variable:
+/// where one of them has no name of its own, or is of a variant.
+pub fn vars(cx: &Cx, p: &mut Proc) {
+    let Some(s) = cx.sym else { return };
+    // the variable of a store, and the bits of it
+    let part = |d: &X| -> Option<(u32, u32, u32)> {
+        let word = |e: &X| -> Option<(u32, u32, u32)> {
+            let (v, wd, n) = match &**e { E::Loc { lvl: 0, wd, n, v } => (*v, *wd, *n), E::Mem { p, off, n } => if let E::LA { lvl: 0, wd, v } = &**p { (*v, wd + *off as u32, *n) } else { return None }, _ => return None };
+            if v == 0 { return None; }
+            let at = crate::mesac::symops::BitAddress::from_unspec(s.st.id_value(v));
+            (wd >= at.wd && at.bd == 0).then(|| (v, (wd - at.wd) * 16, n * 16))
+        };
+        match &**d { E::Bits { e, pos, size } => word(e).map(|w| (w.0, w.1 + pos, *size)), _ => word(d) }
+    };
+    for b in p.b.iter_mut() {
+        let mut i = 0;
+        while i < b.s.len() {
+            i += 1;
+            let i = i - 1;
+            let S::Set(d, _) = &b.s[i].1 else { continue };
+            let Some((id, ..)) = part(d) else { continue };
+            let ty = s.st.id_type(id);
+            let n = s.words(ty);
+            if !matches!(s.tag(ty), tc::RECORD | tc::ARRAY) || n < 2 || n > 64 { continue; }
+            let mut st: Vec<(u32, u32, X)> = vec![];
+            let mut odd = false;
+            for (_, q) in &b.s[i..] {
+                let S::Set(d, v) = q else { break };
+                let Some((k, at, bits)) = part(d) else { break };
+                if k != id || at + bits > n * 16 || st.iter().any(|x| x.0 < at + bits && at < x.0 + x.1) { break; }
+                if v.any(&mut |e| matches!(e, E::Loc { v, .. } | E::LA { v, .. } if *v == id)) || matches!(&**v, E::Row { .. } | E::Set(..)) { break; }
+                odd |= cx.place(d, 0).is_none_or(|p| p.sel.iter().any(|x| matches!(x, super::place::Sel::Variant(_))));
+                st.push((at, bits, v.clone()));
+            }
+            if st.len() < 2 || !odd { continue; }
+            let (k, pc) = (st.len(), b.s[i + st.len() - 1].0);
+            st.sort_by_key(|x| x.0);
+            let r = Ren::new(cx, s);
+            let Some(st) = r.split_constants(ty, st) else { continue };
+            if r.fields_value(ty, &st, 0).is_none() { continue; }
+            let at = crate::mesac::symops::BitAddress::from_unspec(s.st.id_value(id)).wd;
+            b.s.splice(i..i + k, [(pc, S::Set(x(E::Loc { lvl: 0, wd: at, n, v: id }), x(E::Row { t: ty, st, n })))]);
+        }
+    }
+}

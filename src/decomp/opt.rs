@@ -55,6 +55,7 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
     parts(cx, p);
     types(cx, p);
     super::rows::settle(cx, p);
+    super::rows::vars(cx, p);
     while dead(p) | inline(p) {}
     Ok(())
 }
