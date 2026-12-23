@@ -74,6 +74,8 @@ pub struct Lifter<'c, 'a> {
     nparams: u32,
     entry: usize,
     results: Option<u32>,
+    /// Blocks to write again for some of the ways into them.
+    apart: Vec<(usize, Vec<usize>)>,
 }
 
 /// The bodies of the module in the symbol table.
@@ -275,7 +277,7 @@ pub fn konst(i: &Inst) -> Option<u16> {
 /// widths, result words.
 fn esc_shape(a: u8) -> Option<(&'static [u32], u32)> {
     Some(match a {
-        0o6 => (&[2, 2, 2], 0), 0o7 => (&[2, 2, 1], 0), 0o10 => (&[2, 1], 3), 0o11 => (&[2], 3),
+        0o6 => (&[2, 2, 1], 0), 0o7 => (&[2, 2, 1], 0), 0o10 => (&[2, 1], 3), 0o11 => (&[2], 3),
         0o12 => (&[1], 1), 0o13 => (&[1], 0), 0o17 => (&[1], 0), 0o20 | 0o21 => (&[], 0),
         0o47 => (&[2, 1, 2], 0), 0o50 => (&[2, 1, 2], 1), 0o51 => (&[1, 1, 2], 1),
         0o52 => (&[1, 1, 2], 1), 0o53 => (&[1], 0), 0o54 => (&[1, 1, 2, 1, 1, 1, 1], 1), 0o55 | 0o56 => (&[2, 1, 1, 2, 1], 0), 0o57 => (&[], 2),
@@ -308,11 +310,15 @@ impl<'c, 'a> Lifter<'c, 'a> {
         let mut err = anyhow!("?");
         for n in tries {
             let mark = cx.next_tmp.get();
-            let param = cx.new_tmp(n.max(1), 0);
-            let mut l = Lifter { cx, kind, body, scope: sc.clone(), has_link: matches!(kind, Kind::Catch(_)), st: vec![], sp: 0, again: None, stored: (false, false), last: vec![], kept: None, start, out: vec![], pc: start, taken: BTreeSet::new(), param, nparams: n, entry: start, results: nr };
-            match l.run(start, body, extra) {
-                Ok(p) => return Ok(p),
-                Err(e) => { cx.next_tmp.set(mark); err = e; if !err.to_string().contains("underflow") { break; } }
+            let mut apart = vec![];
+            loop {
+                let param = cx.new_tmp(n.max(1), 0);
+                let mut l = Lifter { cx, kind, body, scope: sc.clone(), has_link: matches!(kind, Kind::Catch(_)), st: vec![], sp: 0, again: None, stored: (false, false), last: vec![], kept: None, apart: apart.clone(), start, out: vec![], pc: start, taken: BTreeSet::new(), param, nparams: n, entry: start, results: nr };
+                match l.run(start, body, extra) {
+                    Ok(p) => return Ok(p),
+                    Err(_) if l.apart.len() > apart.len() => { cx.next_tmp.set(mark); apart = l.apart; }
+                    Err(e) => { cx.next_tmp.set(mark); err = e; if !err.to_string().contains("underflow") { return Err(err); } break; }
+                }
             }
         }
         Err(err)
@@ -374,6 +380,20 @@ impl<'c, 'a> Lifter<'c, 'a> {
                 pc = next;
             }
         }
+        // calls and jumps that several ways share, whatever is on the stack below
+        // them, are taken apart again
+        let mut leaders = leaders;
+        let mut redir: Vec<HashMap<usize, usize>> = vec![HashMap::new(); n];
+        let mut base: Vec<usize> = (0..n).collect();
+        for (x, ps) in self.apart.clone() {
+            let y = leaders.len();
+            leaders.push(leaders[x]); last.push(last[x]); succ.push(succ[x].clone()); redir.push(redir[x].clone()); base.push(base[x]);
+            for p in ps {
+                for t in succ[p].iter_mut() { if *t == x { *t = y; } }
+                redir[p].insert(base[x], y);
+            }
+        }
+        let n = leaders.len();
         let e0 = index[&first];
         let mut roots = vec![e0];
         roots.extend(extra.iter().filter_map(|p| index.get(p).copied()));
@@ -397,7 +417,12 @@ impl<'c, 'a> Lifter<'c, 'a> {
             } else if done.is_empty() { self.st = vec![]; self.sp = 0; }
             else {
                 let sp = exits[done[0]].as_ref().unwrap().1;
-                for p in &done { if exits[*p].as_ref().unwrap().1 != sp { bail!("stack depths differ at {:#x}", leaders[b]) } }
+                let others: Vec<usize> = done.iter().copied().filter(|p| exits[*p].as_ref().unwrap().1 != sp).collect();
+                if !others.is_empty() {
+                    if self.apart.len() >= 40 { bail!("stack depths differ at {:#x}", leaders[b]) }
+                    self.apart.push((b, others));
+                    bail!("stack depths differ at {:#x}", leaders[b])
+                }
                 let want = sp + need[b];
                 let mut got: Vec<Vec<Slot>> = vec![];
                 for p in &done {
@@ -438,7 +463,8 @@ impl<'c, 'a> Lifter<'c, 'a> {
             }
             self.out = vec![];
             let bpc = leaders[b];
-            let t = self.block(&f, bpc, last[b], &index)?;
+            let mut t = self.block(&f, bpc, last[b], &index)?;
+            t.retarget(&mut |t| redir[b].get(&t).copied().unwrap_or(t));
             let way = if let T::If(..) = &t {
                 let i = &f.insts[&last[b]];
                 let next = last[b] + i.len;
@@ -457,7 +483,13 @@ impl<'c, 'a> Lifter<'c, 'a> {
             let Some((want, ts)) = phis.get(&j) else { continue };
             for &p in &preds[j] {
                 let (st, sp) = exits[p].as_ref().unwrap();
-                if st.len() < *want || *sp + need[j] != *want { bail!("stack depths differ at {:#x}", leaders[j]) }
+                if st.len() < *want || *sp + need[j] != *want {
+                    if self.apart.len() < 40 {
+                        let bad = |p: &&usize| exits[**p].as_ref().is_some_and(|(st, sp)| st.len() < *want || *sp + need[j] != *want);
+                        self.apart.push((j, preds[j].iter().filter(bad).copied().collect()));
+                    }
+                    bail!("stack depths differ at {:#x}", leaders[j])
+                }
                 let mut sets = vec![];
                 let mut at = 0;
                 for t in ts {
@@ -811,8 +843,11 @@ impl<'c, 'a> Lifter<'c, 'a> {
         let mut pc = pc;
         for _ in 0..200 {
             let Some(i) = f.insts.get(&pc) else { break };
-            if f.leaders.contains(&pc) && d <= 0 && low == 0 && jump_target(i).is_none() && f.insts.range(..pc).next_back().is_some_and(|(_, p)| is_goto(&p.name)) { break; }
-            if i.name == "RET" { break; }
+            if i.name == "RET" {
+                // (what is below the arguments is returned too)
+                if let Some(r) = self.results.filter(|_| matches!(self.kind, Kind::Proc(_))) { low = low.min(d + self.sp as i32 - r as i32); }
+                break;
+            }
             if i.name.starts_with("EFC") || i.name == "LFC" || i.name == "KFCB" || i.name == "SFC" {
                 if i.name == "SFC" { low = low.min(d - 2); }
                 break;
