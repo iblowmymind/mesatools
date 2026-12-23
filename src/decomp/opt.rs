@@ -30,6 +30,7 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
         // `v ← 1; IF v` rather than `v ← 1; IF 1`
         if first { again |= copies(p); }
         first = false;
+        again |= steps(p);
         again |= inline(p);
         again |= copies(p);
         again |= pairs(cx, p);
@@ -833,6 +834,32 @@ fn moves_to(es: &[&X], id: u32, e: &E) -> bool {
         if acts && (k.reads() || k.acts()) || reads && k.acts() { return false; }
     }
     false
+}
+
+/// `t ← g[]; i ← i + 1; a[i] ← t`: a[i ← i + 1] ← g[].
+fn steps(p: &mut Proc) -> bool {
+    let (u, d) = counts(p);
+    let mut ch = false;
+    for b in p.b.iter_mut() {
+        let mut i = 0;
+        while i + 2 < b.s.len() {
+            i += 1;
+            let k = i - 1;
+            let (S::Set(t, v), S::Set(var, step), S::Set(to, val)) = (&b.s[k].1, &b.s[k + 1].1, &b.s[k + 2].1) else { continue };
+            let (E::Tmp { id, .. }, E::Loc { v: 1.., n: 1, .. } | E::Glo { n: 1, .. }) = (&**t, &**var) else { continue };
+            if u.get(id) != Some(&1) || d.get(id) != Some(&1) || val != t || step.acts() || !v.any(&mut |e| matches!(e, E::Call(_))) { continue; }
+            let (mut n, mut other) = (0, false);
+            to.count(&mut |e| { if *e == **var { n += 1; } other |= matches!(e, E::Set(..) | E::Call(_)); });
+            if n != 1 || other || to == var { continue; }
+            let set = x(E::Set(var.clone(), step.clone()));
+            fn go(e: &X, var: &X, set: &X) -> X { if e == var { return set.clone(); } x(e.map(&mut |k| go(k, var, set))) }
+            let s = S::Set(go(to, var, &set), v.clone());
+            b.s[k + 2].1 = s;
+            b.s.drain(k..k + 2);
+            ch = true;
+        }
+    }
+    ch
 }
 
 /// `g[] = t`, where t is the value of a call done before: with t first.
