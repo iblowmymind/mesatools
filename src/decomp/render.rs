@@ -190,7 +190,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 if want != 0 && s.words(want) == *n && !s.is_unspec(want) { fit(format!("LOOPHOLE[{r}, {}]", s.type_text(want)), PRIM, want) } else if *n <= 2 { v(format!("LOOPHOLE[{r}, {}]", raw_type(*n)), PRIM, if *n == 1 { T_UNSPEC } else { 0 }) } else { v(r, PRIM, 0) }
             }
             E::Row { t, st, .. } if st.is_empty() => v("NULL", PRIM, *t),
-            E::Row { t, st, .. } => match self.fields_value(*t, st, 0).or_else(|| self.split_constants(*t, st.clone()).and_then(|st| self.fields_value(*t, &st, 0))) { Some(r) => v(r, PRIM, *t), None => { self.bad(format!("a record's fields{}", if std::env::var_os("DBG").is_some() { format!("{} {st:?}", self.s.type_text(*t)) } else { String::new() })); v("[]", PRIM, *t) } },
+            E::Row { t, st, .. } => match self.fields_value(*t, st, 0).or_else(|| self.split_constants(*t, st.clone()).and_then(|st| self.fields_value(*t, &st, 0))) { Some(r) => v(r, PRIM, *t), None => { self.bad("a record's fields"); v("[]", PRIM, *t) } },
             E::All(a, n) => {
                 if let E::K(k) = &**a { if want != 0 && s.words(want) == *n { if let Some(t) = self.const_words(want, &vec![*k; *n as usize]) { return fit(t, PRIM, want); } } }
                 let u = s.under(want);
@@ -405,7 +405,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             let base = *self.consts.borrow().range(..=wd).next_back().unwrap().0;
             let mut at = (wd - base) as i64 * 16;
             let mut d: Vec<(X, u32)> = vec![];
-            for i in i { self.cx.terms(i, 16, &mut at, &mut d); }
+            if let Some(i) = i { self.cx.terms(i, 16, &mut at, &mut d); }
             if let Some((sel, ty)) = self.cx.inside(t, at, n * 16, &d, want) {
                 if let Some(w) = self.inner_consts.borrow().get(&id) {
                     if let Some(x) = self.const_words(t, w) { self.cx.ops.borrow_mut().insert(self.s.id(id), format!("{} = {x}", self.s.type_text(t))); }

@@ -533,8 +533,8 @@ mesatools decompile Config.bcd -m Foo -s Foo.symbols
   `-- NOT DECOMPILED: Name: why` above it and `ERROR` for a body. The
   same lines are listed at the top of the file. The usual reasons are words
   of the frame that no variable is known for, statements outside an ENABLE
-  that are mixed with those in it, LOOP of an outer loop, stack contents that
-  differ between two ways to the same place, and rare instructions.
+  that are mixed with those in it, monitor locks taken in unusual places, and
+  rare instructions.
 - `-I DIR` names a directory with the BCDs of the interfaces the module uses,
   for the defaults of their procedures' arguments. The input's own directory
   is searched too.
@@ -557,24 +557,24 @@ On the archive (December 2026), 1736 modules with 32913 procedures:
 
 | | |
 |---|---|
-| Procedures written | 30928 (94%) |
-| Modules with every procedure written | 975 (56%) |
-| Modules whose decompiled source compiles without errors | 1434 (83%) |
-| Tokens the same as in the original source | 79%, averaged over 30199 procedures |
+| Procedures written | 32244 (98%) |
+| Modules with every procedure written | 1368 (79%) |
+| Modules whose decompiled source compiles without errors | 1509 (87%) |
+| Tokens the same as in the original source | 79%, averaged over 31498 procedures |
 
 A module that compiles can still have procedures that weren't written.
-22919 procedures were compiled again and compared with the original code:
+26080 procedures were compiled again and compared with the original code:
 
 | Compiled again | Procedures |
 |---|---|
-| to the same instructions | 8382 (37%) |
-| to the same instructions with other operands (frame offsets, links, constants' places) | 8265 (36%) |
-| to other instructions that decompile to the same statements | 3450 (15%) |
-| to something else | 2822 (12%) |
+| to the same instructions | 10940 (42%) |
+| to the same instructions with other operands (frame offsets, links, constants' places) | 8283 (32%) |
+| to other instructions that decompile to the same statements | 3642 (14%) |
+| to something else | 3215 (12%) |
 
 The last group isn't checked further: some of it is equivalent code, and some
 of it is the decompiler's mistakes. So read a decompiled procedure as a close
-account of the code, not as proven to be the same. 157 modules compile back
+account of the code, not as proven to be the same. 173 modules compile back
 to the same code as a whole.
 
 What still differs mostly comes from what a BCD doesn't say:
@@ -585,8 +585,9 @@ What still differs mostly comes from what a BCD doesn't say:
   often the source text names them. One use more or less moves them.
 - The order of evaluation, assignments inside expressions, and which way
   around a test was written.
-- Records with variant parts, and arrays in records, built with a constructor
-  and shown as stores to their fields.
+- Some records with variant parts, and arrays in records, built with a
+  constructor and shown as stores to their fields.
+- Temporaries (`t1`) that the source didn't have.
 
 ## tip and untip
 
