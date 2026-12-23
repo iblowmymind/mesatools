@@ -31,10 +31,22 @@ pub enum Kind {
     Swapped,
     /// `IF NOT c THEN b ELSE a`.
     OtherArm,
+    /// A result's first value is its type's, and not said.
+    Given,
+    /// `RETURN[IF c THEN a ELSE b]`, and `v ← IF c THEN a ELSE b`.
+    Joined,
+    /// `v ← a; IF v = b` for `IF (v ← a) = b`.
+    Before,
+    /// `v: T ← NIL` also where a T is NIL by itself.
+    Said,
+    /// `SELECT v FROM a => ...` for `IF v = a THEN ...`.
+    Selects,
+    /// The other way round.
+    Tests,
 }
 use Kind::*;
 /// The order they are tried in.
-const ALL: [Kind; 7] = [Inside, Statements, Returns, NoSeq, Turned, Swapped, OtherArm];
+const ALL: [Kind; 13] = [Given, Inside, Before, Statements, Joined, Returns, NoSeq, Said, Selects, Tests, Turned, Swapped, OtherArm];
 /// Places tried one by one.
 const PLACES: u16 = 10;
 
@@ -47,12 +59,17 @@ pub fn has(way: &Way, k: Kind) -> bool { way.contains(&(k, 0)) }
 
 /// Change the statements of a procedure in the ways `way` says.  `seen` gets
 /// how many places there were for the last.
-pub fn apply(way: &Way, t: Vec<A>, seen: &mut u16) -> Vec<A> {
+pub fn apply(way: &Way, t: Vec<A>, results: &std::collections::BTreeSet<u32>, seen: &mut u16) -> Vec<A> {
     let mut t = t;
     for &(k, at) in way {
         let mut s = Sites { at, seen: 0 };
         match k {
-            Returns => continue,
+            Returns | Said => continue,
+            Given => given(&mut t, results, &mut s),
+            Joined => joined(&mut t, &mut s),
+            Before => before(&mut t, &mut s),
+            Selects => selects(&mut t, &mut s),
+            Tests => tests(&mut t, &mut s),
             Statements => statements(&mut t, &mut s),
             NoSeq => no_seq(&mut t, &mut s),
             Inside => inside(&mut t, &mut s),
@@ -83,6 +100,92 @@ fn statements(v: &mut Vec<A>, s: &mut Sites) {
             } }
         }
         each_list(a, &mut |v| statements(v, s));
+    }
+}
+
+/// Constants stored in results at the start.
+fn given(v: &mut Vec<A>, results: &std::collections::BTreeSet<u32>, s: &mut Sites) {
+    let mut open = true;
+    v.retain(|a| {
+        let first = matches!(a, A::S(_, S::Set(d, e)) if matches!(&**d, E::Loc { lvl: 0, v, .. } if results.contains(v)) && !e.acts() && !e.any(&mut |e| matches!(e, E::Loc { .. } | E::Glo { .. } | E::Mem { .. })));
+        open &= matches!(a, A::S(_, S::Set(..)));
+        !(open && first && s.here())
+    });
+}
+
+/// `IF c THEN RETURN[a]; RETURN[b]` as `RETURN[IF c THEN a ELSE b]`.
+fn joined(v: &mut Vec<A>, s: &mut Sites) {
+    let mut i = v.len();
+    while i > 0 {
+        i -= 1;
+        each_list(&mut v[i], &mut |v| joined(v, s));
+        let A::If(c, a, b) = &v[i] else { continue };
+        let ret = |v: &[A]| match v { [A::Ret(pc, r)] if r.len() == 1 => Some((*pc, r[0].clone())), _ => None };
+        let set = |v: &[A]| match v { [A::S(pc, S::Set(d, e))] if matches!(&**d, E::Loc { .. } | E::Glo { .. }) => Some((*pc, d.clone(), e.clone())), _ => None };
+        let next = b.is_empty() && i + 1 < v.len();
+        let new = if let (Some(p), Some(q)) = (ret(a), if next { ret(&v[i + 1..i + 2]) } else { ret(b) }) {
+            if p.1.words() != q.1.words() { continue; }
+            A::Ret(q.0, vec![super::opt::cond(c, p.1, q.1)])
+        } else if let (Some(p), Some(q)) = (set(a), set(b)) {
+            if p.1 != q.1 || p.2.words() != q.2.words() { continue; }
+            A::S(q.0, S::Set(p.1, super::opt::cond(c, p.2, q.2)))
+        } else { continue };
+        if !s.here() { continue; }
+        if next && matches!(new, A::Ret(..)) { v.remove(i + 1); }
+        v[i] = new;
+    }
+}
+
+/// `IF (v ← a) = b` as `v ← a; IF v = b`.
+fn before(v: &mut Vec<A>, s: &mut Sites) {
+    // the assignment that is made first, and what is left without it
+    fn first(e: &X) -> Option<(X, X, X)> {
+        if let E::Set(d, y) = &**e {
+            if let Some((d1, y1, y)) = first(y) { return Some((d1, y1, x(E::Set(d.clone(), y)))); }
+            return matches!(&**d, E::Loc { v: 1.., .. } | E::Glo { .. }).then(|| (d.clone(), y.clone(), d.clone()));
+        }
+        let k = match &**e { E::Bin { a, .. } => a, E::Cond { c, .. } => c, E::AndIf(a, _) | E::OrIf(a, _) | E::Not(a) | E::Neg(a) | E::Lint(a) | E::Lp(a) | E::Sem(a) => a, E::Sub { e, .. } | E::Bits { e, .. } => e, E::Mem { p, .. } => p, _ => return None };
+        let (d, y, new) = first(k)?;
+        let mut one = true;
+        Some((d, y, x(e.map(&mut |k| if std::mem::take(&mut one) { new.clone() } else { k.clone() }))))
+    }
+    let mut i = 0;
+    while i < v.len() {
+        each_list(&mut v[i], &mut |v| before(v, s));
+        let pc = super::tree::span(&v[i]).0;
+        let new = match &v[i] {
+            A::If(c, a, b) => first(c).map(|(d, y, c)| (d, y, A::If(c, a.clone(), b.clone()))),
+            A::Select(c, arms, o) => first(c).map(|(d, y, c)| (d, y, A::Select(c, arms.clone(), o.clone()))),
+            A::S(pc, S::Set(q, e)) if matches!(&**q, E::Loc { .. } | E::Glo { .. }) => first(e).map(|(d, y, e)| (d, y, A::S(*pc, S::Set(q.clone(), e)))),
+            A::Ret(pc, r) if r.len() == 1 => first(&r[0]).map(|(d, y, e)| (d, y, A::Ret(*pc, vec![e]))),
+            _ => None,
+        };
+        if let Some((d, y, a)) = new.filter(|_| s.here()) { v[i] = a; v.insert(i, A::S(pc, S::Set(d, y))); i += 1; }
+        i += 1;
+    }
+}
+
+/// `IF v = 1 THEN a ELSE IF v = 2 THEN b` as a SELECT.
+fn selects(v: &mut Vec<A>, s: &mut Sites) {
+    for a in v.iter_mut() {
+        each_list(a, &mut |v| selects(v, s));
+        let A::If(c, p, q) = a else { continue };
+        let Some((on, ks)) = super::tree::tests(c) else { continue };
+        if !s.here() { continue; }
+        let (mut arms, mut other) = (vec![(ks, std::mem::take(p))], std::mem::take(q));
+        if let [A::Select(o, more, d)] = &mut other[..] { if *o == on { arms.append(more); other = std::mem::take(d); } }
+        *a = A::Select(on, arms, other);
+    }
+}
+
+/// A SELECT as IFs.
+fn tests(v: &mut Vec<A>, s: &mut Sites) {
+    for a in v.iter_mut() {
+        each_list(a, &mut |v| tests(v, s));
+        let A::Select(on, arms, other) = a else { continue };
+        if on.acts() || arms.is_empty() || !s.here() { continue; }
+        let r = std::mem::take(arms).into_iter().rev().fold(std::mem::take(other), |o, (ks, b)| vec![A::If(super::tree::untest(on, &ks), b, o)]);
+        *a = r.into_iter().next().unwrap();
     }
 }
 

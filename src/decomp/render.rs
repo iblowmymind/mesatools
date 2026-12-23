@@ -2234,6 +2234,14 @@ impl<'c, 'a> Ren<'c, 'a> {
                 k += 1;
                 continue;
             }
+            // variables declared together, words that are copied from one to the next
+            if let Some((i, n)) = self.copied(fs, &b[k..]).filter(|c| c.0 >= next) {
+                let t = format!(" ← {}", self.given(x, fs[i].ty));
+                for j in i..i + n { init.insert(fs[j].sei, t.clone()); if j > i { with.insert(fs[j].sei); } }
+                next = i + n;
+                k += n;
+                continue;
+            }
             // an array or a record stored part by part
             if let Some((i, row, n)) = self.by_parts(fs, &b[k..]) {
                 let t = self.trouble.borrow().len();
@@ -2255,7 +2263,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             if i < next || d.words() != s.words(fs[i].ty) { break; }
             // it can only name what is declared before it
             if x.any(&mut |e| match e { E::Loc { v, .. } | E::LA { v, .. } => fs[i..].iter().any(|f| f.sei == *v), E::Tmp { .. } => true, _ => false }) { break; }
-            if let Some(t) = self.implied(fs[i].ty, x) { init.insert(id, if t { String::new() } else if let Some(n) = room(x) { format!(" ← [{n}]") } else { format!(" ← {}", self.given(x, fs[i].ty)) }); }
+            if let Some(t) = self.implied(fs[i].ty, x) { let t = t && !self.cx.asks(super::ways::Kind::Said, d); init.insert(id, if t { String::new() } else if let Some(n) = room(x) { format!(" ← [{n}]") } else { format!(" ← {}", self.given(x, fs[i].ty)) }); }
             next = i + 1;
             k += 1;
             // the end of an array that a word's part closes
@@ -2268,6 +2276,20 @@ impl<'c, 'a> Ren<'c, 'a> {
             }
         }
         (init, k, with)
+    }
+    /// `b ← x; a ← b`, for `a, b: T ← x`: the first of the variables, and how many.
+    fn copied(&self, fs: &[Field], b: &[A]) -> Option<(usize, usize)> {
+        let var = |d: &X| match &**d { E::Loc { lvl: 0, v, n, .. } if *v != 0 && *n > 2 => fs.iter().position(|f| f.sei == *v && self.s.words(f.ty) == *n), _ => None };
+        let A::S(_, S::Set(d, x)) = b.first()? else { return None };
+        let last = var(d)?;
+        let (mut i, mut n) = (last, 1);
+        while let Some(A::S(_, S::Set(q, y))) = b.get(n) {
+            if i == 0 || var(q) != Some(i - 1) || var(y) != Some(i) || self.s.type_text(fs[i].ty) != self.s.type_text(fs[i - 1].ty) { break; }
+            i -= 1;
+            n += 1;
+        }
+        if n < 2 || x.any(&mut |e| match e { E::Loc { v, .. } | E::LA { v, .. } => fs[i..].iter().any(|f| f.sei == *v), E::Tmp { .. } => true, _ => false }) { return None; }
+        Some((i, n))
     }
     /// The variable that the first statements store part by part, in order,
     /// its value, and how many statements that takes.
