@@ -1334,6 +1334,8 @@ fn set_first(v: &X, d: &X, y: &X) -> Option<X> {
 /// Two ways that set the same temporary.  What follows them stands after
 /// both, or else the compiler has merged the ends of the two (`pull`).
 fn diamonds(p: &mut Proc, all: bool) -> bool {
+    // a procedure's results and an instruction's have no type in common
+    let apart = |a: &X, b: &X| a.words() > 2 && matches!((&**a, &**b), (E::Call(_), E::Inst { .. }) | (E::Inst { .. }, E::Call(_)));
     let pr = preds(&p.b);
     for i in 0..p.b.len() {
         match p.b[i].t.clone() {
@@ -1343,7 +1345,7 @@ fn diamonds(p: &mut Proc, all: bool) -> bool {
                 if let (true, true, Some((t1, v1, j1)), Some((t2, v2, j2))) = (one(a), one(b), arm_value(p, &pr, a), arm_value(p, &pr, b)) {
                     // RETURN in each way rather than assignments in its value
                     if (p.b[a].s.len() > 1 || p.b[b].s.len() > 1) && p.b[j1].s.is_empty() && matches!(p.b[j1].t, T::Ret(_)) { continue; }
-                    if t1 == t2 && j1 == j2 && (all || p.b[j1].pc > p.b[a].pc.max(p.b[b].pc)) {
+                    if t1 == t2 && j1 == j2 && !apart(&v1, &v2) && (all || p.b[j1].pc > p.b[a].pc.max(p.b[b].pc)) {
                         let (pa, pb) = (p.b[a].pc, p.b[b].pc);
                         let v = if pb < pa { cond(&not(&c), v2, v1) } else { cond(&c, v1, v2) };
                         p.b[i].s.push((pa.max(pb), S::Set(t1, v)));
@@ -1353,6 +1355,7 @@ fn diamonds(p: &mut Proc, all: bool) -> bool {
                 }
                 let (Some((t1, v1, j1)), Some((t2, v2, j2))) = (sets_tmp(&p.b[a]), sets_tmp(&p.b[b])) else { continue };
                 if t1 != t2 || j1 != j2 || !one(a) || !one(b) || !all && p.b[j1].pc < p.b[a].pc.max(p.b[b].pc) { continue; }
+                if apart(&v1, &v2) { continue; }
                 let pc = p.b[a].s[0].0;
                 let v = if p.b[b].pc < p.b[a].pc { cond(&not(&c), v2, v1) } else { cond(&c, v1, v2) };
                 p.b[i].s.push((pc, S::Set(t1, v)));
@@ -1470,20 +1473,30 @@ fn split_tmp(p: &mut Proc, at: &[usize], id: u32) {
 fn split(cx: &Cx, p: &mut Proc) {
     let Some(s) = cx.sym else { return };
     let (_, d) = counts(p);
+    let live = reach(&p.b);
+    // the calls that a value is one of
+    fn calls(e: &E) -> Option<Vec<&Call>> {
+        match e {
+            E::Call(c) => Some(vec![c]),
+            E::Cond { a, b, .. } => { let mut v = calls(a)?; v.extend(calls(b)?); Some(v) }
+            _ => None,
+        }
+    }
     for i in 0..p.b.len() {
+        if !live[i] { continue; }
         for k in 0..p.b[i].s.len() {
             let S::Set(t, c) = p.b[i].s[k].1.clone() else { continue };
-            let (E::Tmp { id, n }, E::Call(call)) = (&*t, &*c) else { continue };
+            let (E::Tmp { id, n }, Some(of)) = (&*t, calls(&c)) else { continue };
             if *n < 2 { continue; }
             let results = |call: &Call| -> Option<Vec<super::sym::Field>> {
                 let fs = s.args(xfer(cx, call)?, true)?;
                 (fs.len() > 1 && fs.iter().map(|f| s.words(f.ty)).sum::<u32>() == *n).then_some(fs)
             };
-            let Some(fs) = results(call) else { continue };
+            let Some(fs) = results(of[0]) else { continue };
             // every call that sets it has results of the same sizes
             let sizes = |fs: &[super::sym::Field]| fs.iter().map(|f| s.words(f.ty)).collect::<Vec<_>>();
             let mut sets: Vec<(usize, usize)> = vec![];
-            for (i, b) in p.b.iter().enumerate() { for (k, (_, st)) in b.s.iter().enumerate() { if let S::Set(u, c) = st { if *u == t { if let E::Call(c) = &**c { if results(c).is_some_and(|f| sizes(&f) == sizes(&fs)) { sets.push((i, k)); } } } } } }
+            for (i, b) in p.b.iter().enumerate().filter(|b| live[b.0]) { for (k, (_, st)) in b.s.iter().enumerate() { if let S::Set(u, c) = st { if *u == t && calls(c).is_some_and(|c| c.iter().all(|c| results(c).is_some_and(|f| sizes(&f) == sizes(&fs)))) { sets.push((i, k)); } } } }
             if d.get(id) != Some(&(sets.len() as u32)) { continue; }
             let parts: Vec<(u32, u32, X)> = fs.iter().map(|f| { let w = s.words(f.ty); (f.bit / 16, w, cx.new_tmp(w, f.ty)) }).collect();
             let id = *id;

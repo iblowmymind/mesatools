@@ -1,6 +1,8 @@
 //! `p^ ← [a, b, c]`: the compiler keeps the pointer on the stack and stores
 //! the fields one by one.  Such a run of stores is one store of a record.
 
+use std::collections::HashMap;
+
 use super::ir::*;
 use super::lift::Proc;
 use super::place::{Cx, SYS_NEW};
@@ -21,10 +23,17 @@ pub struct Row {
 pub fn run(cx: &Cx, p: &mut Proc) {
     let Some(s) = cx.sym else { return };
     if cx.rows.borrow().is_empty() { return; }
+    // how often each temporary is read
+    let mut reads: HashMap<u32, usize> = HashMap::new();
+    for b in &p.b {
+        let mut see = |e: &X| { e.any(&mut |e| { if let E::Tmp { id, .. } = e { *reads.entry(*id).or_default() += 1; } false }); };
+        for (_, s) in &b.s { match s { S::Set(d, v) if matches!(&**d, E::Tmp { .. }) => see(v), s => s.exprs().iter().for_each(|e| see(e)) } }
+        b.t.exprs().iter().for_each(|e| see(e));
+    }
     for b in p.b.iter_mut() {
         let mut i = 0;
         while i < b.s.len() {
-            if let Some((k, sets, p, copies)) = row(cx, &b.s[i..]) {
+            if let Some((k, sets, p, copies)) = row(cx, &b.s[i..], &reads) {
                 // where the pointer just came from says more of its type
                 let e = match i.checked_sub(1).map(|j| &b.s[j].1) { Some(S::Set(t, e)) if *t == p && !e.acts() && matches!(&**t, E::Tmp { .. }) => Some(e.clone()), _ => None };
                 if let Some(st) = e.and_then(|e| whole(cx, s, &e, &sets)).or_else(|| whole(cx, s, &p, &sets)) {
@@ -68,16 +77,26 @@ pub fn joins(cx: &Cx, p: &mut Proc) {
 /// How many statements are a run of stores through one pointer, what they
 /// store, the pointer, and copies of it made on the way.
 #[allow(clippy::type_complexity)]
-fn row(cx: &Cx, s: &[(usize, S)]) -> Option<(usize, Vec<(u32, u32, X)>, X, Vec<(usize, S)>)> {
+fn row(cx: &Cx, s: &[(usize, S)], reads: &HashMap<u32, usize>) -> Option<(usize, Vec<(u32, u32, X)>, X, Vec<(usize, S)>)> {
     let rows = cx.rows.borrow();
     let mut out: Vec<(u32, u32, X)> = vec![];
     let mut of: Option<X> = None;
     let mut copies: Vec<(usize, S)> = vec![];
+    // what is read from memory for one of the fields
+    let mut read: Vec<(X, X)> = vec![];
     let mut k = 0;
     while k < s.len() {
         // values worked out on the way
         if let (S::Set(d, v), true) = (&s[k].1, !out.is_empty()) {
             if matches!(&**d, E::Tmp { .. }) && Some(v) != of.as_ref() && !v.any(&mut |e| matches!(e, E::Mem { .. } | E::Loc { lvl: 0, v: 0, .. })) { copies.push(s[k].clone()); k += 1; continue; }
+            if let E::Tmp { id, .. } = &**d {
+                let field = |s: &(usize, S)| rows.get(&s.0).is_some_and(|r| Some(&r.p) == of.as_ref()) && matches!(&s.1, S::Set(q, v) if !matches!(&**q, E::Tmp { .. }) && v.uses_tmp(*id) > 0);
+                if !v.acts() && reads.get(id) == Some(&1) && s[k + 1..].iter().take_while(|s| matches!(&s.1, S::Set(q, _) if matches!(&**q, E::Tmp { .. })) || rows.get(&s.0).is_some_and(|r| Some(&r.p) == of.as_ref())).any(field) {
+                    read.push((d.clone(), v.clone()));
+                    k += 1;
+                    continue;
+                }
+            }
         }
         // (what the stack holds at the end of a way)
         let Some(r) = rows.get(&s[k].0).filter(|_| !matches!(&s[k].1, S::Set(d, _) if matches!(&**d, E::Tmp { .. }))) else {
@@ -107,6 +126,11 @@ fn row(cx: &Cx, s: &[(usize, S)]) -> Option<(usize, Vec<(u32, u32, X)>, X, Vec<(
         if !r.keep && !matches!(&*r.p, E::LA { lvl: 0, v: 0, .. }) { break; }
     }
     if out.len() < 2 && !rows.get(&s[0].0).is_some_and(|r| r.keep) { return None; }
+    if !read.is_empty() {
+        fn put(e: &X, read: &[(X, X)]) -> X { if let Some(r) = read.iter().find(|r| r.0 == *e) { return put(&r.1, read); } x(e.map(&mut |k| put(k, read))) }
+        if read.iter().any(|(t, _)| !out.iter().any(|o| o.2.any(&mut |e| *e == **t)) && !read.iter().any(|r| r.1.any(&mut |e| *e == **t))) { return None; }
+        for o in out.iter_mut() { o.2 = put(&o.2, &read); }
+    }
     // (copies at the end are no part of it)
     while k > 0 && copies.last().is_some_and(|c| *c == s[k - 1]) { copies.pop(); k -= 1; }
     Some((k, out, of?, copies))
