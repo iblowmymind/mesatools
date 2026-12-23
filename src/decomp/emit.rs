@@ -654,7 +654,8 @@ impl<'c, 'a> M<'c, 'a> {
                     if let Some((_, l)) = items.last_mut() { if let Some((names, rest)) = l.last().and_then(|l| l.split_once(": ")) { let one = format!("{names}, {name}: {rest}"); l.pop(); l.push(one); continue; } }
                 }
                 let i = inits.get(&id).cloned().unwrap_or_default();
-                let (sep, i) = match i.strip_prefix(" ← ") { Some(x) if st.id_immutable(id) => ("=", x.to_string()), Some(x) => ("←", x.to_string()), None => ("", String::new()) };
+                let (sep, i) = match i.strip_prefix(" ← ") { // (without an L it would be a constant, not a variable)
+                    Some(x) if st.id_immutable(id) => ("=", if x.starts_with('"') && x.ends_with('"') { format!("{x}L") } else { x.to_string() }), Some(x) => ("←", x.to_string()), None => ("", String::new()) };
                 vec![if i.is_empty() { format!("  {name}: {public}{};", s.type_text(t)) } else { format!("  {name}: {public}{} {sep} {i};", s.type_text(t)) }]
             };
             items.push((id, lines));
