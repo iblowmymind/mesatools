@@ -63,6 +63,7 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
     super::rows::settle(cx, p);
     super::rows::vars(cx, p);
     while dead(p) | inline(p) {}
+    one_return(p);
     super::rows::news(cx, p);
     Ok(())
 }
@@ -1444,6 +1445,31 @@ fn diamonds(p: &mut Proc, all: bool) -> bool {
         }
     }
     false
+}
+
+/// `RETURN[a = b]`: the two values stand together, and what the compiler has
+/// made one of them and those of other RETURNs goes back to them, where
+/// `IF a = b THEN RETURN[TRUE]; RETURN[FALSE]` would go on to the last.
+fn one_return(p: &mut Proc) {
+    let mut new = vec![];
+    let (pr, live) = (preds(&p.b), reach(&p.b));
+    let value = |k: usize| match &p.b[k] { Block { s, t: T::Ret(v), x, .. } if s.is_empty() && x.is_empty() => match &v[..] { [v] if matches!(&**v, E::K(_)) => Some(v.clone()), _ => None }, _ => None };
+    for i in 0..p.b.len() {
+        let T::If(c, a, b) = &p.b[i].t else { continue };
+        if !live[i] || a == b || p.b[*a].pc == p.b[*b].pc { continue; }
+        let (Some(va), Some(vb)) = (value(*a), value(*b)) else { continue };
+        let turn = p.b[*b].pc < p.b[*a].pc;
+        let (c, q, r, vq, vr) = if turn { (not(c), *b, *a, vb, va) } else { (c.clone(), *a, *b, va, vb) };
+        let (pq, pe) = (p.b[q].pc, p.b[r].pc);
+        if p.b[i].pc >= pq || (0..p.b.len()).any(|k| live[k] && pq < p.b[k].pc && p.b[k].pc < pe) { continue; }
+        let back = pr[q].iter().chain(&pr[r]).any(|&k| p.b[k].pc > pe);
+        let both = pr[q].len() > 1 && pr[r].len() > 1 && pr[q].iter().all(|k| pr[r].contains(k));
+        if !back && !both { continue; }
+        let v = cond(&c, vq.clone(), vr.clone());
+        if matches!((&*vq, &*vr), (E::K(0 | 1), E::K(0 | 1))) && matches!(&*v, E::Cond { .. }) { continue; }
+        new.push((i, v));
+    }
+    for (i, v) in new { p.b[i].t = T::Ret(vec![v]); }
 }
 
 /// Undo cross jumping: a statement that several ways share, using a value
