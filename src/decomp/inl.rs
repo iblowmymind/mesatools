@@ -282,6 +282,9 @@ fn sure(cx: &Cx, i: &Inline, m: &[Option<X>]) -> bool {
     if i.weight > 2 { return true; }
     let Some(s) = cx.sym else { return false };
     if i.ret.iter().any(|r| r.any(&mut |e| matches!(e, E::Inst { .. } | E::Call(_) | E::Link(_)))) { return true; }
+    // bits are only taken from words by these (what isn't just a variable
+    // would have been stored first)
+    if i.ret.iter().any(|r| matches!(&**r, E::Bin { op: Op::And | Op::Or | Op::Xor | Op::Shift, .. })) && m.iter().flatten().all(|a| matches!(&**a, E::Loc { .. } | E::Glo { .. } | E::Tmp { .. })) { return true; }
     let far = i.ret.iter().any(|r| r.any(&mut |e| matches!(e, E::Mem { .. })));
     i.params.iter().zip(m).all(|(p, a)| {
         let Some(a) = a else { return false };
