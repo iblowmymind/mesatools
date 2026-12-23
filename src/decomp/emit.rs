@@ -38,6 +38,8 @@ struct M<'c, 'a> {
     /// Internal procedures that others than ENTRY and INTERNAL ones call: from
     /// INLINE entry procedures.
     outside: BTreeSet<u32>,
+    /// What each INTERNAL procedure calls.
+    inside: BTreeMap<u32, BTreeSet<u32>>,
     texts: BTreeMap<u32, String>,
     /// The catch phrases of the procedure at hand.
     caught: RefCell<BTreeMap<u32, Proc>>,
@@ -54,7 +56,7 @@ pub fn module(u: &Unit) -> Output {
     let cx = Cx::new(u, u.syms.as_ref().map(|_| &s));
     let (catch_pcs, enables) = catch_table(u);
     let r = Ren::new(&cx, &s);
-    let mut m = M { gstrings: Default::default(), u, s: &s, cx: &cx, r, catch_pcs, enables, failed: vec![], procs: 0, outside: Default::default(), texts: BTreeMap::new(), caught: Default::default(), descs: Default::default(), locks: None };
+    let mut m = M { gstrings: Default::default(), u, s: &s, cx: &cx, r, catch_pcs, enables, failed: vec![], procs: 0, outside: Default::default(), inside: Default::default(), texts: BTreeMap::new(), caught: Default::default(), descs: Default::default(), locks: None };
     if u.syms.is_none() { m.bare() } else { m.module() }
 }
 
@@ -406,15 +408,18 @@ impl<'c, 'a> M<'c, 'a> {
         self.caught.borrow_mut().clear();
         let (t, p) = self.body(Kind::Proc(e), start, b, 0, &[])?;
         self.cx.variants.borrow_mut().clear();
+        // the ENTRY or INTERNAL procedure this is or is in
         let mut top = b;
-        while top != lift::NO_BODY && lift::outer(self.s, top) != crate::mesac::symtab::BT_NULL && self.s.st.bb_nesting(top) != crate::mesac::symtab::body::OUTER { top = lift::outer(self.s, top); }
-        if top != lift::NO_BODY && !self.s.st.bb_entry(top) && !self.s.st.bb_internal(top) {
+        let monitored = |b: u32| self.s.st.bb_entry(b) || self.s.st.bb_internal(b);
+        while top != lift::NO_BODY && !monitored(top) && lift::outer(self.s, top) != crate::mesac::symtab::BT_NULL && self.s.st.bb_nesting(top) != crate::mesac::symtab::body::OUTER { top = lift::outer(self.s, top); }
+        if top != lift::NO_BODY && !self.s.st.bb_entry(top) {
+            let internal = self.s.st.bb_internal(top);
             let mut to = BTreeSet::new();
             let free = tree::unlocked(&t);
             // which calls are under a lock isn't known where one is left
             let left = tree::has_lock(&free);
             tree::each(&free, &mut |x| x.count(&mut |x| if let E::Call(c) = x { if let Callee::Entry(k) = c.to { to.insert(k); } }));
-            if !left { self.outside.extend(to); }
+            if internal { self.inside.entry(self.s.st.bb_entry_index(top)).or_default().extend(to); } else if !left { self.outside.extend(to); }
         }
         self.flat(e, &p);
         self.r.trouble.borrow_mut().clear();
@@ -628,6 +633,9 @@ impl<'c, 'a> M<'c, 'a> {
         for (_, l) in items { let p = l.len() > 1; if p && !was_proc && !out.last().is_some_and(|l| l.is_empty()) { out.push(String::new()); } was_proc = p; out.extend(l); }
         if !main.is_empty() { if !out.last().is_some_and(|l| l.is_empty()) { out.push(String::new()); } out.extend(main); }
         out.push("  END.".into());
+        // (so are the ones those call)
+        let mut todo: Vec<u32> = self.outside.iter().copied().collect();
+        while let Some(e) = todo.pop() { for &k in self.inside.get(&e).into_iter().flatten() { if self.outside.insert(k) { todo.push(k); } } }
         for &e in &self.outside {
             let Some(&id) = self.cx.procs.get(&e) else { continue };
             let head = format!("  {}: ", self.r.names.borrow().get(&id).cloned().unwrap_or_else(|| s.id(id)));
@@ -901,7 +909,11 @@ fn only_loop(t: &[A], id: SEIndex) -> bool {
     // (nothing may assign to it, as FREE does)
     let mut freed = false;
     tree::each(t, &mut |e| freed |= e.any(&mut |e| matches!(e, E::Call(c) if c.to == Callee::Sys(super::place::SYS_FREE) && matches!(&*c.args[1], E::Loc { v, .. } if *v == id))));
-    n > 0 && n == uses_var(t, id) && !freed
+    fn set(t: &[A], id: SEIndex) -> bool {
+        let is = |d: &X| matches!(&**d, E::Loc { v, .. } if *v == id);
+        t.iter().any(|a| tree::has(a, &|a| match a { A::S(_, S::Set(d, _)) => is(d), A::S(_, S::Extract(ds, _)) => ds.iter().any(|d| d.0.as_ref().is_some_and(is)), _ => false }))
+    }
+    n > 0 && n == uses_var(t, id) && !freed && !set(t, id)
 }
 
 /// Names for temporaries, clear of the names in the module; parameters first.

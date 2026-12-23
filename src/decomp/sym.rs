@@ -565,11 +565,18 @@ impl<'a> Sym<'a> {
     }
     fn field_list(&self, ctx: CTXIndex, md: bool, d: u32) -> Vec<String> {
         let mut v = Vec::new();
+        let mut end = 0;
         for s in self.ids(ctx) {
             let n = self.id(s);
             let ty = self.st.id_type(s);
             let a = BitAddress::from_unspec(self.st.id_value(s));
             let bits = self.st.id_info(s);
+            // fields that nothing used were left out of the symbols
+            if md && !n.is_empty() {
+                let at = a.wd * 16 + a.bd;
+                if end < at && v.is_empty() && at < 16 { v.push(format!("unused{}: {}", self.position(end, at - end), if at == 16 { "UNSPECIFIED".to_string() } else { format!("[0..{}]", (1u32 << at) - 1) })); }
+                end = at + bits;
+            }
             let text = if self.tag(ty) == tc::UNION { self.union_text(self.under(ty), d + 1, md) }
                 else if md && self.tag(ty) == tc::SEQUENCE { self.seq_text(self.under(ty), d + 1) }
                 else { self.type_n(ty, d + 1) };

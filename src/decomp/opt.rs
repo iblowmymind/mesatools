@@ -469,7 +469,11 @@ fn is_inst(e: &X, c: &[u8]) -> bool { matches!(&**e, E::Inst { code, .. } if cod
 /// ENTRY's lock, WAIT's retry loop.
 fn locks(cx: &Cx, p: &mut Proc) {
     // in another procedure the lock is an INLINE ENTRY procedure's
-    let entry = matches!(p.kind, Kind::Catch(_)) || cx.sym.is_none_or(|s| p.body == super::lift::NO_BODY || s.st.bb_entry(p.body));
+    let entry = cx.sym.is_none_or(|s| {
+        let mut b = p.body;
+        if matches!(p.kind, Kind::Catch(_)) { while b != super::lift::NO_BODY && s.st.bb_nesting(b) == crate::mesac::symtab::body::CATCH { b = super::lift::outer(s, b); } }
+        b == super::lift::NO_BODY || b == crate::mesac::symtab::BT_NULL || s.st.bb_entry(b)
+    });
     let n = p.b.len();
     for i in 0..n {
         let T::If(c, a, b) = p.b[i].t.clone() else { continue };
@@ -494,7 +498,7 @@ fn locks(cx: &Cx, p: &mut Proc) {
             p.b[i].t = T::Jump(next);
         }
     }
-    if p.entry_lock.is_some() || matches!(p.kind, Kind::Catch(_)) {
+    if p.entry_lock.is_some() || entry && matches!(p.kind, Kind::Catch(_)) {
         for b in p.b.iter_mut() { b.s.retain(|s| !matches!(&s.1, S::Unlock(_))); }
     }
 }

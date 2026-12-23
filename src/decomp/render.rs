@@ -279,7 +279,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 v(format!("{f}[{}, {}]", self.as_int(a, false, ANY).s, self.as_int(b, false, ANY).s), PRIM, self.long_card())
             }
             E::LDiv { rem, a, b } => {
-                let f = if *rem { self.op("LongMod", "LONG CARDINAL, CARDINAL", "CARDINAL", &[&[0o370, 0o37], &[0o242], &[0o246], &[0o244]]) } else { self.inline("LongDiv", "num: LONG CARDINAL, den: CARDINAL", "CARDINAL", &[&[0o370, 0o37]]) };
+                let f = if *rem { self.op("LongMod", "LONG CARDINAL, CARDINAL", "CARDINAL", &[&[0o370, 0o35], &[0o242], &[0o246], &[0o244]]) } else { self.inline("LongDiv", "num: LONG CARDINAL, den: CARDINAL", "CARDINAL", &[&[0o370, 0o35]]) };
                 v(format!("{f}[{}, {}]", self.loose(a, 2), self.as_int(b, false, ANY).s), PRIM, T_CARD)
             }
             E::Cat(parts) => self.cat(e, parts, want),
@@ -468,7 +468,12 @@ impl<'c, 'a> Ren<'c, 'a> {
                     if x.addr.is_some() { return self.short_address(e, x); }
                 }
                 let (pa, pb) = (s.referent(ta).is_some() || matches!(&**a, E::Lp(_)), s.referent(tb).is_some() || matches!(&**b, E::Lp(_)));
-                if pa && pb && op == Op::Sub { return v(format!("{} - {}", self.at(a, 0, ADD), self.at(b, if ta != 0 { ta } else { 0 }, ADD + 1)), ADD, if w == 1 { T_INT } else { 0 }); }
+                if pa && pb && op == Op::Sub {
+                    let (x, y) = (self.at(a, 0, ADD), self.at(b, if ta != 0 { ta } else { 0 }, ADD + 1));
+                    // (pointers to different things only as numbers)
+                    if w == 2 && y.starts_with("LOOPHOLE[") && ta != tb { let n = |e: &X| format!("LOOPHOLE[{}, LONG CARDINAL]", self.expr(e, 0)); return v(format!("{} - {}", n(a), n(b)), ADD, 0); }
+                    return v(format!("{x} - {y}"), ADD, if w == 1 { T_INT } else { 0 });
+                }
                 if pa || pb && op == Op::Add {
                     let (p, k) = if pa { (a, b) } else { (b, a) };
                     let kt = if w == 1 { self.as_int(k, false, ADD + 1).s } else { self.long(k, ADD + 1) };
@@ -516,7 +521,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             let signed = num == Num::Signed;
             let (x, y) = (self.long(a, prec), self.long(b, prec + 1));
             let t = [ta, tb].into_iter().find(|&t| t != 0 && s.is_num(t) && s.words(t) == 2).unwrap_or(0);
-            let short = |e: &X| matches!(&**e, E::Lint(_)) || is_uint(e).is_some() || matches!(&**e, E::KK(k) if *k < 0x10000);
+            let short = |e: &X| e.words() == 1 || matches!(&**e, E::Lint(_)) || is_uint(e).is_some() || matches!(&**e, E::KK(k) if *k < 0x10000);
             // two short operands make a short sum
             let x = if short(a) && short(b) && !x.starts_with("LONG[") { format!("LONG[{x}]") } else { x };
             let mut r = v(format!("{x} {sign} {y}"), prec, t);
@@ -559,7 +564,7 @@ impl<'c, 'a> Ren<'c, 'a> {
         } else if *w == 2 && matches!(&**e, E::Tmp { .. }) && self.val(e, 0).ty == 0 { format!("LOOPHOLE[{}, LONG CARDINAL]", self.expr(e, 0)) } else if *w == 1 { self.as_int(e, *num == Num::Signed, 1).s } else {
             // (the first operand says how long they are)
             let y = self.long(e, 1);
-            if (matches!(&**e, E::Lint(_)) || is_uint(e).is_some() || matches!(&**e, E::KK(k) if *k < 0x10000)) && !y.starts_with("LONG[") { format!("LONG[{y}]") } else { y }
+            if (e.words() == 1 || matches!(&**e, E::Lint(_)) || is_uint(e).is_some() || matches!(&**e, E::KK(k) if *k < 0x10000)) && !y.starts_with("LONG[") { format!("LONG[{y}]") } else { y }
         };
         let ty = if *num == Num::Real { T_REAL } else if *w == 1 { if *num == Num::Signed { T_INT } else { T_CARD } } else { 0 };
         let _ = want;
@@ -2044,7 +2049,9 @@ impl<'c, 'a> Ren<'c, 'a> {
         let pad = "  ".repeat(ind);
         let mut v = vec![];
         let mut k = 0;
-        let name = loop { let n = if k == 0 { "v".to_string() } else { format!("v{k}") }; if !self.cx.variants.borrow().iter().any(|x| x.1 == n) { break n; } k += 1; };
+        // (a variable of that name that an arm uses would be hidden)
+        let hides = |n: &str| arms.iter().any(|(_, b)| { let mut u = false; super::tree::each(b, &mut |e| u |= e.any(&mut |e| matches!(e, E::Loc { v, .. } | E::LA { v, .. } if *v != 0 && self.id(*v) == n))); u });
+        let name = loop { let n = if k == 0 { "v".to_string() } else { format!("v{k}") }; if !self.cx.variants.borrow().iter().any(|x| x.1 == n) && !hides(&n) { break n; } k += 1; };
         let plain = self.trouble.borrow().len();
         let _ = plain;
         let mut used = false;
@@ -2088,6 +2095,8 @@ impl<'c, 'a> Ren<'c, 'a> {
                     let (t, r) = self.widths(st);
                     return vec![format!("LOOPHOLE[{}, {}POINTER TO {t}]^ ← {r}", self.expr(&to, 0), if p.words() == 2 { "LONG " } else { "" })];
                 }
+                // (nothing of the value is given)
+                if matches!(&**x, E::Row { st, .. } if st.is_empty()) { return vec![]; }
                 let (mut t, mut ty) = self.dest(d);
                 for f in ["BASE", "LENGTH"] { if let Some(q) = t.strip_prefix(f).and_then(|q| q.strip_prefix('[')).and_then(|q| q.strip_suffix(']')) { if q.chars().all(|c| c.is_alphanumeric() || c == '.') { t = format!("{q}.{f}"); } } }
                 let n = d.words();

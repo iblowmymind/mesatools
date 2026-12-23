@@ -1417,7 +1417,7 @@ pub fn enclose(v: &mut Vec<A>, inside: &dyn Fn(&A) -> bool, deep: &dyn Fn(&A) ->
     v.insert(lo, wrap(part));
     true
 }
-fn has(a: &A, f: &dyn Fn(&A) -> bool) -> bool {
+pub fn has(a: &A, f: &dyn Fn(&A) -> bool) -> bool {
     f(a) || match a {
         A::If(_, p, q) | A::Block(_, p, q) => p.iter().chain(q).any(|k| has(k, f)),
         A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) => b.iter().any(|k| has(k, f)),
