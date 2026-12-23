@@ -203,12 +203,18 @@ pub fn settle(cx: &Cx, p: &mut Proc) {
 }
 
 /// `v ← [a, b, c]`, with the parts stored one after the other in a variable:
-/// where one of them has no name of its own, or is of a variant.
+/// where one of them has no name of its own, or is of a variant.  So is a
+/// global one's first value.
 pub fn vars(cx: &Cx, p: &mut Proc) {
     let Some(s) = cx.sym else { return };
+    let main = matches!(p.kind, super::lift::Kind::Proc(0));
     // the variable of a store, and the bits of it
     let part = |d: &X| -> Option<(u32, u32, u32)> {
         let word = |e: &X| -> Option<(u32, u32, u32)> {
+            if let E::Glo { wd, n } = &**e {
+                let g = cx.globals.iter().find(|g| main && g.bit <= wd * 16 && (wd + n) * 16 <= g.bit + g.bits)?;
+                return Some((g.sei, wd * 16 - g.bit, n * 16));
+            }
             let (v, wd, n) = match &**e { E::Loc { lvl: 0, wd, n, v } => (*v, *wd, *n), E::Mem { p, off, n } => if let E::LA { lvl: 0, wd, v } = &**p { (*v, wd + *off as u32, *n) } else { return None }, _ => return None };
             if v == 0 { return None; }
             let at = crate::mesac::symops::BitAddress::from_unspec(s.st.id_value(v));
@@ -228,22 +234,26 @@ pub fn vars(cx: &Cx, p: &mut Proc) {
             if !matches!(s.tag(ty), tc::RECORD | tc::ARRAY) || n < 2 || n > 64 { continue; }
             let mut st: Vec<(u32, u32, X)> = vec![];
             let mut odd = false;
+            let own = |wd: u32| matches!(&**d, E::Glo { .. }) && cx.globals.iter().any(|g| g.sei == id && g.bit <= wd * 16 && wd * 16 < g.bit + g.bits);
             for (_, q) in &b.s[i..] {
                 let S::Set(d, v) = q else { break };
                 let Some((k, at, bits)) = part(d) else { break };
                 if k != id || at + bits > n * 16 || st.iter().any(|x| x.0 < at + bits && at < x.0 + x.1) { break; }
-                if v.any(&mut |e| matches!(e, E::Loc { v, .. } | E::LA { v, .. } if *v == id)) || matches!(&**v, E::Row { .. } | E::Set(..)) { break; }
+                if v.any(&mut |e| matches!(e, E::Loc { v, .. } | E::LA { v, .. } if *v == id) || matches!(e, E::Glo { wd, .. } | E::GA { wd, .. } if own(*wd))) || matches!(&**v, E::Row { .. } | E::Set(..)) { break; }
                 odd |= cx.place(d, 0).is_none_or(|p| p.sel.iter().any(|x| matches!(x, super::place::Sel::Variant(_))));
                 st.push((at, bits, v.clone()));
             }
-            if st.len() < 2 || !odd { continue; }
+            // (all of it, in the order of the fields)
+            let global = matches!(&**d, E::Glo { .. }).then(|| st.windows(2).all(|q| q[0].0 + q[0].1 == q[1].0) && st.first().is_some_and(|q| q.0 == 0) && st.last().is_some_and(|q| q.0 + q.1 == n * 16));
+            if st.len() < 2 || !global.unwrap_or(odd) { continue; }
             let (k, pc) = (st.len(), b.s[i + st.len() - 1].0);
             st.sort_by_key(|x| x.0);
             let r = Ren::new(cx, s);
             let Some(st) = r.split_constants(ty, st) else { continue };
             if r.fields_value(ty, &st, 0).is_none() { continue; }
             let at = crate::mesac::symops::BitAddress::from_unspec(s.st.id_value(id)).wd;
-            b.s.splice(i..i + k, [(pc, S::Set(x(E::Loc { lvl: 0, wd: at, n, v: id }), x(E::Row { t: ty, st, n })))]);
+            let d = if global.is_some() { E::Glo { wd: at, n } } else { E::Loc { lvl: 0, wd: at, n, v: id } };
+            b.s.splice(i..i + k, [(pc, S::Set(x(d), x(E::Row { t: ty, st, n })))]);
         }
     }
 }
