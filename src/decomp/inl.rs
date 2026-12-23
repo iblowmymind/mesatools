@@ -29,7 +29,11 @@ pub struct Inline {
     /// Its statements and results, with a temporary `HOLE + n` for parameter n.
     pub s: Vec<S>,
     pub ret: Vec<X>,
+    /// The condition for its statements, and whether they are for when it's true.
+    pub only: Option<(X, bool)>,
     pub weight: i32,
+    /// How many of the other interfaces its own knows.
+    over: usize,
     /// Not PUBLIC: the module that uses it SHARES the interface.
     pub private: bool,
 }
@@ -38,42 +42,46 @@ pub struct Inline {
 pub const HOLE: u32 = 1 << 30;
 
 /// One procedure to try, before it is compiled.
-struct Try { module: String, real: String, name: String, private: bool, params: Vec<Item>, results: Vec<Item>, used: BTreeSet<String>, shares: BTreeSet<String> }
+struct Try { over: usize, module: String, real: String, name: String, private: bool, params: Vec<Item>, results: Vec<Item>, used: BTreeSet<String>, shares: BTreeSet<String> }
 
 /// The INLINE procedures of other modules that this one used, as patterns.
 pub fn find(u: &Unit, s: &Sym) -> Vec<Inline> {
     if s.search.is_empty() { return vec![]; }
     let mut tries = vec![];
     let names = s.names();
-    for (module, real, o) in s.interfaces() {
-        if !s.imported(&module) { continue; }
-        let mut t = Sym::new(&o);
-        t.set_home(&real);
+    let all = s.interfaces();
+    for (module, real, o) in &all {
+        if !s.imported(module) { continue; }
+        let mut t = Sym::new(o);
+        t.set_home(real);
+        let over = all.iter().filter(|a| a.1 != *real && t.includes(&a.1)).count();
         for i in t.ids(t.outer_ctx()) {
             let n = t.id(i);
             let ty = t.st.id_type(i);
             if !t.st.id_constant(i) || t.is_type_id(i) || t.mode(ty) != xm::PROC || !names.contains(&n) { continue; }
             let (Some(a), Some(r)) = (t.args(ty, false), t.args(ty, true)) else { continue };
+            if r.len() > 1 { continue; }
             t.used.borrow_mut().clear();
             t.shares.borrow_mut().clear();
-            let mut item = |f: &Field| Item { name: f.name.clone(), default: t.default_text(f.sei), ty: here(s, &t, &real, f.ty), words: t.words(f.ty), num: t.is_num(f.ty), text: t.type_text(f.ty) };
+            let mut item = |f: &Field| Item { name: f.name.clone(), default: t.default_text(f.sei), ty: here(s, &t, real, f.ty), words: t.words(f.ty), num: t.is_num(f.ty), text: t.type_text(f.ty) };
             let (params, results): (Vec<Item>, Vec<Item>) = (a.iter().map(&mut item).collect(), r.iter().map(&mut item).collect());
             if !t.st.id_public(i) { t.shares.borrow_mut().insert(real.clone()); }
-            tries.push(Try { module: module.clone(), real: real.clone(), name: n, private: !t.st.id_public(i), params, results, used: t.used.borrow().clone(), shares: t.shares.borrow().clone() });
+            tries.push(Try { over, module: module.clone(), real: real.clone(), name: n, private: !t.st.id_public(i), params, results, used: t.used.borrow().clone(), shares: t.shares.borrow().clone() });
         }
     }
     let mut out = vec![];
     for (t, body) in compiled(u, tries, s) {
-        let Some((st, ret)) = body else { continue };
+        let Some((st, ret, only)) = body else { continue };
         let (mut weight, mut holes) = (0, BTreeSet::new());
-        for e in st.iter().flat_map(|s| s.exprs()).chain(ret.iter()) { e.count(&mut |e| { match e { E::Tmp { id, .. } if *id >= HOLE => { holes.insert(*id - HOLE); } E::Tmp { .. } => weight -= 1000, E::K(_) | E::KK(_) | E::Cat(_) | E::Sub { .. } | E::Lp(_) | E::Lint(_) => {} _ => weight += 1 } }); }
+        for e in st.iter().flat_map(|s| s.exprs()).chain(ret.iter()).chain(only.iter().map(|o| &o.0)) { e.count(&mut |e| { match e { E::Tmp { id, .. } if *id >= HOLE => { holes.insert(*id - HOLE); } E::Tmp { .. } => weight -= 1000, E::K(_) | E::KK(_) | E::Cat(_) | E::Sub { .. } | E::Lp(_) | E::Lint(_) => {} _ => weight += 1 } }); }
         // one that does nothing, or not with all it is given, can't be told
         if weight <= 0 || holes.len() != t.params.len() || t.results.len() > 1 { continue; }
         // calls of one procedure with the same arguments are that procedure's
-        if let ([S::Do(e)], []) | ([], [e]) = (&st[..], &ret[..]) { if weight == 1 && matches!(&**e, E::Call(c) if c.args.iter().all(|a| matches!(&**a, E::Tmp { .. }))) { continue; } }
-        out.push(Inline { module: t.module, name: t.name, params: t.params, results: t.results, s: st, ret, weight, private: t.private });
+        if let ([S::Do(e)], []) | ([], [e]) = (&st[..], &ret[..]) { if weight == 1 && only.is_none() && matches!(&**e, E::Call(c) if c.args.iter().all(|a| matches!(&**a, E::Tmp { .. }))) { continue; } }
+        out.push(Inline { module: t.module, name: t.name, params: t.params, results: t.results, s: st, ret, only, weight, over: t.over, private: t.private });
     }
-    out.sort_by_key(|i| std::cmp::Reverse(i.weight));
+    // of two that do the same, that of the interface which has it from the other
+    out.sort_by_key(|i| (std::cmp::Reverse(i.weight), std::cmp::Reverse(i.over)));
     out
 }
 
@@ -89,7 +97,7 @@ fn here(s: &Sym, t: &Sym, real: &str, ty: Ty) -> Ty {
     [T_BOOL, T_CHAR, T_INT, T_CARD, T_UNSPEC, T_REAL, T_STRING].into_iter().find(|&k| u != 0 && t.under(k) == u).unwrap_or(0)
 }
 
-type Body = Option<(Vec<S>, Vec<X>)>;
+type Body = Option<(Vec<S>, Vec<X>, Option<(X, bool)>)>;
 
 /// Compile the procedures' calls, and lift them.
 fn compiled(u: &Unit, mut v: Vec<Try>, s: &Sym) -> Vec<(Try, Body)> {
@@ -141,13 +149,19 @@ fn lifted(obj: &[u8], n: usize, s: &Sym) -> Vec<Body> {
         let mut p = Lifter::lift(&cx, Kind::Proc(e), *u.entries.get(e as usize)?, body, &[]).ok()?;
         super::opt::run(&cx, &mut p).ok()?;
         super::opt::reduce(&mut p);
-        let [b] = &p.b[..] else { return None };
-        let T::Ret(ret) = &b.t else { return None };
+        // (blocks that nothing goes to are still there)
+        let (b, ret, only) = match &p.b.first()?.t {
+            T::Ret(r) => (&p.b[0], &r[..], None),
+            // a condition for all it does
+            T::If(c, y, n) if p.b[0].s.is_empty() && p.b[*y].t == T::Jump(*n) && p.b[*n].s.is_empty() && p.b[*n].t == T::Ret(vec![]) => (&p.b[*y], &[][..], Some((c, true))),
+            T::If(c, n, y) if p.b[0].s.is_empty() && p.b[*y].t == T::Jump(*n) && p.b[*n].s.is_empty() && p.b[*n].t == T::Ret(vec![]) => (&p.b[*y], &[][..], Some((c, false))),
+            _ => return None,
+        };
         let params = y.args(st.id_type(id), false)?;
         let at: Vec<u32> = params.iter().map(|f| y.word_of(f.sei)).collect();
         let ok = std::cell::Cell::new(true);
         let pat = |e: &X| pattern(e, &params, &at, &links, &ok);
-        let r = (b.s.iter().map(|s| s.1.map(&mut |e| pat(e))).collect(), ret.iter().map(pat).collect());
+        let r = (b.s.iter().map(|s| s.1.map(&mut |e| pat(e))).collect(), ret.iter().map(pat).collect(), only.map(|(c, y)| (pat(c), y)));
         ok.get().then_some(r)
     }).collect()
 }
@@ -185,9 +199,27 @@ fn pattern(e: &X, params: &[Field], at: &[u32], links: &HashMap<u32, u32>, ok: &
 /// Write the calls of `cx.inlines` where their code is.
 pub fn calls(cx: &Cx, p: &mut super::lift::Proc) {
     if cx.inlines.is_empty() { return; }
+    // those with a condition around them
+    let pr = super::opt::preds(&p.b);
+    for q in 0..p.b.len() {
+        let T::If(c, y, n) = p.b[q].t.clone() else { continue };
+        for (k, i) in cx.inlines.iter().enumerate() {
+            let Some((only, when)) = &i.only else { continue };
+            let (y, n) = if *when { (y, n) } else { (n, y) };
+            if p.b[y].t != T::Jump(n) || pr[y].len() != 1 || p.b[y].s.len() != i.s.len() { continue; }
+            let mut m = vec![None; i.params.len()];
+            if !unify(only, &c, &mut m) || !i.s.iter().zip(&p.b[y].s).all(|(a, b)| statement(a, &b.1, &mut m)) { continue; }
+            let pc = pc_of(&p.b[y].s.iter().flat_map(|s| s.1.exprs()).collect::<Vec<_>>());
+            let end = p.b[y].s.last().map_or(p.b[q].pc, |s| s.0);
+            let Some(e) = call(k as u32, m, 0, pc) else { continue };
+            p.b[q].s.push((end, S::Do(e)));
+            p.b[q].t = T::Jump(n);
+            break;
+        }
+    }
     for b in p.b.iter_mut() {
         // those that are statements
-        for (k, i) in cx.inlines.iter().enumerate().filter(|i| !i.1.s.is_empty()) {
+        for (k, i) in cx.inlines.iter().enumerate().filter(|i| !i.1.s.is_empty() && i.1.only.is_none()) {
             let mut at = 0;
             while at + i.s.len() <= b.s.len() {
                 let mut m = vec![None; i.params.len()];

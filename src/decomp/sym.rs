@@ -652,6 +652,7 @@ impl<'a> Sym<'a> {
     pub fn interfaces(&self) -> Vec<(String, String, std::rc::Rc<SymTab>)> {
         self.alias.iter().filter_map(|(&m, n)| Some((n.clone(), self.st.ht_name(self.st.md_module_id(m)), self.other(m)?))).collect()
     }
+    pub fn includes(&self, n: &str) -> bool { self.alias.keys().any(|&m| self.st.ht_name(self.st.md_module_id(m)) == n) }
     pub fn imported(&self, n: &str) -> bool { self.import_names.values().any(|i| i == n || *i == self.before(n)) }
     pub fn set_home(&mut self, n: &str) { self.home = Some(n.into()); }
     /// The real name of the module an included context is from.
