@@ -250,7 +250,7 @@ fn fills(p: &mut Proc) {
 
 /// Types for temporaries that several ways set: what is stored in them, or
 /// what is wanted where they are used.
-fn types(cx: &Cx, p: &Proc) {
+pub fn types(cx: &Cx, p: &Proc) {
     let Some(s) = cx.sym else { return };
     let mut from: BTreeMap<u32, Vec<Ty>> = BTreeMap::new();
     let mut want: BTreeMap<u32, Vec<Ty>> = BTreeMap::new();
@@ -258,6 +258,7 @@ fn types(cx: &Cx, p: &Proc) {
     let results = if let Kind::Proc(e) = p.kind { cx.procs.get(&e).and_then(|&i| s.args(s.st.id_type(i), true)).unwrap_or_default() } else { vec![] };
     fn calls(cx: &Cx, s: &super::sym::Sym, e: &E, f: &mut dyn FnMut(&X, Ty)) {
         e.count(&mut |e| if let E::Call(c) = e {
+            if let Callee::Inline(k) = c.to { for (p, a) in cx.inlines[k as usize].params.iter().zip(&c.args) { f(a, p.ty); } }
             let (t, a) = match &c.to { Callee::Sys(0o41 | 0o43 | 0o45 | 0o52 | 0o56) => (c.args.last().map_or(0, |d| cx.ty(d)), &c.args[..c.args.len().max(1) - 1]), Callee::Sys(_) => (0, &[][..]), to => (cx.callee_type(to), &c.args[..]) };
             if let Some(fs) = s.args(t, false) { for (f1, a) in fs.iter().zip(a) { f(a, f1.ty); } }
         });

@@ -215,6 +215,7 @@ pub fn calls(cx: &Cx, p: &mut super::lift::Proc) {
         for (_, s) in b.s.iter_mut() { *s = s.map(&mut |e| expr(cx, e)); }
         b.t = b.t.map(&mut |e| expr(cx, e));
     }
+    super::opt::types(cx, p);
 }
 
 /// The first place in `e` that `r` is.
