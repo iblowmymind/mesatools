@@ -18,8 +18,10 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
     locks(cx, p);
     reachable(cx, p);
     super::rows::run(cx, p);
+    tails(cx, p);
     webs(cx, p)?;
     params(cx, p);
+    halves(cx, p);
     let mut first = true;
     for _ in 0..200 {
         let mut again = dead(p);
@@ -55,6 +57,68 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
     super::rows::settle(cx, p);
     while dead(p) | inline(p) {}
     Ok(())
+}
+
+/// Two values loaded by one instruction and then only used one by one (two
+/// arguments, say) are each a temporary of its own.
+fn halves(cx: &Cx, p: &mut Proc) {
+    let (_, d) = counts(p);
+    for i in 0..p.b.len() {
+        let mut k = 0;
+        while k < p.b[i].s.len() {
+            k += 1;
+            let (pc, S::Set(t, c)) = p.b[i].s[k - 1].clone() else { continue };
+            let E::Tmp { id, n: 2 } = &*t else { continue };
+            let v = match &*c { E::Cat(v) if v.len() == 2 => v.clone(), E::KK(k) => vec![x(E::K(*k as u16)), x(E::K((*k >> 16) as u16))], _ => continue };
+            if d.get(id) != Some(&1) { continue; }
+            let id = *id;
+            // how often it is used as a whole and by halves
+            let (mut all, mut half) = (0, 0);
+            for b in &p.b { for e in b.s.iter().flat_map(|s| s.1.exprs()).chain(b.t.exprs()) { all += e.uses_tmp(id); e.count(&mut |e| if matches!(e, E::Sub { e, n: 1, .. } if matches!(&**e, E::Tmp { id: i, .. } if *i == id)) { half += 1; }); } }
+            if half == 0 || all != half { continue; }
+            let q: Vec<X> = v.iter().map(|e| if matches!(&**e, E::K(_)) { e.clone() } else { cx.new_tmp(1, 0) }).collect();
+            fn go(e: &X, id: u32, q: &[X]) -> X {
+                if let E::Sub { e, off, n: 1 } = &**e { if matches!(&**e, E::Tmp { id: i, .. } if *i == id) { return q[*off as usize].clone(); } }
+                if e.uses_tmp(id) == 0 { return e.clone(); }
+                x(e.map(&mut |k| go(k, id, q)))
+            }
+            for b in p.b.iter_mut() { for (_, s) in b.s.iter_mut() { if s.uses(id) > 0 { *s = s.map(&mut |e| go(e, id, &q)); } } b.t = b.t.map(&mut |e| go(e, id, &q)); }
+            let sets: Vec<(usize, S)> = q.iter().zip(&v).filter(|(q, _)| matches!(&***q, E::Tmp { .. })).map(|(q, v)| (pc, S::Set(q.clone(), v.clone()))).collect();
+            let m = sets.len();
+            p.b[i].s.splice(k - 1..k, sets);
+            k = k + m - 1;
+        }
+    }
+}
+
+/// The several results of one call or another, taken after both: after each.
+fn tails(cx: &Cx, p: &mut Proc) {
+    if cx.sym.is_none() { return; }
+    for j in 0..p.b.len() {
+        let pr = &preds(&p.b)[j];
+        if pr.len() < 2 || pr.len() > 6 || pr.contains(&j) { continue; }
+        let mut id = None;
+        let ok = pr.iter().all(|&i| {
+            let (T::Jump(_), Some((_, S::Set(d, v)))) = (&p.b[i].t, p.b[i].s.last()) else { return false };
+            // (it goes through a temporary of its own)
+            let v = match (&**v, p.b[i].s.iter().rev().nth(1)) { (E::Tmp { .. }, Some((_, S::Set(q, c)))) if q == v => c, _ => v };
+            let (E::Tmp { id: t, n: 3.. }, E::Call(c)) = (&**d, &**v) else { return false };
+            !matches!(c.to, Callee::Sys(_)) && *id.get_or_insert(*t) == *t
+        });
+        let (true, Some(t)) = (ok, id) else { continue };
+        let b = p.b[j].clone();
+        let uses = |s: &S| s.exprs().iter().any(|e| e.uses_tmp(t) > 0);
+        let ret = matches!(&b.t, T::Ret(v) if v.iter().any(|e| e.uses_tmp(t) > 0));
+        if !ret && b.t.exprs().iter().any(|e| e.uses_tmp(t) > 0) { continue; }
+        let n = if ret { b.s.len() } else { b.s.iter().rposition(|s| uses(&s.1)).map_or(0, |k| k + 1) };
+        if n > 8 || !ret && n == 0 || b.s[..n].iter().any(|s| s.1.exprs().iter().any(|e| e.any(&mut |e| matches!(e, E::Call(_))))) { continue; }
+        let pr = pr.clone();
+        for i in pr {
+            p.b[i].s.extend(b.s[..n].iter().cloned());
+            if ret { p.b[i].t = b.t.clone(); }
+        }
+        p.b[j].s.drain(..n);
+    }
 }
 
 /// A nested procedure's results that a catch phrase resumes with: what the
@@ -473,7 +537,8 @@ fn locks(cx: &Cx, p: &mut Proc) {
         let mut b = p.body;
         if matches!(p.kind, Kind::Catch(_)) { while b != super::lift::NO_BODY && s.st.bb_nesting(b) == crate::mesac::symtab::body::CATCH { b = super::lift::outer(s, b); } }
         b == super::lift::NO_BODY || b == crate::mesac::symtab::BT_NULL || s.st.bb_entry(b)
-    });
+    // (a catch phrase can only give back the lock taken outside it)
+    }) || matches!(p.kind, Kind::Catch(_)) && !p.b.iter().any(|b| b.t.exprs().iter().any(|e| e.any(&mut |e| matches!(e, E::Inst { code, .. } if code[..] == [0o361]))));
     let n = p.b.len();
     for i in 0..n {
         let T::If(c, a, b) = p.b[i].t.clone() else { continue };
