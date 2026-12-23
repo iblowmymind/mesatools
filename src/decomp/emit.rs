@@ -58,7 +58,7 @@ pub fn module(u: &Unit) -> Output {
     let mut s = Sym::new(st);
     s.search = u.search.clone();
     let mut cx = Cx::new(u, u.syms.as_ref().map(|_| &s));
-    if u.syms.is_some() { cx.inlines = super::inl::find(u, &s); }
+    if u.syms.is_some() { (cx.inlines, cx.casts) = super::inl::find(u, &s); }
     let (catch_pcs, enables) = catch_table(u);
     let r = Ren::new(&cx, &s);
     let mut m = M { gstrings: Default::default(), u, s: &s, cx: &cx, r, catch_pcs, enables, failed: vec![], procs: 0, outside: Default::default(), inside: Default::default(), placed: Default::default(), texts: BTreeMap::new(), caught: Default::default(), descs: Default::default(), locks: None };

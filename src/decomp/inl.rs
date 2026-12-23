@@ -38,15 +38,29 @@ pub struct Inline {
     pub private: bool,
 }
 
+/// An INLINE procedure that only gives its argument another type, as
+/// `XString.ReaderFromWriter`: a LOOPHOLE that has a name.
+pub struct Cast { pub name: String, pub module: String, pub private: bool, from: (Ty, String), from_ref: Option<(Ty, String)>, to: (Ty, String), to_ref: Option<(Ty, String)> }
+
+impl Cast {
+    /// Whether it makes a `want` of a value of type `ty`, or of the address
+    /// of an `at`.
+    pub fn fits(&self, s: &Sym, ty: Ty, at: Option<Ty>, want: Ty) -> bool {
+        let is = |t: Ty, k: &(Ty, String)| t != 0 && (k.0 != 0 && s.same(k.0, t) || s.type_text(t) == k.1);
+        let to = |t: Ty, k: &(Ty, String), r: &Option<(Ty, String)>| is(t, k) || matches!((s.referent(t), r), (Some((a, true)), Some(r)) if is(a, r));
+        to(want, &self.to, &self.to_ref) && match at { Some(a) => self.from_ref.as_ref().is_some_and(|r| is(a, r)), None => to(ty, &self.from, &self.from_ref) }
+    }
+}
+
 /// Temporaries that stand for the parameters of a pattern.
 pub const HOLE: u32 = 1 << 30;
 
 /// One procedure to try, before it is compiled.
-struct Try { over: usize, module: String, real: String, name: String, private: bool, params: Vec<Item>, results: Vec<Item>, used: BTreeSet<String>, shares: BTreeSet<String> }
+struct Try { cast: Option<Cast>, over: usize, module: String, real: String, name: String, private: bool, params: Vec<Item>, results: Vec<Item>, used: BTreeSet<String>, shares: BTreeSet<String> }
 
 /// The INLINE procedures of other modules that this one used, as patterns.
-pub fn find(u: &Unit, s: &Sym) -> Vec<Inline> {
-    if s.search.is_empty() { return vec![]; }
+pub fn find(u: &Unit, s: &Sym) -> (Vec<Inline>, Vec<Cast>) {
+    if s.search.is_empty() { return (vec![], vec![]); }
     let mut tries = vec![];
     let all = s.interfaces();
     for (module, real, o) in &all {
@@ -66,14 +80,20 @@ pub fn find(u: &Unit, s: &Sym) -> Vec<Inline> {
             let mut item = |f: &Field| Item { name: f.name.clone(), default: t.default_text(f.sei), ty: here(s, &t, real, f.ty), words: t.words(f.ty), num: t.is_num(f.ty), text: t.type_text(f.ty) };
             let (params, results): (Vec<Item>, Vec<Item>) = (a.iter().map(&mut item).collect(), r.iter().map(&mut item).collect());
             if !t.st.id_public(i) { t.shares.borrow_mut().insert(real.clone()); }
-            tries.push(Try { over, module: module.clone(), real: real.clone(), name: n, private: !t.st.id_public(i), params, results, used: t.used.borrow().clone(), shares: t.shares.borrow().clone() });
+            let cast = if let ([p], [r]) = (&a[..], &r[..]) {
+                let of = |t0: Ty| t.referent(t0).filter(|r| r.1 && r.0 != 0 && !t.is_unspec(r.0)).map(|r| (here(s, &t, real, r.0), t.type_text(r.0)));
+                Some(Cast { name: n.clone(), module: module.clone(), private: !t.st.id_public(i), from: (here(s, &t, real, p.ty), t.type_text(p.ty)), from_ref: of(p.ty), to: (here(s, &t, real, r.ty), t.type_text(r.ty)), to_ref: of(r.ty) })
+            } else { None };
+            tries.push(Try { cast, over, module: module.clone(), real: real.clone(), name: n, private: !t.st.id_public(i), params, results, used: t.used.borrow().clone(), shares: t.shares.borrow().clone() });
         }
     }
     let mut out = vec![];
+    let mut casts = vec![];
     for (t, body) in compiled(u, tries, s) {
         let Some((st, ret, only)) = body else { continue };
         let (mut weight, mut holes) = (0, BTreeSet::new());
         for e in st.iter().flat_map(|s| s.exprs()).chain(ret.iter()).chain(only.iter().map(|o| &o.0)) { e.count(&mut |e| { match e { E::Tmp { id, .. } if *id >= HOLE => { holes.insert(*id - HOLE); } E::Tmp { .. } => weight -= 1000, E::K(_) | E::KK(_) | E::Cat(_) | E::Sub { .. } | E::Lp(_) | E::Lint(_) => {} _ => weight += 1 } }); }
+        if let ([], [r], None, Some(c)) = (&st[..], &ret[..], &only, t.cast) { if matches!(&**r, E::Tmp { id: HOLE, .. }) { casts.push(c); continue; } }
         // one that does nothing, or not with all it is given, can't be told
         if weight <= 0 || holes.len() != t.params.len() || t.results.len() > 1 { continue; }
         // calls of one procedure with the same arguments are that procedure's
@@ -82,7 +102,7 @@ pub fn find(u: &Unit, s: &Sym) -> Vec<Inline> {
     }
     // of two that do the same, that of the interface which has it from the other
     out.sort_by_key(|i| (std::cmp::Reverse(i.weight), std::cmp::Reverse(i.over)));
-    out
+    (out, casts)
 }
 
 /// A type of another module, in this one's symbols.

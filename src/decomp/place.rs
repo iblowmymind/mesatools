@@ -80,6 +80,8 @@ pub struct Cx<'a> {
     pub msg: Cell<Ty>,
     /// INLINE procedures of other modules that it calls.
     pub inlines: Vec<super::inl::Inline>,
+    /// INLINE procedures that only change a type.
+    pub casts: Vec<super::inl::Cast>,
 }
 
 fn dyn_ok(v: &[(X, u32)]) -> bool { v.is_empty() }
@@ -114,7 +116,7 @@ impl<'a> Cx<'a> {
                 for o in [false, true] { if let Some(a) = s.args(t, o) { for f in a { let r = s.vars(s.st.id_ctx(f.sei)); for v in r { if !globals.iter().any(|g: &Field| g.sei == v.sei) { globals.push(v); } } } } }
             }
         }
-        Cx { u, sym, tmps: Default::default(), next_tmp: Cell::new(1), procs, shapes: Default::default(), nested: Default::default(), signals, globals, variants: Default::default(), ops: Default::default(), frame: Default::default(), chained: Default::default(), rows: Default::default(), apart: Cell::new(false), way: Default::default(), asked: Default::default(), entry: Cell::new(0), msg: Cell::new(0), inlines: vec![] }
+        Cx { u, sym, tmps: Default::default(), next_tmp: Cell::new(1), procs, shapes: Default::default(), nested: Default::default(), signals, globals, variants: Default::default(), ops: Default::default(), frame: Default::default(), chained: Default::default(), rows: Default::default(), apart: Cell::new(false), way: Default::default(), asked: Default::default(), entry: Cell::new(0), msg: Cell::new(0), inlines: vec![], casts: vec![] }
     }
     pub fn new_tmp(&self, n: u32, ty: Ty) -> X {
         let id = self.next_tmp.get();

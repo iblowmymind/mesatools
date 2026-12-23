@@ -205,7 +205,16 @@ impl<'c, 'a> Ren<'c, 'a> {
         self.bad(format!("{} of {words} words where {} is wanted", x.s, s.type_text(want)));
         self.loophole(x, want)
     }
+    /// By an INLINE procedure that does that: `XString.ReaderFromWriter[@w]`.
+    fn cast(&self, x: &V, want: Ty) -> Option<V> {
+        if want == 0 || x.ty == 0 && x.addr.is_none() { return None; }
+        let c = self.cx.casts.iter().find(|c| c.fits(self.s, x.ty, x.addr.map(|a| a.0), want))?;
+        if c.private { self.s.shares.borrow_mut().insert(c.module.clone()); }
+        self.s.used.borrow_mut().insert(c.module.clone());
+        Some(fit(format!("{}.{}[{}]", c.module, c.name, x.s), PRIM, want))
+    }
     fn loophole(&self, x: V, want: Ty) -> V {
+        if let Some(y) = self.cast(&x, want) { return y; }
         if x.s.starts_with("LOOPHOLE[") && x.s.ends_with(']') && x.p == PRIM && x.ty == 0 { return x; }
         // a short address, or a small number, lengthened first
         let short = matches!(x.addr, Some((_, false))) && !x.s.starts_with("LONG[") || x.ty == 0 && !x.s.is_empty() && x.s.bytes().all(|c| c.is_ascii_digit() || b" +*".contains(&c)) && !x.s.contains("65536");
@@ -303,6 +312,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                     if self.global(p) && (x.addr.is_some() || matches!(&**p, E::GA { .. })) { return x; }
                     if x.addr.is_some() { return if s.referent(want).is_some_and(|r| r.1) { x } else { V { s: format!("LONG[{}]", x.s), p: PRIM, ..x } }; }
                 }
+                if !self.cx.casts.is_empty() && want != 0 { if let Some(y) = self.cast(&self.val(p, 0), want) { return y; } }
                 // where a long pointer is wanted a short one will do
                 let t = self.cx.ty(p);
                 if let (Some((r, true)), Some((q, _)), true) = (s.referent(want), s.referent(t), s.read_only(want) || !s.read_only(t)) { if s.is_unspec(r) || s.same(r, q) || s.variant_of(q, r) { let mut x = self.val(p, 0); x.fits = true; return x; } }
@@ -440,7 +450,7 @@ impl<'c, 'a> Ren<'c, 'a> {
     /// A constant by its name in the interface that `t` is from.
     fn named(&self, t: Ty, w: &[u16]) -> Option<String> {
         let s = self.s;
-        if w.len() as u32 != s.words(t) || w.len() == 1 || w.len() == 2 && s.const2_text(t, w[0], w[1]) == "NIL" || s.is_num(t) || self.cx.u.again { return None; }
+        if w.len() as u32 != s.words(t) || w.len() == 1 || w.len() == 2 && s.const2_text(t, w[0], w[1]) == "NIL" || s.is_num(t) { return None; }
         let n = s.named_const(t, w)?;
         s.used.borrow_mut().insert(n.split('.').next().unwrap_or_default().to_string());
         Some(n)

@@ -61,6 +61,8 @@ pub enum Kind {
     Tails,
     /// The same with all that follows.
     Rest,
+    /// `RETURN[(r ← a)]` as `r ← a; RETURN`.
+    Stored,
     /// `IF p OR q THEN a ELSE b` as `IF p THEN a ELSE IF q THEN a ELSE b`, and AND likewise.
     Apart,
     /// The same with the condition's OR written as AND of the opposites and the arms exchanged.
@@ -70,7 +72,7 @@ pub enum Kind {
 }
 use Kind::*;
 /// The order they are tried in.
-const ALL: [Kind; 25] = [Given, Length, Made, Temps, Extracts, Limit, Guard, First, Tails, Rest, Apart, Across, Shared, Inside, Before, Statements, Joined, Returns, NoSeq, Said, Selects, Tests, Turned, Swapped, OtherArm];
+const ALL: [Kind; 26] = [Given, Stored, Length, Made, Temps, Extracts, Limit, Guard, First, Tails, Rest, Apart, Across, Shared, Inside, Before, Statements, Joined, Returns, NoSeq, Said, Selects, Tests, Turned, Swapped, OtherArm];
 /// Places tried one by one.
 const PLACES: u16 = 10;
 
@@ -97,6 +99,7 @@ pub fn apply(way: &Way, t: Vec<A>, results: &std::collections::BTreeSet<u32>, se
             Length => length(&mut t, &mut s),
             Extracts => extracts(&mut t, &mut s),
             Tails => tails(&mut t, false, &mut s),
+            Stored => stored(&mut t, results, &mut s),
             Rest => tails(&mut t, true, &mut s),
             Apart => split(&mut t, false, &mut s),
             Across => split(&mut t, true, &mut s),
@@ -151,6 +154,21 @@ fn given(v: &mut Vec<A>, results: &std::collections::BTreeSet<u32>, s: &mut Site
         open &= matches!(a, A::S(_, S::Set(..)));
         !(open && first && s.here())
     });
+}
+
+/// A result set in a RETURN, before it.
+fn stored(v: &mut Vec<A>, results: &std::collections::BTreeSet<u32>, s: &mut Sites) {
+    let mut i = v.len();
+    while i > 0 {
+        i -= 1;
+        each_list(&mut v[i], &mut |v| stored(v, results, s));
+        let A::Ret(pc, r) = &v[i] else { continue };
+        let (pc, [e]) = (*pc, &r[..]) else { continue };
+        let E::Set(d, e) = &**e else { continue };
+        if !matches!(&**d, E::Loc { lvl: 0, v, .. } if results.contains(v)) || results.len() != 1 { continue; }
+        let new = A::S(pc, S::Set(d.clone(), e.clone()));
+        if s.here() { v[i] = A::Ret(pc, vec![]); v.insert(i, new); }
+    }
 }
 
 /// `v ← f[].a` as `[a: v] ← f[]`.
