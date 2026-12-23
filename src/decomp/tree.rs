@@ -880,7 +880,7 @@ fn tidy(v: Vec<A>, fresh: &mut Seen) -> Vec<A> {
                 }
                 out.push(A::Select(e, arms, d));
             }
-            A::Loop(id, head, body) => {
+            A::Loop(id, mut head, body) => {
                 let mut body = tidy(body, fresh);
                 tail(&mut body, &A::Next(id), &[]);
                 // RETRY: the statement again
@@ -937,6 +937,25 @@ fn tidy(v: Vec<A>, fresh: &mut Seen) -> Vec<A> {
                         }
                     }
                     if !turned && !steps(&kept) { body = kept; }
+                    if !steps(&body) {
+                        let mut b = body.clone();
+                        if let Some(r) = hoist(&mut b, t, id) { b.extend(r); if matches!(for_loop(id, &Head::Ever, &b, &out), Some((Head::For { .. }, _))) { body = b; } }
+                    }
+                }
+                // `... SELECT x FROM 1 => EXIT; ENDCASE => {...; IF i >= 9 THEN EXIT; i ← i + 1; LOOP}`
+                if let (Head::Ever, Some(A::S(_, S::Set(t, _))), 1, false) = (&head, out.last(), count(&body, &A::Next(id)), falls(&body)) {
+                    let t = t.clone();
+                    let mut b = body.clone();
+                    let to = fresh.label + 1;
+                    if let Some(r) = inner_step(&mut b, &t, id, to) {
+                        b.extend(r);
+                        if let Some((h @ Head::For { .. }, mut b)) = for_loop(id, &Head::Ever, &b, &out) {
+                            swap(&mut b, &A::Goto(to), &A::Next(id), true);
+                            fresh.label += 1;
+                            out.pop();
+                            (head, body) = (h, b);
+                        }
+                    }
                 }
                 // `DO IF c THEN {...} ELSE {...; RETURN}; ENDLOOP`, whose last part comes after the loop in the code
                 if let (Head::Ever, [A::If(c, a, b)], 0) = (&head, &body[..], count(&body, &A::Exit(id))) {
@@ -1327,6 +1346,59 @@ fn unroll(id: usize, steps: &dyn Fn(&[A]) -> bool, v: &[A]) -> Option<Vec<A>> {
         let (c, u, r) = if rest.is_empty() && leaves(b) { (not(c), a, &b[..]) } else if rest.is_empty() && leaves(a) { (c.clone(), b, &a[..]) } else if b.is_empty() && !falls(a) && leaves(rest) { (not(c), a, rest) } else { return None };
         let u = unroll(id, steps, u)?;
         return Some([&v[..k], &[A::If(c, r.to_vec(), vec![])], &u[..]].concat());
+    }
+    None
+}
+/// Take the step of a loop (and the test before it) out of the one way that
+/// gets to it: `SELECT x FROM 1 => RETURN; ENDCASE => {...; i ← i + 1}`.
+fn hoist(v: &mut Vec<A>, t: &X, id: usize) -> Option<Vec<A>> {
+    match v.last_mut()? {
+        A::S(_, S::Set(q, e)) if q == t && !e.acts() => {
+            let n = v.len();
+            let k = if n > 1 && matches!(&v[n - 2], A::If(c, a, b) if is_exit(a, id) && b.is_empty() && !c.acts()) { n - 2 } else { n - 1 };
+            Some(v.split_off(k))
+        }
+        A::If(_, a, b) if falls(a) != falls(b) => {
+            let r = hoist(if falls(a) { a } else { b }, t, id)?;
+            if let Some(A::If(c, a, b)) = v.last_mut() { if a.is_empty() { *c = not(c); std::mem::swap(a, b); } }
+            Some(r)
+        }
+        A::Select(_, arms, d) => {
+            let mut ways: Vec<&mut Vec<A>> = arms.iter_mut().map(|a| &mut a.1).chain([d]).filter(|w| falls(w)).collect();
+            if ways.len() != 1 { return None; }
+            hoist(ways.remove(0), t, id)
+        }
+        A::Enable(_, b) | A::Scope(_, b) => hoist(b, t, id),
+        A::Block(_, b, h) if !falls(b) => hoist(h, t, id),
+        _ => None,
+    }
+}
+/// The one step of a loop (with the test before it) that goes on from inside
+/// the body: a jump to `to` is left there.
+fn inner_step(v: &mut Vec<A>, t: &X, id: usize, to: usize) -> Option<Vec<A>> {
+    for i in 0..v.len() {
+        let steps = |v: &[A]| matches!(v, [A::S(_, S::Set(q, e)), A::Next(n), ..] if q == t && !e.acts() && *n == id);
+        if steps(&v[i..]) {
+            if i == 0 || !matches!(&v[i - 1], A::If(c, a, b) if is_exit(a, id) && b.is_empty() && !c.acts()) { return None; }
+            let r = v[i - 1..=i].to_vec();
+            v.splice(i - 1..i + 2, [A::Goto(to)]);
+            return Some(r);
+        }
+        if let A::If(c, a, b) = &v[i] {
+            let off = b.is_empty() && matches!(v.get(i + 1), Some(A::Exit(n)) if *n == id);
+            let (test, s) = if steps(a) && a.len() == 2 && (is_exit(b, id) || off) { (not(c), a[0].clone()) } else if steps(b) && b.len() == 2 && is_exit(a, id) { (c.clone(), b[0].clone()) } else { (c.clone(), A::Never) };
+            if s != A::Never && !test.acts() {
+                v.splice(i..i + 1 + off as usize, [A::Goto(to)]);
+                return Some(vec![A::If(test, vec![A::Exit(id)], vec![]), s]);
+            }
+        }
+        let r = match &mut v[i] {
+            A::If(_, a, b) | A::Block(_, a, b) => inner_step(a, t, id, to).or_else(|| inner_step(b, t, id, to)),
+            A::Select(_, arms, d) => arms.iter_mut().find_map(|a| inner_step(&mut a.1, t, id, to)).or_else(|| inner_step(d, t, id, to)),
+            A::Enable(_, b) | A::Scope(_, b) => inner_step(b, t, id, to),
+            _ => None,
+        };
+        if r.is_some() { return r; }
     }
     None
 }

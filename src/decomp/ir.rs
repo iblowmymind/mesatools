@@ -413,7 +413,7 @@ impl S {
 pub fn from_low(e: &X) -> (X, u16) {
     match &**e {
         E::Bin { op: Op::Sub, w: 1, a, b, .. } => if let E::K(k) = **b { return (a.clone(), k); },
-        E::Bin { op: Op::Add, w: 1, a, b, .. } => if let E::K(k) = **b { if k as i16 <= 0 { return (a.clone(), k.wrapping_neg()); } },
+        E::Bin { op: Op::Add, w: 1, a, b, .. } => if let E::K(k) = **b { if k as i16 <= 8 { return (a.clone(), k.wrapping_neg()); } },
         _ => {}
     }
     (e.clone(), 0)
