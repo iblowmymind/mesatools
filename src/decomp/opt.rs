@@ -952,7 +952,9 @@ fn pairs(cx: &Cx, p: &mut Proc) -> bool {
                 _ => None,
             };
             let Some((rev, d)) = j else { k += 1; continue };
-            if clash(&b.s[k].1, v2) || v1.acts() && v2.acts() || matches!(&d, E::Loc { .. }) && (v1.words() != 1 || v2.words() != 1) { k += 1; continue; }
+            // (two calls, one word of the value each)
+            let calls = !rev && v1.acts() && v2.acts() && matches!(&**d1, E::Sub { e: t, .. } if matches!(&**t, E::Tmp { id, .. } if v2.uses_tmp(*id) == 0));
+            if !calls && (clash(&b.s[k].1, v2) || v1.acts() && v2.acts()) || matches!(&d, E::Loc { .. }) && (v1.words() != 1 || v2.words() != 1) { k += 1; continue; }
             let v = if rev { cat_e(vec![v2.clone(), v1.clone()]) } else { cat_e(vec![v1.clone(), v2.clone()]) };
             if let E::Loc { v: id, .. } = &d { if *id != 0 && cx.sym.is_some_and(|s| s.words(s.st.id_type(*id)) < 2) { k += 1; continue; } }
             // only for halves of one value

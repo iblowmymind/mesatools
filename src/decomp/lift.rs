@@ -970,7 +970,9 @@ impl<'c, 'a> Lifter<'c, 'a> {
             "SL" => { let v = self.pop(1)?; let d = self.loc(n, 1); self.store_at(d, v); }
             "SLD" => { let v = self.pop(2)?; let d = self.loc(n, 2); self.store_at(d, v); }
             "PL" => { let v = self.pop(1)?; let d = self.loc(n, 1); self.store_at(d, v); self.recover(1)?; }
-            "PLD" => { let v = self.pop(2)?; let d = self.loc(n, 2); self.store_at(d, v); self.recover(2)?; }
+            "PLD" => { let v = self.pop(2)?; let d = self.loc(n, 2); let (dx, whole) = (x(d.clone()), matches!(&*v, E::Cat(p) if !p.iter().all(|e| matches!(&**e, E::K(_) | E::Tmp { .. })))); self.store_at(d, v); self.recover(2)?;
+                // (two words that are one value now)
+                if whole && matches!(&*dx, E::Loc { v: 1.., .. }) { let k = self.st.len() - 2; for i in 0..2 { let at = self.st[k + i].at; self.st[k + i] = Slot { e: dx.clone(), k: i as u32, n: 2, at }; } } }
             "LG" => self.push(x(E::Glo { wd: n, n: 1 })),
             "LGD" => self.push(x(self.glo(n, 2))),
             "SG" => { let v = self.pop(1)?; self.store(E::Glo { wd: n, n: 1 }, v); }

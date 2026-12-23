@@ -25,15 +25,19 @@ struct Report { t: Tally, lines: Vec<String>, name: String,
 
 struct Side { code: Vec<u8>, procs: BTreeMap<String, (usize, usize)>, entries: BTreeMap<usize, String>, names: BTreeMap<String, u32>,
     /// Globals: first word, words, name.
-    globals: Vec<(u32, u32, String)>, links: BTreeMap<u32, String>, signals: BTreeMap<u32, String> }
+    globals: Vec<(u32, u32, String)>, links: BTreeMap<u32, String>, signals: BTreeMap<u32, String>,
+    strings: emit::Strings }
 
 impl Side {
-    /// Name the string literals in the global frame by what they say.
-    fn name_strings(&mut self, v: &emit::Strings) {
-        for &(at, n, wd) in v {
-            let text: Vec<String> = (wd..wd + n).filter_map(|k| lift::word(&self.code, k as usize)).map(|w| format!("{w:x}")).collect();
-            if !self.globals.iter().any(|g| g.0 <= at && at < g.0 + g.1) { self.globals.push((at, n, format!("[{}]", text.join(" ")))); }
-        }
+    /// What the global word `n` is of: a variable by its name, a string
+    /// literal by what it says.
+    fn global(&self, n: u32) -> String {
+        if let Some(g) = self.globals.iter().find(|g| g.0 <= n && n < g.0 + g.1.max(1)) { return format!("{}+{}", g.2, n - g.0); }
+        let Some(&(at, wd, count)) = self.strings.iter().find(|s| s.0 <= n && n < s.0 + s.2) else { return format!("?{n}") };
+        let word = |k: u32| lift::word(&self.code, (wd + k) as usize).unwrap_or(0);
+        let k = n - at;
+        let words = (2 + (word(k + 1) as u32).div_ceil(2)).min(count - k);
+        format!("[{}]", (k..k + words).map(|k| format!("{:x}", word(k))).collect::<Vec<_>>().join(" "))
     }
 }
 
@@ -59,7 +63,7 @@ fn side(bytes: &[u8]) -> Option<Side> {
     let globals = cx.globals.iter().map(|g| (g.bit / 16, g.bits.div_ceil(16), g.name.clone())).collect();
     let signals = cx.signals.iter().map(|(&k, &i)| (k, s.id(i))).collect();
     let links = (0..256).filter_map(|n| s.link_id(n).map(|i| (n as u32, s.id(i)))).collect();
-    Some(Side { globals, links, signals, code: u.code.clone(), procs, entries, names })
+    Some(Side { strings: vec![], globals, links, signals, code: u.code.clone(), procs, entries, names })
 }
 
 /// The instructions of a procedure, free of where the procedure is: its jumps
@@ -140,8 +144,8 @@ fn one(index: &Index, path: &Path, work: &Path, show: bool) -> Report {
         .and_then(|u| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| emit::module(&u))).ok());
     let _ = std::fs::remove_dir_all(work);
     if let (Some(d), Some(t)) = (std::env::var_os("DECOMP_KEEP"), &twice) { let _ = std::fs::write(Path::new(&d).join(format!("{name}.again")), &t.text); let _ = std::fs::write(Path::new(&d).join(format!("{name}.bcd")), &obj); }
-    theirs.name_strings(&out.strings);
-    if let Some(t) = &twice { ours.name_strings(&t.strings); }
+    theirs.strings = out.strings.clone();
+    if let Some(t) = &twice { ours.strings = t.strings.clone(); }
     let failed: Vec<&String> = out.failed.iter().map(|f| &f.0).collect();
     for (p, &at) in &theirs.procs {
         if failed.iter().any(|f| *f == p) || p == "(main body)" && failed.iter().any(|f| f.eq_ignore_ascii_case(&u.name)) { continue; }
@@ -259,7 +263,7 @@ fn meaning(s: &Side, p: (usize, usize), slots: bool) -> Vec<String> {
         if base == "LKB" { slot(0); }
         let mut new: Vec<(usize, String)> = vec![];
         let mut put = |t: String| new.push((pc, t));
-        let global = |n: u32| s.globals.iter().find(|g| g.0 <= n && n < g.0 + g.1.max(1)).map_or(format!("?{n}"), |g| format!("{}+{}", g.2, n - g.0));
+        let global = |n: u32| s.global(n);
         let link = |n: u32| s.links.get(&n).cloned().unwrap_or_else(|| format!("?{n}"));
         if let Some(c) = lift::konst(&i) { last.push((first, c as u32)); v.push((pc, match s.entries.get(&(c as usize)) { Some(e) if c > 255 && v.last().is_some_and(|l| l.1.starts_with("GA ")) => format!("LI or DESC {e}"), _ => format!("LI {c:x}") })); pc += len; continue; }
         if let Some(t) = lift::jump_target(&i) {
