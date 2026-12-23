@@ -95,3 +95,15 @@ fn likeness_ignores_spelling_and_comments() {
     assert_eq!(like::alike(&a, &b), 1000);
     assert!(like::alike(&a, &t("Q: TYPE = {red}")) < 800);
 }
+
+#[test]
+fn long_jump_tables() {
+    // arms far enough apart for some bytes of the table to be over 127
+    let arms: String = (0..8).map(|i| format!("      {i} => {{{}}};\n", (0..3).map(|k| format!("total ← total * {} + n", 1000 + i * 10 + k)).collect::<Vec<_>>().join("; "))).collect();
+    let text = format!("Test: PROGRAM = BEGIN\n  total: CARDINAL ← 0;\n  Pick: PROCEDURE [n: CARDINAL] = {{\n    SELECT n FROM\n{arms}      ENDCASE => total ← 1;\n    }};\n  Pick[3];\n  END.\n");
+    let o = decompile(&compile(&text));
+    assert!(o.failed.is_empty(), "{}", o.text);
+    for i in 0..8 { assert!(o.text.contains(&format!(" {i} => {{")), "no arm {i}:\n{}", o.text); }
+    assert_eq!(o.text.matches("total ← total * ").count(), 24, "{}", o.text);
+    assert_eq!(o.texts, decompile(&compile(&o.text)).texts, "{}", o.text);
+}
