@@ -218,7 +218,7 @@ pub fn word(code: &[u8], wd: usize) -> Option<u16> { Some((*code.get(wd * 2)? as
 fn table(code: &[u8], i: &Inst, n: usize) -> Result<Vec<usize>> {
     let wd = (i.operands[0] as usize) << 8 | i.operands[1] as usize;
     (0..n).map(|k| {
-        let d = if i.name == "JIB" { code.get(wd * 2 + k).map(|&b| b as i8 as i64) } else { word(code, wd + k).map(|w| w as i16 as i64) };
+        let d = if i.name == "JIB" { code.get(wd * 2 + k).map(|&b| b as i64) } else { word(code, wd + k).map(|w| w as i16 as i64) };
         let t = i.pc as i64 + d.ok_or_else(|| anyhow!("jump table past the code"))?;
         if t < 0 || t as usize >= code.len() { bail!("jump table entry out of the code") }
         Ok(t as usize)
