@@ -219,6 +219,10 @@ impl<'c, 'a> Ren<'c, 'a> {
             E::Loc { .. } | E::Glo { .. } | E::Mem { .. } | E::Bits { .. } | E::Byte { .. } => self.storage(e, want),
             E::Sub { e: x, off, n } => {
                 if let Some(p) = self.cx.place(e, want) { if let Some(t) = self.place_value(&p) { return v(t, PRIM, p.ty); } }
+                if matches!(&**x, E::Cond { .. } | E::Case { .. }) && self.cx.sym.is_some() {
+                    let fs = self.results_of(x);
+                    if let (true, Some(f)) = (fs.len() > 1, fs.iter().find(|f| f.bit == off * 16 && f.bits == n * 16 && !f.name.is_empty())) { return v(format!("({}).{}", self.several(x, &fs), f.name), PRIM, f.ty); }
+                }
                 let w = x.words();
                 if w == 2 && *n == 1 {
                     let f = self.half(*off == 0);
@@ -1836,6 +1840,10 @@ impl<'c, 'a> Ren<'c, 'a> {
                     rs.iter().all(|f| { let w = self.s.words(f.ty); let k = at; at += w; at <= n && matches!(sub_e(all.clone(), k, w), E::Loc { v, lvl: 0, n: m, .. } if (v == f.sei || v != 0 && self.s.id(v) == f.name) && m == w) }) && at == n
                 };
                 if r.is_empty() && rs.is_empty() || same { return if last { vec![] } else { one("RETURN".into()) }; }
+                if let ([e], true) = (&r[..], rs.len() > 1 && self.cx.sym.is_some()) {
+                    let fs = self.results_of(e);
+                    if fs.len() == rs.len() { let t = self.several(e, &fs); return one(if matches!(&**e, E::Call(_)) { format!("RETURN {t}") } else { format!("RETURN ({t})") }); }
+                }
                 let t: Vec<String> = if self.cx.sym.is_none() { r.iter().map(|x| self.expr(x, 0)).collect() } else if rs.len() == r.len() { r.iter().zip(rs.iter()).map(|(x, f)| self.given(x, f.ty)).collect() } else {
                     let all = Rc::new(cat_e(r.clone()));
                     let mut at = 0;
@@ -2162,7 +2170,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 vec![format!("{t} ← {}", if ty == 0 { let y = self.expr(x, ty); if t.ends_with("LONG UNSPECIFIED]^") && self.s.tag(self.cx.ty(x)) == tc::TRANSFER { format!("LOOPHOLE[{y}, LONG UNSPECIFIED]") } else if !t.ends_with(".BASE") { y } else if y == "LONG[0]" { "NIL".into() } else if y.contains("NEW[") { format!("LOOPHOLE[{y}]") } else { y } } else { self.given(x, ty) })]
             }
             S::Extract(ds, x) => {
-                let fs = if let E::Call(c) = &**x { self.call_results(c) } else { vec![] };
+                let fs = self.results_of(x);
                 let mut out: Vec<String> = vec![];
                 let mut used = 0;
                 for f in &fs {
@@ -2183,7 +2191,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                     }
                 }
                 while out.last().is_some_and(|s| s.is_empty()) { out.pop(); }
-                vec![format!("[{}] ← {}", out.join(", "), self.val(x, 0).s)]
+                vec![format!("[{}] ← {}", out.join(", "), self.several(x, &fs))]
             }
             S::Do(e) => match &**e {
                 E::Call(c) => {
@@ -2216,6 +2224,39 @@ impl<'c, 'a> Ren<'c, 'a> {
             to => self.cx.callee_type(to),
         };
         self.s.args(t, true).unwrap_or_default()
+    }
+    /// The results of a call, or of the calls that a value is chosen from.
+    fn results_of(&self, e: &X) -> Vec<Field> {
+        match &**e {
+            E::Call(c) => self.call_results(c),
+            E::Cond { a, b, .. } => { let f = self.results_of(a); if f.is_empty() { self.results_of(b) } else { f } }
+            E::Case { arms, other, .. } => arms.iter().map(|a| &a.1).chain([other]).map(|a| self.results_of(a)).find(|f| !f.is_empty()).unwrap_or_default(),
+            _ => vec![],
+        }
+    }
+    fn words_at(&self, wd: u32, n: u32) -> Option<Vec<u16>> { (wd..wd + n).map(|w| super::lift::word(&self.cx.u.code, w as usize)).collect() }
+    /// `IF c THEN f[] ELSE [a, b]`, where f has the results `fs`.
+    fn several(&self, e: &X, fs: &[Field]) -> String {
+        let arm = |a: &X| if matches!(&**a, E::Cond { .. }) { format!("({})", self.several(a, fs)) } else { self.several(a, fs) };
+        match &**e {
+            E::Cond { .. } => {
+                if let Some(k) = super::tree::case(e) { return self.several(&x(k), fs); }
+                let E::Cond { c, a, b, .. } = &**e else { unreachable!() };
+                format!("IF {} THEN {} ELSE {}", self.expr(c, T_BOOL), arm(a), arm(b))
+            }
+            E::Case { on, arms, other, .. } => {
+                let (head, kt) = match on { Some(x) => { let y = self.val(x, 0); (y.s.clone(), y.ty) } None => ("TRUE".into(), T_BOOL) };
+                let mut o = format!("SELECT {head} FROM ");
+                for (ks, a) in arms { o += &format!("{} => {}, ", ks.iter().map(|k| if on.is_none() { self.expr(k, T_BOOL) } else { self.test(k, kt) }).collect::<Vec<_>>().join(", "), arm(a)); }
+                o + &format!("ENDCASE => {}", arm(other))
+            }
+            _ if e.acts() => self.val(e, 0).s,
+            E::Mem { p, off, n } if matches!(&**p, E::Str { .. }) => { let E::Str { wd, .. } = &**p else { unreachable!() }; self.several(&x(E::Code { wd: wd + off, i: None, n: *n }), fs) }
+            E::Code { wd, i: None, n } if self.words_at(*wd, *n).is_some() => self.several(&x(cat_e(self.words_at(*wd, *n).unwrap().into_iter().map(|k| x(E::K(k))).collect())), fs),
+            _ if !fs.is_empty() && fs.iter().all(|f| f.bit % 16 == 0 && self.s.words(f.ty) * 16 == f.bits) && fs.iter().map(|f| f.bits).sum::<u32>() == e.words() * 16 =>
+                format!("[{}]", fs.iter().map(|f| self.given(&x(sub_e(e.clone(), f.bit / 16, f.bits / 16)), f.ty)).collect::<Vec<_>>().join(", ")),
+            _ => self.val(e, 0).s,
+        }
     }
     fn process_results(&self, t: Ty) -> Vec<Field> { self.s.args(t, true).unwrap_or_default() }
 

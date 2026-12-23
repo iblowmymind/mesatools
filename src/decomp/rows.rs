@@ -205,3 +205,104 @@ pub fn vars(cx: &Cx, p: &mut Proc) {
         }
     }
 }
+
+/// `(IF c THEN f[] ELSE [a, b]).b`: a record that several ways leave in words
+/// of the frame, of which the code keeps the address, as one value.
+pub fn values(cx: &Cx, p: &mut Proc) {
+    let mut defs: Vec<(u32, Vec<(usize, usize)>)> = vec![];
+    for (i, b) in p.b.iter().enumerate() {
+        for (k, (_, s)) in b.s.iter().enumerate() {
+            let S::Set(d, _) = s else { continue };
+            let E::Tmp { id, n: 1 } = &**d else { continue };
+            match defs.iter_mut().find(|a| a.0 == *id) { Some(a) => a.1.push((i, k)), None => defs.push((*id, vec![(i, k)])) }
+        }
+    }
+    for (id, at) in defs {
+        let value = |p: &Proc, (i, k): (usize, usize)| if let S::Set(_, v) = &p.b[i].s[k].1 { v.clone() } else { unreachable!() };
+        let frame = |e: &X| if let E::LA { lvl: 0, wd, v: 0 } = &**e { Some(*wd) } else { None };
+        if at.len() < 2 || !at.iter().any(|&a| frame(&value(p, a)).is_some()) || at.iter().any(|&a| value(p, a).acts()) { continue; }
+        // words of the frame that keep the address
+        let mut kept: Vec<u32> = vec![];
+        for (_, s) in p.b.iter().flat_map(|b| &b.s) {
+            if let S::Set(d, v) = s { if let (E::Loc { lvl: 0, wd, n: 1, v: 0 }, E::Tmp { id: j, .. }) = (&**d, &**v) { if *j == id && !kept.contains(wd) { kept.push(*wd); } } }
+        }
+        let is = |e: &E| match e { E::Tmp { id: j, .. } => *j == id, E::Loc { lvl: 0, wd, n: 1, v: 0 } => kept.contains(wd), _ => false };
+        // it may only be read through
+        let mut most = 0;
+        fn see(e: &X, is: &dyn Fn(&E) -> bool, most: &mut u32) -> bool {
+            if let E::Mem { p, off, n } = &**e {
+                let q = if let E::Lp(q) = &**p { q } else { p };
+                if is(q) { *most = (*most).max(off + n); return true; }
+            }
+            !is(e) && e.kids().iter().all(|k| see(k, is, most))
+        }
+        let ok = p.b.iter().all(|b| b.s.iter().all(|(_, s)| {
+            if let S::Set(d, v) = s {
+                if is(d) { return matches!(&**d, E::Tmp { .. }) || matches!(&**v, E::Tmp { id: j, .. } if *j == id); }
+                if let E::Mem { p, .. } = &**d { let q = if let E::Lp(q) = &**p { q } else { p }; if is(q) { return false; } }
+            }
+            s.exprs().iter().all(|e| see(e, &is, &mut most))
+        }) && b.t.exprs().iter().all(|e| see(e, &is, &mut most)));
+        if !ok || most == 0 { continue; }
+        // what each way stores there
+        let mut size = u32::MAX;
+        let mut found: Vec<Vec<(usize, u32, u32)>> = vec![];
+        for &(i, k) in &at {
+            let mut st: Vec<(usize, u32, u32)> = vec![];
+            if let Some(wd) = frame(&value(p, (i, k))) {
+                for j in (0..k).rev() {
+                    let S::Set(d, _) = &p.b[i].s[j].1 else { continue };
+                    let E::Loc { lvl: 0, wd: w, n, v: 0 } = &**d else { continue };
+                    if *w >= wd && st.iter().all(|a| a.1 >= w - wd + n || w - wd >= a.1 + a.2) { st.push((j, w - wd, *n)); }
+                }
+                st.sort_by_key(|a| a.1);
+                let mut end = 0;
+                for a in &st { if a.1 == end { end += a.2; } }
+                size = size.min(end);
+            }
+            found.push(st);
+        }
+        if size < most || found.iter().any(|st| st.iter().any(|a| a.1 < size && a.1 + a.2 > size)) { continue; }
+        let t = cx.new_tmp(size, 0);
+        let mut ty = 0;
+        // the last ones first, so that the places before them stay
+        let mut order: Vec<usize> = (0..at.len()).collect();
+        order.sort_by_key(|&a| std::cmp::Reverse(at[a]));
+        for a in order {
+            let (i, k) = at[a];
+            let v = value(p, (i, k));
+            let v = if frame(&v).is_some() {
+                let parts: Vec<(usize, u32, u32)> = found[a].iter().copied().filter(|q| q.1 < size).collect();
+                let mut cat = vec![];
+                for &(j, _, n) in &parts {
+                    let S::Set(_, v) = &mut p.b[i].s[j].1 else { unreachable!() };
+                    let q = cx.new_tmp(n, cx.ty(v));
+                    cat.push((j, q.clone(), std::mem::replace(v, q)));
+                }
+                let whole = x(cat_e(cat.iter().map(|c| c.1.clone()).collect()));
+                if let [(_, _, v)] = &cat[..] { ty = if ty == 0 { cx.ty(v) } else { ty }; }
+                p.b[i].s[k].1 = S::Set(t.clone(), whole.clone());
+                cat.sort_by_key(|c| std::cmp::Reverse(c.0));
+                for (j, q, v) in cat { let pc = p.b[i].s[j].0; p.b[i].s.insert(j, (pc, S::Set(q, v))); }
+                continue;
+            } else if let E::LA { lvl: 0, wd, v } = &*v { E::Loc { lvl: 0, wd: *wd, n: size, v: *v } }
+            else { E::Mem { p: v, off: 0, n: size } };
+            let v = x(v);
+            if ty == 0 { ty = cx.ty(&v); }
+            p.b[i].s[k].1 = S::Set(t.clone(), v);
+        }
+        if let E::Tmp { id, .. } = &*t { if let Some(q) = cx.tmps.borrow_mut().get_mut(id) { q.ty = ty; } }
+        fn part(e: &X, is: &dyn Fn(&E) -> bool, t: &X) -> X {
+            if let E::Mem { p, off, n } = &**e {
+                let q = if let E::Lp(q) = &**p { q } else { p };
+                if is(q) { return x(sub_e(t.clone(), *off, *n)); }
+            }
+            x(e.map(&mut |k| part(k, is, t)))
+        }
+        for b in p.b.iter_mut() {
+            b.s.retain(|(_, s)| !matches!(s, S::Set(d, v) if matches!(&**v, E::Tmp { id: j, .. } if *j == id) && is(d)));
+            for (_, s) in b.s.iter_mut() { *s = s.map(&mut |e| part(e, &is, &t)); }
+            b.t = b.t.map(&mut |e| part(e, &is, &t));
+        }
+    }
+}

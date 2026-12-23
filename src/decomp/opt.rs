@@ -18,6 +18,7 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
     locks(cx, p);
     reachable(cx, p);
     while dead(p) {}
+    super::rows::values(cx, p);
     super::rows::joins(cx, p);
     super::rows::run(cx, p);
     tails(cx, p);
@@ -52,7 +53,8 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
     }
     names(p);
     resumes(cx, p);
-    extracts(p);
+    returned(cx, p);
+    extracts(cx, p);
     split(cx, p);
     while dead(p) | inline(p) {}
     parts(cx, p);
@@ -1574,13 +1576,37 @@ fn xfer(cx: &Cx, call: &Call) -> Option<u32> {
     Some(match &call.to { Callee::Sys(0o41) => call.args.last().map_or(0, |d| cx.ty(d)), Callee::Sys(_) => return None, Callee::Value(p) if matches!(&**p, E::Call(j) if j.to == Callee::Sys(0o53)) => { let E::Call(j) = &**p else { return None }; cx.ty(&j.args[0]) } to => cx.callee_type(to) })
 }
 
-fn extracts(p: &mut Proc) {
+/// `RETURN f[]`, where f has the results that this procedure has.
+fn returned(cx: &Cx, p: &mut Proc) {
+    let (u, d) = counts(p);
+    let Some(s) = cx.sym else { return };
+    for b in p.b.iter_mut() {
+        let T::Ret(v) = &b.t else { continue };
+        let all = cat_e(v.clone());
+        let E::Tmp { id, n } = &all else { continue };
+        if *n < 2 || d.get(id) != Some(&1) || u.get(id) != Some(&(v.len() as u32)) { continue; }
+        let Some((_, S::Set(t, c))) = b.s.last() else { continue };
+        if **t != all { continue; }
+        let Some(fs) = several(c).and_then(|c| s.args(xfer(cx, c)?, true)) else { continue };
+        if fs.len() < 2 || fs.iter().map(|f| s.words(f.ty)).sum::<u32>() != *n { continue; }
+        b.t = T::Ret(vec![c.clone()]);
+        b.s.pop();
+    }
+}
+
+/// The first of the calls that a value comes from one of.
+fn several(e: &E) -> Option<&Call> {
+    match e { E::Call(c) if c.n > 0 => Some(c), E::Cond { a, b, .. } => several(a).or_else(|| several(b)), E::Case { arms, other, .. } => arms.iter().find_map(|a| several(&a.1)).or_else(|| several(other)), _ => None }
+}
+
+fn extracts(cx: &Cx, p: &mut Proc) {
     let (u, d) = counts(p);
     for b in p.b.iter_mut() {
         for k in 0..b.s.len() {
             let S::Set(t, c) = &b.s[k].1 else { continue };
             let E::Tmp { id, n } = &**t else { continue };
-            if !matches!(&**c, E::Call(_)) || *n < 2 || d.get(id) != Some(&1) { continue; }
+            let Some(from) = several(c) else { continue };
+            if *n < 2 || d.get(id) != Some(&1) { continue; }
             let id = *id;
             let mut parts: Vec<(Option<X>, u32, u32)> = vec![];
             let mut j = k + 1;
@@ -1596,10 +1622,14 @@ fn extracts(p: &mut Proc) {
             if seen == 0 || u.get(&id) != Some(&seen) { continue; }
             parts.sort_by_key(|p| p.1);
             if parts.windows(2).any(|w| w[0].1 + w[0].2 > w[1].1) { continue; }
+            if !matches!(&**c, E::Call(_)) {
+                let Some(fs) = cx.sym.and_then(|s| s.args(xfer(cx, from)?, true)) else { continue };
+                if fs.len() < 2 || !parts.iter().all(|q| fs.iter().any(|f| f.bit == q.1 * 16 && f.bits == q.2 * 16)) { continue; }
+            }
             let c = c.clone();
             b.s[k].1 = S::Extract(parts, c);
             b.s.drain(k + 1..j);
-            extracts(p);
+            extracts(cx, p);
             return;
         }
     }
