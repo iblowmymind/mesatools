@@ -1199,6 +1199,21 @@ fn zones(cx: &Cx, p: &mut Proc) -> bool {
                     }
                 }
             }
+            // v ← NEW[T[n]]; v.f ← 0: the first values that the type gives a
+            // record that must have some
+            if let (S::Set(t, c), Some((_, S::Set(q, n)))) = (&b.s[k].1, b.s.get(k + 1)) {
+                if let (E::Loc { .. } | E::Glo { .. }, E::Call(c), E::Mem { p, off, n: w }, Some(s)) = (&**t, &**c, &**q, cx.sym) {
+                    let r = s.referent(cx.ty(t)).map_or(0, |r| r.0);
+                    if c.to == Callee::Sys(SYS_NEW) && p == t && matches!(&**n, E::K(_) | E::KK(_) | E::Code { i: None, .. } | E::All(..)) && r != 0 && s.tag(r) == crate::mesac::symtab::tc::RECORD
+                        && s.fields(r).last().is_some_and(|f| s.tag(f.ty) == crate::mesac::symtab::tc::SEQUENCE) && Ren::new(cx, s).first_words(r, *off as u32, *w, n) {
+                        let mut c = (**c).clone();
+                        c.args.push(map_ptr(&x(E::Set(q.clone(), n.clone())), 0));
+                        b.s[k].1 = S::Set(t.clone(), x(E::Call(c.into())));
+                        b.s.remove(k + 1);
+                        ch = true;
+                    }
+                }
+            }
             // v ← NEW; v^ ← x, the pointer staying on the stack: something
             // that is no record, or a sequence whose length is its first word
             if let (S::Set(t, c), Some((pc, S::Set(q, n)))) = (&b.s[k].1, b.s.get(k + 1)) {

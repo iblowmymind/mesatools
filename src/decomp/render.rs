@@ -243,6 +243,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             E::All(a, n) => {
                 if let E::K(k) = &**a { if want != 0 && s.words(want) == *n { if let Some(t) = self.const_words(want, &vec![*k; *n as usize]) { return fit(t, PRIM, want); } } }
                 let u = s.under(want);
+                if let (true, Some(w)) = (u != 0, self.words(a)) { if let Some(n) = self.named(want, &w.iter().copied().cycle().take(w.len() * *n as usize).collect::<Vec<_>>()) { return fit(n, PRIM, want); } }
                 if u != 0 && s.words(want) == *n && s.st.cons_tag(u) == tc::ARRAY {
                     let c = s.st.arr_component_type(u);
                     if s.words(c) == 1 && !s.st.arr_packed(u) { return fit(format!("ALL[{}]", self.expr(a, c)), PRIM, want); }
@@ -436,11 +437,20 @@ impl<'c, 'a> Ren<'c, 'a> {
 
     fn konst(&self, t: Ty, k: u16) -> String { if let Some(x) = self.const_words(t, &[k]) { x } else { self.s.const_text(t, k) } }
 
+    /// A constant by its name in the interface that `t` is from.
+    fn named(&self, t: Ty, w: &[u16]) -> Option<String> {
+        let s = self.s;
+        if w.len() as u32 != s.words(t) || w.len() == 1 || w.len() == 2 && s.const2_text(t, w[0], w[1]) == "NIL" || s.is_num(t) || self.cx.u.again { return None; }
+        let n = s.named_const(t, w)?;
+        s.used.borrow_mut().insert(n.split('.').next().unwrap_or_default().to_string());
+        Some(n)
+    }
     /// Constant words as a `t`: records and arrays as constructors.
     pub fn const_words(&self, t: Ty, w: &[u16]) -> Option<String> {
         let s = self.s;
         let u = s.under(t);
         if u == 0 { return None; }
+        if let Some(n) = self.named(t, w) { return Some(n); }
         match s.st.cons_tag(u) {
             tc::RECORD if !s.is_string_body(t) => {
                 // one variant: with its tag, as a record of the whole type
@@ -1286,6 +1296,7 @@ impl<'c, 'a> Ren<'c, 'a> {
 
     fn cat(&self, e: &E, parts: &[X], want: Ty) -> V {
         let s = self.s;
+        if want != 0 { if let Some(n) = self.words(&x(e.clone())).and_then(|w| self.named(want, &w)) { return fit(n, PRIM, want); } }
         if let Some(a) = parts.first().filter(|_| is_uint(e).is_some()) {
             if s.is_num(want) && s.words(want) == 2 { let mut x = self.card(a, ANY); x.fits = true; return x; }
             if want == 0 || !matches!(s.tag(want), tc::RECORD | tc::ARRAY) {
@@ -1298,7 +1309,14 @@ impl<'c, 'a> Ren<'c, 'a> {
             let (b, n) = (sub_e(Rc::new(e.clone()), 0, k), sub_e(Rc::new(e.clone()), k, 1));
             let card = { let u = s.under(at); if u != 0 && s.st.cons_tag(u) == tc::ARRAY { s.st.cardinality(s.st.arr_index_type(u)) } else { 0 } };
             // the whole of an array variable
-            if let E::K(c) = &n { if *c as u32 == card && card != 0 { let a = self.address(match &b { E::Lp(q) => q, b => b }, 0, false); if let Some((t, _)) = a.addr { if s.same(t, at) { return fit(format!("DESCRIPTOR[{}]", &a.s[1..]), PRIM, want); } } } }
+            if let E::K(c) = &n {
+                let a = self.address(match &b { E::Lp(q) => q, b => b }, 0, false);
+                if let Some((t, _)) = a.addr {
+                    let u = s.under(t);
+                    let all = u != 0 && s.st.cons_tag(u) == tc::ARRAY && s.st.cardinality(s.st.arr_index_type(u)) == *c as u32 && *c != 0;
+                    if s.same(t, at) && card == *c as u32 && card != 0 || all && s.alike(t, at) { return fit(format!("DESCRIPTOR[{}]", &a.s[1..]), PRIM, want); }
+                }
+            }
             let bt = { let x = self.val(&b, 0); if x.ty == 0 && x.addr.is_none() { format!("LOOPHOLE[{}, {}POINTER]", x.s, if long { "LONG " } else { "" }) } else { x.s } };
             return fit(format!("DESCRIPTOR[{bt}, {}]", self.as_int(&n, false, ANY).s), PRIM, want);
         }
@@ -1750,7 +1768,8 @@ impl<'c, 'a> Ren<'c, 'a> {
                                 let n = match (told, &*c.args[1]) { (Some(k), E::K(size)) if whole + (k * eb).div_ceil(16) == *size as u32 => num(k as u16), _ => n };
                                 let rest: Vec<X> = sets.iter().filter(|x| !matches!(&***x, E::Set(d, _) if matches!(&**d, E::Mem { off, n: 1, .. } if s.st.seq_controlled(q) && *off == ta.wd))).cloned().collect();
                                 if rest.is_empty() && !self.voidable(r) { return v(format!("{z}.NEW[{}{catch}]", match words { Some(n) => raw_type(n), None => format!("{}[{}]", self.type_op("WordSequence", "RECORD [SEQUENCE COMPUTED CARDINAL OF UNSPECIFIED]".into()), self.as_int(&c.args[1], false, ANY).s) }), PRIM, 0); }
-                                let init = if rest.is_empty() { String::new() } else { match self.new_value(r, &rest) { Some(t) if t.is_empty() => t, Some(t) => format!(" ← {t}"), None => { self.bad("a sequence's first values"); String::new() } } };
+                                let usual = |x: &X| matches!(&**x, E::Set(d, k) if matches!(&**d, E::Mem { off, n, .. } if self.first_words(r, *off as u32, *n, k)));
+                                let init = if rest.iter().all(usual) { String::new() } else { match self.new_value(r, &rest) { Some(t) if t.is_empty() => t, Some(t) => format!(" ← {t}"), None => { self.bad("a sequence's first values"); String::new() } } };
                                 return v(format!("{z}.NEW[{}[{n}]{init}{}]", s.type_text(r), catch), PRIM, want);
                             }
                         } else if words == Some(whole) {
@@ -2414,6 +2433,14 @@ impl<'c, 'a> Ren<'c, 'a> {
         // (a whole word is stored only when all of it has a value)
         known > 0 && want == k && (known == size || size % 16 != 0)
     }
+    /// Whether `v` is what these words of a record have by themselves.
+    pub fn first_words(&self, t: Ty, at: u32, n: u32, v: &X) -> bool {
+        let Some(w) = self.words(v) else { return false };
+        let (at, all) = (at as usize, self.s.words(t) as usize);
+        let (mut mask, mut val) = (vec![0u16; all], vec![0u16; all]);
+        self.default_bits(t, 0, &mut mask, &mut val, 0);
+        w.len() == n as usize && at + w.len() <= all && (0..w.len()).all(|i| mask[at + i] != 0 && val[at + i] == w[i])
+    }
     /// Whether `d ← v` is what declaring a record does by itself: a field, or
     /// all of them, getting the defaults.
     pub fn by_type(&self, d: &X, v: &X) -> bool {
@@ -2427,6 +2454,7 @@ impl<'c, 'a> Ren<'c, 'a> {
         if off == 0 && bits.is_none() && *n == s.words(ty) && self.empty(ty, v) { return true; }
         let size = bits.map_or(n * 16, |b| b.1);
         if self.filled(ty, off, size, v) { return true; }
+        if bits.is_none() && self.first_words(ty, off / 16, size / 16, v) { return true; }
         loop {
             let u = s.under(ty);
             if u == 0 || s.tag(ty) != tc::RECORD { return false; }
@@ -2460,6 +2488,30 @@ impl<'c, 'a> Ren<'c, 'a> {
             off -= f.bit;
             ty = f.ty;
         }
+    }
+    /// The words that a variable of type `t` begins with by itself, and which
+    /// of their bits have a value.
+    fn default_bits(&self, t: Ty, bit: u32, mask: &mut [u16], val: &mut [u16], depth: u32) {
+        let s = self.s;
+        if depth > 6 || s.tag(t) != tc::RECORD { return; }
+        let mut put = |bit: u32, bits: u32, w: &[u16]| {
+            if bits % 16 == 0 && bit % 16 == 0 { for (i, &k) in w.iter().enumerate() { let at = bit as usize / 16 + i; if at < mask.len() { mask[at] = 0xffff; val[at] = k; } } }
+            else if bit % 16 + bits <= 16 && w.len() == 1 {
+                let (at, sh, m) = (bit as usize / 16, 16 - bit % 16 - bits, ((1u32 << bits) - 1) as u16);
+                if at < mask.len() { mask[at] |= m << sh; val[at] = val[at] & !(m << sh) | (w[0] & m) << sh; }
+            }
+        };
+        if !s.st.se_is_cons(t) { if let Some(w) = s.type_default_words(t) { return put(bit, s.words(t) * 16, &w); } }
+        let mut inner = vec![];
+        for f in s.fields(t) {
+            if s.tag(f.ty) == tc::UNION { continue; }
+            match s.default_words(f.sei).or_else(|| s.type_default_words(f.ty)) {
+                Some(w) => put(bit + f.bit, f.bits, &w),
+                None if s.tag(f.ty) == tc::TRANSFER => put(bit + f.bit, f.bits, &vec![0; s.words(f.ty) as usize]),
+                None => inner.push(f),
+            }
+        }
+        for f in inner { if f.bit % 16 == 0 { self.default_bits(f.ty, bit + f.bit, mask, val, depth + 1); } }
     }
     /// Whether a variable of this type, with no first value in the code, has to
     /// say so: its fields have defaults, or may have none.

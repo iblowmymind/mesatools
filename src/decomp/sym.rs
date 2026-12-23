@@ -773,6 +773,41 @@ impl<'a> Sym<'a> {
         };
         own(self, s).or_else(|| self.abroad(s, own).flatten())
     }
+    /// Whether a descriptor for array `b` can be one of the array `a`: both
+    /// begin at 0 and have the same elements.
+    pub fn alike(&self, a: Ty, b: Ty) -> bool {
+        let (a, b) = (self.under(a), self.under(b));
+        let st = self.st;
+        if a == 0 || b == 0 || st.cons_tag(a) != tc::ARRAY || st.cons_tag(b) != tc::ARRAY { return false; }
+        let from = |t: Ty| { let i = self.under(st.arr_index_type(t)); if i == 0 { None } else if st.cons_tag(i) == tc::SUBRANGE { Some((st.sub_origin(i), self.under(st.sub_range_type(i)))) } else { Some((0, i)) } };
+        st.arr_packed(a) == st.arr_packed(b) && from(a).is_some() && from(a) == from(b) && self.same(st.arr_component_type(a), st.arr_component_type(b))
+    }
+    /// The constant of these words that a type's own interface has, if it has
+    /// just one: `NSFile.nullReference`.
+    pub fn named_const(&self, t: Ty, w: &[u16]) -> Option<String> {
+        if self.st.se_is_cons(t) { return None; }
+        self.abroad(t, |s, i| {
+            let st = s.st;
+            let mut found = s.ids(s.outer_ctx()).into_iter().filter(|&c| {
+                st.id_constant(c) && st.id_public(c) && !s.is_type_id(c) && st.id_type(c) == i
+                    && if st.id_extended(c) { let (k, x) = st.find_extension(c); k == ext_type::VALUE && s.tree_words(x, i, 0).is_some_and(|v| v == w) } else { w.len() == 1 && st.id_value(c) as u16 == w[0] }
+            });
+            let c = found.next()?;
+            if found.next().is_some() { return None; }
+            Some(s.qualified(c))
+        }).flatten()
+    }
+    /// The same for the default of a type.
+    pub fn type_default_words(&self, s: SEIndex) -> Option<Vec<u16>> {
+        if self.st.se_is_cons(s) { return None; }
+        let own = |s: &Sym, i: SEIndex| -> Option<Vec<u16>> {
+            if !s.st.id_extended(i) { return None; }
+            let (k, t) = s.st.find_extension(i);
+            if k != ext_type::DEFAULT { return None; }
+            s.tree_words(t, s.st.id_info(i), 0)
+        };
+        own(self, s).or_else(|| self.abroad(s, own).flatten())
+    }
     fn tree_words(&self, t: Link, ty: Ty, d: u32) -> Option<Vec<u16>> {
         let st = self.st;
         if d > 8 { return None; }
@@ -788,6 +823,28 @@ impl<'a> Sym<'a> {
             L::Subtree(n) if n != 0 => match st.tn_name(n) {
                 nn::MWCONST | nn::CAST | nn::LOOPHOLE => self.tree_words(st.son(n, 1), ty, d + 1)?,
                 nn::NIL => vec![0; self.words(ty) as usize],
+                nn::LENGTHEN if matches!(st.son(n, 1).kind(), L::Subtree(m) if m != 0 && st.tn_name(m) == nn::NIL) => vec![0; self.words(ty) as usize],
+                nn::ALL if self.tag(ty) == tc::ARRAY => {
+                    let c = st.arr_component_type(self.under(ty));
+                    let w = if self.words(c) == 0 { return None } else { self.tree_words(st.son(n, 2), c, d + 1)? };
+                    if self.words(ty) as usize % w.len() != 0 { return None; }
+                    w.iter().copied().cycle().take(self.words(ty) as usize).collect()
+                }
+                nn::CONSTRUCT => {
+                    let fs = self.fields(ty);
+                    let l = st.son(n, 2);
+                    let items: Vec<Link> = match l.kind() { L::Subtree(m) if m != 0 && st.tn_name(m) == nn::LIST => (1..=st.son_count(m)).map(|i| st.son(m, i)).collect(), _ => vec![l] };
+                    if items.len() != fs.len() { return None; }
+                    let mut v = vec![0u16; self.words(ty) as usize];
+                    for (f, x) in fs.iter().zip(items) {
+                        let w = self.tree_words(x, f.ty, d + 1)?;
+                        let at = f.bit as usize / 16;
+                        if f.bits % 16 == 0 && f.bit % 16 == 0 { for (i, k) in w.iter().enumerate() { *v.get_mut(at + i)? = *k; } }
+                        else if w.len() == 1 && f.bit % 16 + f.bits <= 16 { *v.get_mut(at)? |= w[0] << (16 - f.bit % 16 - f.bits); }
+                        else { return None; }
+                    }
+                    v
+                }
                 _ => return None,
             },
             _ => return None,
