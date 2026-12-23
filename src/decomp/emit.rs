@@ -202,7 +202,7 @@ impl<'c, 'a> M<'c, 'a> {
         super::inl::calls(self.cx, &mut p);
         far_strings(&mut p, outer);
         if let Kind::Catch(k) = kind { self.caught.borrow_mut().insert(k, p.clone()); }
-        let extra = Extra { catches: phrases, enables: en.iter().map(|e| (e.catch, e.lo, e.hi)).collect(), spill: Default::default() };
+        let extra = Extra { catches: phrases, enables: en.iter().map(|e| (e.catch, e.lo, e.hi)).collect(), results: lift::result_vars(self.s, b).into_iter().map(|f| f.sei).collect(), spill: Default::default() };
         let mut t = tree::build(&p.b, &extra);
         // a loop that turned out not to be a FOR has its value in the variable
         for _ in 0..4 {

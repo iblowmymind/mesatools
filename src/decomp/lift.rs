@@ -129,6 +129,13 @@ pub fn has_inner(s: &Sym, b: u32) -> bool {
     sons(s, b).into_iter().any(|c| if s.st.bb_kind(c) == body::CALLABLE && s.st.bb_nesting(c) != body::CATCH { !s.st.bb_inline(c) } else { has_inner(s, c) })
 }
 
+pub fn result_vars(s: &Sym, b: u32) -> Vec<Field> {
+    if b == NO_BODY { return vec![]; }
+    let u = s.under(s.st.bb_io_type(b));
+    if u == 0 || s.st.cons_tag(u) != tc::TRANSFER { return vec![]; }
+    let r = s.under(s.st.xfer_type_out(u));
+    if r != 0 && s.st.cons_tag(r) == tc::RECORD { s.vars(s.st.rec_field_ctx(r)) } else { vec![] }
+}
 pub fn arg_vars(s: &Sym, b: u32) -> Vec<Field> {
     let t = s.st.bb_io_type(b);
     let u = s.under(t);

@@ -67,6 +67,8 @@ pub struct Extra {
     pub catches: BTreeMap<u32, Vec<A>>,
     /// Catch index, and the pcs it covers; inner ones last.
     pub enables: Vec<(u32, usize, usize)>,
+    /// The variables that are the procedure's results.
+    pub results: BTreeSet<crate::mesac::symtab::SEIndex>,
     /// Statements that could not be told apart by an ENABLE's range.
     pub spill: std::cell::Cell<bool>,
 }
@@ -467,7 +469,7 @@ impl Ctx<'_> {
         if self.header[t] && self.pos[t] <= self.pos[from] { return true; }
         // (the compiler makes one of several RETURNs of the same value, and
         // tests that go to it no longer tell)
-        match &self.b[t].t { T::Ret(v) if self.b[t].s.len() < 3 => v.is_empty() && (self.label[t] || self.b[t].s.is_empty()), _ => self.label[t] }
+        match &self.b[t].t { T::Ret(v) if self.b[t].s.len() < 3 => v.iter().all(|e| matches!(&**e, E::Loc { lvl: 0, v, .. } if self.extra.results.contains(v))) && self.label[t] || v.is_empty() && self.b[t].s.is_empty(), _ => self.label[t] }
     }
     fn catch(&self, e: &X, v: &mut Vec<A>) {
         e.count(&mut |e| if let E::Call(c) = e { if let Some(k) = c.catch { v.push(A::Catch(k, self.extra.catches.get(&k).cloned().unwrap_or_default())); } });
