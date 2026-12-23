@@ -223,11 +223,12 @@ fn signals(cx: &Cx, p: &mut Proc) {
     }
 }
 
-/// A word stored and copied on to the words after it: `ALL[x]`.
+/// A word stored and copied on to the words after it: `ALL[x]`, unless those
+/// are another variable's (`i, j: CARDINAL ← 0`).
 fn fills(p: &mut Proc) {
     // the word, the destination of the copy, and its source, as one
     let whole = |a: &E, b: &E, c: &E| -> Option<E> { match (a, b, c) {
-        (E::Loc { lvl, wd, n: 1, v }, E::Loc { lvl: l2, wd: w2, n, .. }, E::Loc { lvl: l3, wd: w3, n: n3, .. }) if lvl == l2 && l2 == l3 && wd == w3 && *w2 == wd + 1 && n == n3 => Some(E::Loc { lvl: *lvl, wd: *wd, n: n + 1, v: *v }),
+        (E::Loc { lvl, wd, n: 1, v }, E::Loc { lvl: l2, wd: w2, n, v: v2 }, E::Loc { lvl: l3, wd: w3, n: n3, .. }) if (*v == *v2 || *v == 0 || *v2 == 0) && lvl == l2 && l2 == l3 && wd == w3 && *w2 == wd + 1 && n == n3 => Some(E::Loc { lvl: *lvl, wd: *wd, n: n + 1, v: *v }),
         (E::Glo { wd, n: 1 }, E::Glo { wd: w2, n }, E::Glo { wd: w3, n: n3 }) if wd == w3 && *w2 == wd + 1 && n == n3 => Some(E::Glo { wd: *wd, n: n + 1 }),
         (E::Mem { p, off, n: 1 }, E::Mem { p: p2, off: o2, n }, E::Mem { p: p3, off: o3, n: n3 }) if p == p2 && p == p3 && off == o3 && *o2 == off + 1 && n == n3 => Some(E::Mem { p: p.clone(), off: *off, n: n + 1 }),
         _ => None,
