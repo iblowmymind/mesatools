@@ -1752,6 +1752,19 @@ fn for_loop(id: usize, head: &Head, body: &[A], before: &[A]) -> Option<(Head, V
             _ => (None, 0),
         };
         if let (Some(c), Some(A::S(_, S::Set(v, next)))) = (c, body.get(k)) {
+            // (or with the value on the stack: `t ← n; WHILE t > a DO v ← t - 1; ...; t ← v ENDLOOP`)
+            if let (E::Bin { op: Op::Le, a, b: lo, .. }, E::Tmp { id: tid, .. }, E::Loc { lvl: 0, n: 1, v: 1.., .. }, true, Some(A::S(_, S::Set(t2, back)))) = (&*c, &**t, &**v, step(next) == Some((t.clone(), true)), body.last()) {
+                let mut rest = body[k + 1..body.len().max(k + 2) - 1].to_vec();
+                if let Some(A::Block(l, b, h)) = rest.last().cloned() { if h.is_empty() {
+                    let mut b2 = b;
+                    swap(&mut b2, &A::Goto(l), &A::Next(id), false);
+                    if count(&b2, &A::Goto(l)) == 0 { rest.pop(); rest.extend(b2); }
+                } }
+                if a == t && t2 == t && back == v && !sets(&rest, v) && uses(&rest, *tid) == 0 && lo.uses_tmp(*tid) == 0 {
+                    let cond = until_first(&mut rest, id);
+                    return Some((Head::For { v: v.clone(), a: init.clone(), b: lo.clone(), closed: false, down: true, cond }, rest));
+                }
+            }
             if let (E::Bin { op: Op::Le, a, b: lo, .. }, true) = (&*c, v == t && step(next) == Some((t.clone(), true))) {
                 let mut rest = body[k + 1..].to_vec();
                 if a == t && !sets(&rest, t) && !lo.any(&mut |e| *e == **t) {
