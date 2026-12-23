@@ -638,6 +638,11 @@ impl<'c, 'a> M<'c, 'a> {
             Ok((m, i, w)) => { main = m; inits = i; with = w; }
             Err(e) => { self.failed.push((self.u.name.clone(), e.to_string())); main.push(format!("  -- NOT DECOMPILED: the main body: {e}")); }
         }
+        // `A, B: ERROR = CODE`: the numbers of signals declared together go down
+        for w in ids.windows(2) {
+            let mine = |id: SEIndex| self.cx.signals.values().any(|&k| k == id);
+            if mine(w[0]) && mine(w[1]) && st.id_public(w[0]) == st.id_public(w[1]) && s.type_text(st.id_type(w[0])) == s.type_text(st.id_type(w[1])) && st.id_value(w[1]) & 0xFF < st.id_value(w[0]) & 0xFF { with.insert(w[1]); }
+        }
         for &id in &ids {
             let t = st.id_type(id);
             let name = s.id(id);

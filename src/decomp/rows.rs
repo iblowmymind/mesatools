@@ -168,6 +168,17 @@ fn whole(cx: &Cx, s: &super::sym::Sym, p: &X, sets: &[(u32, u32, X)], raw: bool)
             }
         }
     }
+    // the variant part of a record that begins before it
+    for from in (first.saturating_sub(16).max(1)..first).rev() {
+        for n in end - from..end - from + 4 {
+            let d = x(mem(p.clone(), from, n));
+            let Some(pl) = cx.place(&d, 0) else { continue };
+            if pl.ty == 0 || s.tag(pl.ty) != tc::RECORD || s.words(pl.ty) != n { continue; }
+            let Some(part) = s.fields(pl.ty).into_iter().rfind(|f| s.tag(f.ty) == tc::UNION).filter(|f| f.bit == (first - from) * 16) else { continue };
+            let st: Vec<(u32, u32, X)> = sets.iter().map(|k| (k.0 - from * 16, k.1, k.2.clone())).collect();
+            if Ren::new(cx, s).variant_part(pl.ty, &st).is_some() { return Some(S::Set(d, x(E::Row { t: part.ty, st, n }))); }
+        }
+    }
     if !raw { return None; }
     // words side by side
     let mut at = sets[0].0;

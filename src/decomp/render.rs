@@ -1699,6 +1699,9 @@ impl<'c, 'a> Ren<'c, 'a> {
                                 let tag = s.st.seq_tag_sei(q);
                                 // the tag is stored for it
                                 let ta = crate::mesac::symops::BitAddress::from_unspec(s.st.id_value(tag));
+                                // (and tells the count of a packed one, which its size does not)
+                                let told = sets.iter().find_map(|x| match &**x { E::Set(d, k) if s.st.seq_controlled(q) && eb < 16 && matches!(&**d, E::Mem { off, n: 1, .. } if *off == ta.wd) => if let E::K(k) = &**k { Some(*k as u32) } else { None }, _ => None });
+                                let n = match (told, &*c.args[1]) { (Some(k), E::K(size)) if whole + (k * eb).div_ceil(16) == *size as u32 => num(k as u16), _ => n };
                                 let rest: Vec<X> = sets.iter().filter(|x| !matches!(&***x, E::Set(d, _) if matches!(&**d, E::Mem { off, n: 1, .. } if s.st.seq_controlled(q) && *off == ta.wd))).cloned().collect();
                                 if rest.is_empty() && !self.voidable(r) { return v(format!("{z}.NEW[{}{catch}]", match words { Some(n) => raw_type(n), None => format!("{}[{}]", self.type_op("WordSequence", "RECORD [SEQUENCE COMPUTED CARDINAL OF UNSPECIFIED]".into()), self.as_int(&c.args[1], false, ANY).s) }), PRIM, 0); }
                                 let init = if rest.is_empty() { String::new() } else { match self.new_value(r, &rest) { Some(t) if t.is_empty() => t, Some(t) => format!(" ← {t}"), None => { self.bad("a sequence's first values"); String::new() } } };
@@ -2437,9 +2440,12 @@ impl<'c, 'a> Ren<'c, 'a> {
                     }
                 }
                 if let (E::Row { t: NO_TYPE, st, .. }, E::Mem { p, off, .. }) = (&**x, &**d) {
-                    let to = if *off == 0 { p.clone() } else { Rc::new(E::Bin { op: Op::Add, num: Num::Any, w: p.words(), a: p.clone(), b: Rc::new(if p.words() == 1 { E::K(*off as u16) } else { E::KK(*off) }) }) };
                     let (t, r) = self.widths(st);
-                    return vec![format!("LOOPHOLE[{}, {}POINTER TO {t}]^ ← {r}", self.expr(&to, 0), if p.words() == 2 { "LONG " } else { "" })];
+                    let l = if p.words() == 2 { "LONG " } else { "" };
+                    if *off == 0 { return vec![format!("LOOPHOLE[{}, {l}POINTER TO {t}]^ ← {r}", self.expr(p, 0))]; }
+                    // (that far into a record, so that the code is the same)
+                    let at = self.type_op(&format!("At{off}{t}"), format!("RECORD [a: ARRAY [0..{off}) OF CARDINAL, f: {t}]"));
+                    return vec![format!("LOOPHOLE[{}, {l}POINTER TO {at}].f ← {r}", self.expr(p, 0))];
                 }
                 // a record some of which stays as it was, and can't be left out
                 if let (E::Row { t, st, .. }, E::Loc { .. } | E::Glo { .. } | E::Mem { .. }) = (&**x, &**d) {
