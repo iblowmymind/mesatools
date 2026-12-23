@@ -759,7 +759,7 @@ impl<'a> Sym<'a> {
                         let v: Option<Vec<String>> = items.iter().map(|&x| self.tree_text(x, c, d + 1)).collect();
                         Some(format!("[{}]", v?.join(", ")))
                     }
-                    nn::LENGTHEN => k(1, info).or_else(|| k(1, 0)),
+                    nn::LENGTHEN => k(1, info).or_else(|| k(1, 0)).map(|t| if t == "NIL" && self.words(ty) == 2 && self.is_num(ty) { "LONG[NIL]".into() } else { t }),
                     nn::CAST | nn::PAD | nn::CHOP | nn::MWCONST => k(1, ty),
                     nn::LOOPHOLE => Some(format!("LOOPHOLE[{}]", k(1, 0)?)),
                     nn::PLUS => bin("+"), nn::MINUS => bin("-"), nn::TIMES => bin("*"), nn::DIV => bin("/"), nn::MOD => bin("MOD"),

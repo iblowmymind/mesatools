@@ -152,7 +152,11 @@ fn names(p: &mut Proc) {
     fn go(e: &X) -> X {
         let e = x(e.map(&mut go));
         match &*e {
-            E::Cat(v) => if let [d, z] = &v[..] { if let (E::PDesc(_), E::K(0)) = (&**d, &**z) { return d.clone(); } },
+            E::Cat(v) => if let [d, z] = &v[..] {
+                // (one of several, too)
+                fn all(e: &X) -> bool { match &**e { E::PDesc(_) => true, E::Cond { a, b, .. } => all(a) && all(b), _ => false } }
+                if matches!(**z, E::K(0)) && all(d) { return d.clone(); }
+            },
             E::Call(c) if matches!(c.to, Callee::Sys(0o40..=0o45)) => if let Some(E::Cat(v)) = c.args.last().map(|a| &**a) {
                 if let [g, k] = &v[..] { if let (E::GA { wd: 0 | 1, .. }, E::K(k)) = (&**g, &**k) {
                     let mut c = (**c).clone();

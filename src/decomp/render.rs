@@ -705,7 +705,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                     if p == Some(!g) || p.is_none() && q != Some(g) && g { x = seen(&self.expr(a, 0)); }
                     if q == Some(!g) { y = seen(&self.expr(b, 0)); }
                     // a constant with the sign bit is negative beside a signed number
-                    if let (true, E::KK(k)) = (g, &**b) { if (*k as i32) < 0 { y = if *k == 1 << 31 { "FIRST[LONG INTEGER]".into() } else { (*k as i32).to_string() }; } }
+                    if let (true, E::KK(k)) = (g, &**b) { if (*k as i32) < 0 { y = if *k == 1 << 31 { "FIRST[LONG INTEGER]".into() } else if *k as i32 == -32768 { "FIRST[INTEGER]".into() } else { (*k as i32).to_string() }; } }
                 }
                 return fit(format!("{x} {sign} {y}"), REL, T_BOOL);
             }
@@ -1571,6 +1571,8 @@ impl<'c, 'a> Ren<'c, 'a> {
                     let z = self.at(&c.args[0], 0, PRIM);
                     let p = self.expr(&c.args[1], 0);
                     let p = if p.starts_with('@') { p } else { format!("@{p}") };
+                    // (what holds the pointer may be of any type)
+                    let p = match &*c.args[1] { E::K(_) => p, _ => match self.val(&c.args[1], 0).addr.map(|a| a.0) { Some(t) if s.is_num(t) => format!("LOOPHOLE[{p}, {}POINTER TO LONG POINTER]", if c.args[1].words() == 2 { "LONG " } else { "" }), _ => p } };
                     // (BASE[x] is no variable to the parser, but x.BASE is)
                     let p = match p.strip_prefix("@BASE[").and_then(|q| q.strip_suffix(']')) { Some(q) => format!("@{q}.BASE"), None => p };
                     v(format!("{z}.FREE[{p}{}]", catch), PRIM, 0)
