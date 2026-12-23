@@ -518,7 +518,15 @@ impl Ctx<'_> {
             T::Switch(e, ts, d) => {
                 let (e, low) = from_low(e);
                 let mut arms: Vec<(usize, Vec<X>)> = vec![];
-                for (i, &t) in ts.iter().enumerate() { if t == *d { continue; } let kx = x(E::K(low.wrapping_add(i as u16))); match arms.iter_mut().find(|a| a.0 == t) { Some(a) => a.1.push(kx), None => arms.push((t, vec![kx])) } }
+                // (the table goes from the least value named to the greatest: an
+                // end of it that goes where ENDCASE does has an arm all the same)
+                // (and enough others that a table is worth it)
+                let named = |i: usize| ts[i] != *d || i == 0 || i + 1 == ts.len();
+                let mut short = ((ts.len() + 5) / 3 + 1).saturating_sub((0..ts.len()).filter(|&i| named(i)).count());
+                for (i, &t) in ts.iter().enumerate() {
+                    if t == *d { if !(self.label[*d] || self.header[*d] && self.pos[*d] <= self.pos[k]) { continue; } if !named(i) { if short == 0 { continue; } short -= 1; } }
+                    let kx = x(E::K(low.wrapping_add(i as u16))); match arms.iter_mut().find(|a| a.0 == t) { Some(a) => a.1.push(kx), None => arms.push((t, vec![kx])) }
+                }
                 // the arms stand in the code as they do in the source
                 // (one that only leaves has no code of its own there)
                 let (away, mut own): (Vec<_>, Vec<_>) = arms.into_iter().partition(|a| self.label[a.0] || self.b[a.0].s.is_empty() && matches!(self.b[a.0].t, T::Ret(_) | T::Jump(_)));

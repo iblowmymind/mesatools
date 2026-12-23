@@ -1392,6 +1392,13 @@ fn diamonds(p: &mut Proc, all: bool) -> bool {
                 let mut arms: Vec<_> = arms.into_iter().zip(at).collect();
                 arms.sort_by_key(|a| p.b[a.1].pc);
                 let mut arms: Vec<_> = arms.into_iter().map(|a| a.0).collect();
+                // what a table has named for certain, where that is as ENDCASE
+                if matches!(&*dv, E::K(_) | E::KK(_) | E::Loc { .. } | E::Glo { .. }) || dv.words() == 0 {
+                    let named = |i: usize| ts[i] != d || i == 0 || i + 1 == ts.len();
+                    let mut short = ((ts.len() + 5) / 3 + 1).saturating_sub((0..ts.len()).filter(|&i| named(i)).count());
+                    let too: Vec<X> = (0..ts.len()).filter(|&i| ts[i] == d && (named(i) || short > 0 && { short -= 1; true })).map(|i| x(E::K(i as u16))).collect();
+                    if !too.is_empty() { arms.push((too, dv.clone())); }
+                }
                 let (v, low) = from_low(&v);
                 for a in &mut arms { for k in &mut a.0 { if let E::K(n) = **k { *k = x(E::K(low.wrapping_add(n))); } } }
                 let n = t.words();
