@@ -475,7 +475,7 @@ pub fn round(p: &Proc) -> Vec<u32> {
 pub fn settle(cx: &Cx, p: &mut Proc, these: &[u32]) -> bool {
     let mut ch = false;
     while coalesce(p, these) { ch = true; }
-    if ch { while dead(p) | inline(p) {} types(cx, p); }
+    if ch { while dead(p) | inline(p) | thread(p) {} types(cx, p); }
     ch
 }
 /// A temporary replaced in a statement, also where it is set.
