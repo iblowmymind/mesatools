@@ -477,7 +477,16 @@ impl<'c, 'a> Lifter<'c, 'a> {
                     if s.len() < want { bail!("nothing to recover at {:#x}", leaders[b]) }
                     got.push(s[..want].to_vec());
                 }
-                let same = !later && got.iter().all(|g| g.iter().zip(&got[0]).all(|(a, b)| a.k == b.k && a.n == b.n && a.e == b.e));
+                // `v ← IF c THEN a ELSE ERROR`: the value waits while the code goes around the ERROR
+                let around = done.len() == 1 && sp > 0 && {
+                    let p = done[0];
+                    let i = &f.insts[&last[p]];
+                    let next = last[p] + i.len;
+                    is_goto(&i.name) && preds[p].len() == 1 && next < leaders[b] && leaders.binary_search(&next).is_ok_and(|e| f.insts.get(&last[e]).is_some_and(|k| never_returns(k) && last[e] + k.len == leaders[b]))
+                };
+                let before = |s: &Slot| !around || s.at < leaders[done[0]];
+                let around = around && !got[0].iter().all(before);
+                let same = !later && !around && got.iter().all(|g| g.iter().zip(&got[0]).all(|(a, b)| a.k == b.k && a.n == b.n && a.e == b.e));
                 if same { self.st = exits[done[0]].as_ref().unwrap().0.clone(); if done.len() > 1 { self.st.truncate(want.max(sp)); } self.sp = sp; }
                 else if want == 0 { self.st = vec![]; self.sp = 0; }
                 else {
@@ -494,7 +503,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
                     for w in cuts.windows(2) {
                         let nw = (w[1] - w[0]) as u32;
                         // what was there before the ways parted is still there
-                        if !later && (w[0]..w[1]).all(|i| got.iter().all(|g| (g[i].k, g[i].n, g[i].at) == (got[0][i].k, got[0][i].n, got[0][i].at) && g[i].e == got[0][i].e)) {
+                        if !later && (w[0]..w[1]).all(|i| before(&got[0][i]) && got.iter().all(|g| (g[i].k, g[i].n, g[i].at) == (got[0][i].k, got[0][i].n, got[0][i].at) && g[i].e == got[0][i].e)) {
                             self.st.extend(got[0][w[0]..w[1]].iter().cloned());
                             ts.push(join(&got[0][w[0]..w[1]]));
                             continue;

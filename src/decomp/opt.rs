@@ -27,7 +27,7 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
     halves(cx, p);
     let mut first = true;
     for _ in 0..200 {
-        let mut again = dead(p);
+        let mut again = dead(p) | or_errors(p);
         // `v ← 1; IF v` rather than `v ← 1; IF 1`
         if first { again |= copies(p); }
         first = false;
@@ -1465,6 +1465,27 @@ fn diamonds(p: &mut Proc, all: bool) -> bool {
                 return true;
             }
             _ => {}
+        }
+    }
+    false
+}
+
+/// `v ← IF c THEN a ELSE ERROR`, whose ERROR lies between the value and what
+/// goes on with it; `IF NOT c THEN ERROR; v ← a` has it before.
+fn or_errors(p: &mut Proc) -> bool {
+    let pr = preds(&p.b);
+    let live = reach(&p.b);
+    let err = |q: usize| match &p.b[q] { Block { s, t: T::Never, x, .. } if x.is_empty() => match &s[..] { [(_, S::Do(e))] if is_error(e) => Some(e.clone()), _ => None }, _ => None };
+    for i in 0..p.b.len() {
+        let T::If(c, a, b) = &p.b[i].t else { continue };
+        if !live[i] || a == b { continue; }
+        for (c, a, b) in [(c.clone(), *a, *b), (not(c), *b, *a)] {
+            let (Some((t, v, j)), Some(e)) = (sets_tmp(&p.b[a]), err(b)) else { continue };
+            if pr[a].len() != 1 || pr[b].len() != 1 || pr[j].len() != 1 || !(p.b[a].pc < p.b[b].pc && p.b[b].pc < p.b[j].pc) { continue; }
+            let (pc, n) = (p.b[b].pc, t.words());
+            p.b[i].s.push((pc, S::Set(t, x(E::Cond { c, a: v, b: e, n }))));
+            p.b[i].t = T::Jump(j);
+            return true;
         }
     }
     false

@@ -1003,6 +1003,12 @@ fn tidy(v: Vec<A>, fresh: &mut Seen) -> Vec<A> {
             A::Select(e, arms, d) => {
                 let mut arms: Vec<_> = arms.into_iter().map(|(k, b)| (k, tidy(b, fresh))).collect();
                 let mut d = tidy(d, fresh);
+                // `= 1 => a; <= 1 => NULL; ENDCASE => b`: `= 1 => a; > 1 => b; ENDCASE`
+                if let (true, false, Some((ks, b))) = (arms.len() > 1, d.is_empty(), arms.last_mut()) {
+                    if let ([k], true) = (&mut ks[..], b.is_empty()) {
+                        if matches!(&**k, E::Bin { op: Op::Lt | Op::Le | Op::Gt | Op::Ge, .. }) { *k = not(k); *b = std::mem::take(&mut d); }
+                    }
+                }
                 // `ENDCASE => {IF x = 3 AND c THEN RETURN[a]; RETURN[b]}`
                 if let [A::If(c, a, b), last] = &d[..] {
                     if let (E::AndIf(p, q), true) = (&**c, b.is_empty() && plain(last)) { if let (true, Some((v, ks))) = (kept(p), tests(p)) { if v == e {
