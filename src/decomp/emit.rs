@@ -358,6 +358,20 @@ impl<'c, 'a> M<'c, 'a> {
         if b == lift::NO_BODY { return vec![]; }
         lift::blocks_of(self.s, b).into_iter().filter(|&c| lift::has_inner(self.s, c)).flat_map(|c| self.s.vars(self.s.st.bb_local_ctx(c))).filter(|f| !f.name.is_empty()).collect()
     }
+    /// Names for the variables of blocks that are declared with the
+    /// procedure's own, where one of those has the name already.
+    fn name_hoisted(&self, b: u32) {
+        let hoisted = self.hoisted(b);
+        if hoisted.is_empty() { return; }
+        let mut taken: HashSet<String> = lift::arg_vars(self.s, b).into_iter().chain(self.s.vars(self.s.st.bb_local_ctx(b))).map(|f| f.name).collect();
+        let all: HashSet<&String> = hoisted.iter().map(|f| &f.name).collect();
+        for f in &hoisted {
+            if taken.insert(f.name.clone()) { continue; }
+            let n = (2..).map(|k| format!("{}{k}", f.name)).find(|n| !taken.contains(n) && !all.contains(n)).unwrap();
+            taken.insert(n.clone());
+            self.r.names.borrow_mut().insert(f.sei, n);
+        }
+    }
     /// Types and signals declared in a procedure.
     fn local_types(&self, c: u32, pad: &str) -> Vec<String> {
         let s = self.s;
@@ -495,7 +509,7 @@ impl<'c, 'a> M<'c, 'a> {
         let pad = "  ".repeat(ind);
         let b = lift::body_of(s, Kind::Proc(e));
         let mut nested = vec![];
-        if b != lift::NO_BODY { for (i, k) in self.inner(b) { nested.extend(self.proc_decl(i, k, ind + 1)); } }
+        if b != lift::NO_BODY { self.name_hoisted(b); for (i, k) in self.inner(b) { nested.extend(self.proc_decl(i, k, ind + 1)); } }
         self.procs += 1;
         let r = self.proc_text(e, ind + 1, nested.clone());
         let attr = if b == lift::NO_BODY { "" } else if s.st.bb_entry(b) { "ENTRY " } else if s.st.bb_internal(b) { "INTERNAL " } else { "" };
@@ -514,7 +528,7 @@ impl<'c, 'a> M<'c, 'a> {
                     let mut vars: Vec<Field> = s.vars(s.st.bb_local_ctx(b)).into_iter().filter(|f| !f.name.is_empty()).collect();
                     let mut ctxs = vec![s.st.bb_local_ctx(b)];
                     if !nested.is_empty() { ctxs.extend(lift::blocks_of(s, b).into_iter().map(|c| s.st.bb_local_ctx(c))); }
-                    for &c in &ctxs[1..] { for f in s.vars(c) { if !f.name.is_empty() && !vars.iter().any(|v| v.name == f.name) { vars.push(f); } } }
+                    for &c in &ctxs[1..] { for f in s.vars(c) { if !f.name.is_empty() && !vars.iter().any(|v| self.r.id(v.sei) == self.r.id(f.sei)) { vars.push(f); } } }
                     for c in ctxs { for l in self.local_types(c, &format!("{pad}  ")) { if !v.contains(&l) { v.push(l); } } }
                     for d in self.r.with_inits(&vars, &[]).0 { v.push(format!("{pad}  {d};")); }
                 }

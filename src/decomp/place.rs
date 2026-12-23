@@ -326,9 +326,12 @@ impl<'a> Cx<'a> {
                 }
                 E::GA { wd, .. } => {
                     let at = at + *wd as i64 * 16;
-                    for near in [true, false] {
-                        for g in &self.globals {
-                            if near != ((g.bit as i64) <= at && at < (g.bit + g.bits.max(1)) as i64) { continue; }
+                    let mut all: Vec<&super::sym::Field> = self.globals.iter().collect();
+                    // (`a[i][j - 1]` can be in the variable before)
+                    if d.len() > 1 { all.sort_by_key(|g| (g.bit as i64 - at).abs()); }
+                    for near in if d.len() > 1 { vec![false] } else { vec![true, false] } {
+                        for g in all.iter() {
+                            if d.len() < 2 && near != ((g.bit as i64) <= at && at < (g.bit + g.bits.max(1)) as i64) { continue; }
                             if let Some(p) = self.var_place(g.sei, at, bits, &d, want) { return Some(p); }
                         }
                     }
@@ -540,7 +543,9 @@ impl<'a> Cx<'a> {
         for (j, (e, sc)) in d.iter().enumerate() {
             if *sc as i64 != eb { continue; }
             let rest: Vec<(X, u32)> = d.iter().enumerate().filter(|(q, _)| *q != j).map(|(_, v)| v.clone()).collect();
-            go(Some(e.clone()), at.div_euclid(eb) + lo, at.rem_euclid(eb), &rest);
+            // the word before an element is of the next element's `[j - 1]`
+            let (i, r) = (at.div_euclid(eb), at.rem_euclid(eb));
+            if !rest.is_empty() && r > 0 && r == eb - 16 { go(Some(e.clone()), i + 1 + lo, r - eb, &rest); } else { go(Some(e.clone()), i + lo, r, &rest); }
             return;
         }
         // the index of an inner array
