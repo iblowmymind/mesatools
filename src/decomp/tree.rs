@@ -186,6 +186,7 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
     outer_loops(&mut v, None, &mut BTreeMap::new(), &mut fresh.label);
     between(&mut v, &b.iter().flat_map(|b| b.s.iter().map(|s| s.0)).collect());
     early(&mut v, None, &c.early.borrow(), &extra.results, &mut fresh.label);
+    heads(&mut v, b);
     // one phrase is written the same everywhere
     for k in single {
         let mut first: Option<Vec<A>> = None;
@@ -1551,6 +1552,64 @@ fn heading(id: usize, head: Head, mut body: Vec<A>, before: &mut [A]) -> (Head, 
 }
 fn until(c: X) -> Head { if matches!(&*c, E::Bin { op, .. } if *op != Op::Eq) || matches!(&*c, E::Not(_)) { Head::While(not(&c)) } else { Head::Until(c) } }
 
+/// `UNTIL (v ← f[]) = NIL DO`, where the code leaves the loop with the jump
+/// that the test is, and `DO IF v = NIL THEN EXIT;`, where it doesn't.
+fn heads(v: &mut Vec<A>, b: &[Block]) {
+    let mut i = 0;
+    while i < v.len() {
+        let last = i + 1 == v.len();
+        let mut after = None;
+        match &mut v[i] {
+            A::Loop(id, h, body) => {
+                let k = b.get(*id).filter(|k| k.way != Way::Unknown);
+                let way = k.map_or(Way::Unknown, |k| k.way);
+                let out = |a: &[A]| is_exit(a, *id) || matches!(a, [A::Ret(..)]) && count(&[A::Block(0, body.clone(), vec![])], &A::Exit(*id)) == 0;
+                let found = match (&*h, &body[..], way) {
+                    (Head::Ever, [A::If(c, a, e), ..], Way::Falls) if e.is_empty() && k.is_some_and(|k| k.s.is_empty()) && behind(a, &body[1..]) && out(a) => Some((1, c.clone(), a.clone())),
+                    (Head::Ever, [A::S(_, S::Set(d, x1)), A::If(c, a, e), ..], Way::Falls) if e.is_empty() && k.is_some_and(|k| k.s.len() == 1) && (is_exit(a, *id) || behind(a, &body[2..])) && out(a) && !matches!(&**d, E::Tmp { .. }) => first(c, d, &x(E::Set(d.clone(), x1.clone()))).map(|c| (2, c, a.clone())),
+                    _ => None,
+                };
+                if let Some((n, c, a)) = found {
+                    // (what RETURNs without a value at the end is just the end)
+                    if n == 2 || !a.is_empty() {
+                        body.drain(..n);
+                        *h = until(c);
+                        if let [A::Ret(_, r)] = &a[..] { if !(last && r.is_empty()) { after = Some(a[0].clone()); } }
+                    }
+                } else if way == Way::Leaves {
+                    let c = match h { Head::Until(c) => Some(c.clone()), Head::While(c) => Some(not(c)), Head::Seq { cond, .. } => cond.clone(), _ => None };
+                    if let Some(c) = c {
+                        match h { Head::Seq { cond, .. } => *cond = None, h => *h = Head::Ever }
+                        body.insert(0, A::If(c, vec![A::Exit(*id)], vec![]));
+                    }
+                }
+                heads(body, b);
+            }
+            A::If(_, a, c) | A::Block(_, a, c) => { heads(a, b); heads(c, b); }
+            A::Enable(_, a) | A::Scope(_, a) | A::Catch(_, a) => heads(a, b),
+            A::Select(_, arms, d) => { for a in arms { heads(&mut a.1, b); } heads(d, b); }
+            _ => {}
+        }
+        if let Some(a) = after { v.insert(i + 1, a); }
+        i += 1;
+    }
+}
+/// Whether the RETURN `a` stands after `body`.
+fn behind(a: &[A], body: &[A]) -> bool { matches!(a, [r @ A::Ret(..)] if body.iter().all(|k| { let p = pcs(k, false); p.0 == usize::MAX || p.1 < pcs(r, false).0 })) }
+/// `c` with `new` for the variable `d` that it reads first, and only once.
+fn first(c: &X, d: &X, new: &X) -> Option<X> {
+    let mut n = 0;
+    c.count(&mut |e| if *e == **d { n += 1; });
+    if n != 1 { return None; }
+    fn go(e: &X, d: &X, new: &X) -> Option<X> {
+        if e == d { return Some(new.clone()); }
+        let kids = e.kids();
+        let k = go(kids.first()?, d, new)?;
+        let mut at = 0;
+        Some(x(e.map(&mut |q| { at += 1; if at == 1 { k.clone() } else { q.clone() } })))
+    }
+    go(c, d, new)
+}
 fn uses(v: &[A], id: u32) -> u32 {
     let mut n = 0;
     each(v, &mut |e| n += e.uses_tmp(id));
