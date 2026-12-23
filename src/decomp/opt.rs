@@ -1289,9 +1289,20 @@ fn shorts(p: &mut Proc) -> bool {
     for i in 0..p.b.len() {
         let T::If(c, a, b) = p.b[i].t.clone() else { continue };
         for (k, other, first) in [(a, b, true), (b, a, false)] {
-            if k == i || k == 0 || pr[k].len() != 1 || pr[k][0] != i || !p.b[k].s.is_empty() || p.b[k].x != p.b[i].x || p.b.iter().any(|q| q.x.contains(&k)) { continue; }
-            let T::If(d, da, db) = p.b[k].t.clone() else { continue };
+            if k == i || k == 0 || pr[k].len() != 1 || pr[k][0] != i || p.b[k].s.len() > 1 || p.b[k].x != p.b[i].x || p.b.iter().any(|q| q.x.contains(&k)) { continue; }
+            let T::If(mut d, da, db) = p.b[k].t.clone() else { continue };
             if da == k || db == k { continue; }
+            // `IF a OR (v ← f[]) = NIL THEN x ELSE y`: x stands before y
+            if let Some((_, s)) = p.b[k].s.first() {
+                let S::Set(v, e) = s else { continue };
+                if !matches!(&**v, E::Loc { .. } | E::Glo { .. }) || matches!(&**e, E::Row { .. }) { continue; }
+                let far = if da == other { db } else { da };
+                if !(p.b[k].pc < p.b[other].pc && p.b[other].pc < p.b[far].pc) { continue; }
+                // (a test of the tag of what it reads is an arm of WITH)
+                if let E::Bin { op: Op::Eq | Op::Ne, a: t, .. } = &*c { let t = if let E::Bits { e, .. } = &**t { e } else { t }; if let E::Mem { p: at, .. } = &**t { if e.any(&mut |e| matches!(e, E::Mem { p, .. } if p == at)) { continue; } } }
+                let Some(n) = set_first(&d, v, e) else { continue };
+                d = n;
+            }
             // `IF c THEN <jump away>; IF d ...`, not one test
             if p.b[i].way == Way::Leaves && p.b[i].pc < p.b[k].pc && !(0..p.b.len()).any(|q| live[q] && p.b[i].pc < p.b[q].pc && p.b[q].pc < p.b[k].pc) { continue; }
             let t = if first {

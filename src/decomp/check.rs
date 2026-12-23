@@ -169,6 +169,23 @@ fn one(index: &Index, path: &Path, work: &Path, show: bool) -> Report {
         }
         // a jump over code of another length says less than that code does
         let jump = |x: &str, y: &str| x.starts_with('J') && x.split(' ').next() == y.split(' ').next();
+        // (nor does one too long for a test: a test around a jump)
+        let near = |v: &[String]| -> Vec<String> {
+            let mut o: Vec<String> = vec![];
+            let mut i = 0;
+            while i < v.len() {
+                const NOT: [(&str, &str); 6] = [("JZ", "JNZ"), ("JE", "JNE"), ("JL", "JGE"), ("JG", "JLE"), ("JUL", "JUGE"), ("JUG", "JULE")];
+                let around = v[i].strip_suffix(" 2").and_then(|j| NOT.iter().find_map(|&(p, q)| if j == p { Some(q) } else if j == q { Some(p) } else { None }));
+                match (around, v.get(i + 1).and_then(|j| j.strip_prefix("J "))) {
+                    (Some(j), Some(to)) => { o.push(format!("{j} {to}")); i += 2; }
+                    _ => { o.push(v[i].clone()); i += 1; }
+                }
+            }
+            o
+        };
+        let first = |a: &[String], b: &[String]| a.iter().zip(b).position(|(x, y)| x != y && !jump(x, y));
+        let (p2, q2) = (near(&a), near(&b));
+        let (a, b) = if first(&p2, &q2).is_some() || p2.len() != q2.len() { (p2, q2) } else { (a, b) };
         let k = a.iter().zip(&b).position(|(x, y)| x != y && !jump(x, y)).unwrap_or(a.len().min(b.len()));
         let part = |v: &[String]| v[k.min(v.len())..(k + 6).min(v.len())].join("; ");
         r.lines.push(format!("DIFFERS{} {p} at {k} of {}/{}: theirs {} / ours {}", if again { " (same statements)" } else { "" }, a.len(), b.len(), part(&a), part(&b)));
