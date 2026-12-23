@@ -107,3 +107,39 @@ fn long_jump_tables() {
     assert_eq!(o.text.matches("total ← total * ").count(), 24, "{}", o.text);
     assert_eq!(o.texts, decompile(&compile(&o.text)).texts, "{}", o.text);
 }
+
+#[test]
+fn calls_of_inline_procedures() {
+    const PAGES: &str = "Pages: DEFINITIONS = BEGIN
+  Page: TYPE = LONG CARDINAL;
+  FromPointer: PROCEDURE [p: LONG POINTER] RETURNS [Page] = INLINE {RETURN[LOOPHOLE[p, LONG CARDINAL] / 256]};
+  Empty: PROCEDURE [s: LONG STRING] RETURNS [BOOLEAN] = INLINE {RETURN[s = NIL OR s.length = 0]};
+  END.
+";
+    const USER: &str = "DIRECTORY
+  Pages USING [Empty, FromPointer, Page];
+Test: PROGRAM IMPORTS Pages = BEGIN
+  last: Pages.Page;
+  Note: PROCEDURE [p: LONG POINTER, s: LONG STRING] = {
+    IF Pages.Empty[s] THEN last ← Pages.FromPointer[p];
+    };
+  Note[NIL, NIL];
+  END.
+";
+    let dir = std::env::temp_dir().join(format!("mesatools-inlines-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let build = |text: &str, name: &str| {
+        let opts = mesac::Options { source_name: format!("{name}.mesa"), object_name: format!("{name}.bcd"), search: vec![dir.clone()], ..Default::default() };
+        let o = mesac::compile(&source_bytes(text), &opts).unwrap();
+        o.object.unwrap_or_else(|| panic!("{}\n{text}", o.log))
+    };
+    std::fs::write(dir.join("Pages.bcd"), build(PAGES, "Pages")).unwrap();
+    let first = build(USER, "Test");
+    let b = Bcd::parse(&to_words(&first)).unwrap();
+    let u = input::from_bcd(&b, "Test.bcd", &[], None).remove(0).1.unwrap();
+    let o = emit::module(&input::Unit { search: vec![dir.clone()], ..u });
+    let again = std::panic::catch_unwind(|| build(&o.text, "Test"));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(o.text.contains("IF Pages.Empty[s] THEN last ← Pages.FromPointer[p]"), "{}", o.text);
+    assert!(again.is_ok(), "{}", o.text);
+}

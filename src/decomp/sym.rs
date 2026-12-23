@@ -657,9 +657,22 @@ impl<'a> Sym<'a> {
     pub fn set_home(&mut self, n: &str) { self.home = Some(n.into()); }
     /// The real name of the module an included context is from.
     pub fn real_module(&self, c: CTXIndex) -> Option<String> { if !self.ctx_ok(c) || self.st.ctx_tag(c) != ctx_tag::INCLUDED { return None; } Some(self.st.ht_name(self.st.md_module_id(self.st.ctx_module(c)))) }
-    /// The names in the module's text: the symbols keep them all, even those of
-    /// things that left nothing else, as INLINE procedures.
-    pub fn names(&self) -> BTreeSet<String> { (1..self.st.ht_len).map(|h| self.st.ht_name(h)).collect() }
+    /// The names that the module can have taken from interface `real`.  Its
+    /// symbols keep all names of its text in their order, even those of things
+    /// that left nothing else, as INLINE procedures; those of a USING list
+    /// come before the next name in the DIRECTORY.
+    pub fn using(&self, real: &str) -> BTreeSet<String> {
+        let all: Vec<String> = (1..self.st.ht_len).map(|h| self.st.ht_name(h)).collect();
+        let place = |n: &str| all.iter().position(|a| a == n);
+        let dir: Vec<String> = self.ids(self.directory_ctx()).into_iter().map(|i| self.id(i)).collect();
+        let Some(k) = dir.iter().position(|n| n == real || self.alias.iter().any(|(&m, a)| a == n && self.st.ht_name(self.st.md_module_id(m)) == real)) else { return all.into_iter().collect() };
+        let Some(at) = place(&dir[k]) else { return all.into_iter().collect() };
+        let end = dir[k + 1..].iter().filter_map(|n| place(n)).find(|&p| p > at).unwrap_or(all.len());
+        if end == at + 1 { return all.into_iter().collect(); }
+        // (what INLINE procedures themselves call comes after the DIRECTORY)
+        let last = dir.iter().filter_map(|n| place(n)).max().unwrap_or(end).max(end);
+        all.into_iter().enumerate().filter(|(i, _)| *i < end || *i > last).map(|n| n.1).collect()
+    }
     /// `Inline.LowHalf`, if the module's text can have had it.
     pub fn named(&self, module: &str, name: &str) -> Option<String> {
         let (&m, n) = self.alias.iter().find(|(&m, _)| self.st.ht_name(self.st.md_module_id(m)) == module)?;

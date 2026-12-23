@@ -48,12 +48,12 @@ struct Try { over: usize, module: String, real: String, name: String, private: b
 pub fn find(u: &Unit, s: &Sym) -> Vec<Inline> {
     if s.search.is_empty() { return vec![]; }
     let mut tries = vec![];
-    let names = s.names();
     let all = s.interfaces();
     for (module, real, o) in &all {
         if !s.imported(module) { continue; }
         let mut t = Sym::new(o);
         t.set_home(real);
+        let names = s.using(real);
         let over = all.iter().filter(|a| a.1 != *real && t.includes(&a.1)).count();
         for i in t.ids(t.outer_ctx()) {
             let n = t.id(i);
