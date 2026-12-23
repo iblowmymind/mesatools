@@ -1526,7 +1526,16 @@ impl<'c, 'a> Ren<'c, 'a> {
         let s = self.s;
         if let [(b, n, val)] = st { if *b == base && (*n == s.bits(t) || *n == s.words(t) * 16 || (s.bits(t)..=16).contains(n)) { return Some(self.given(val, t)); } }
         let u = s.under(t);
-        if u != 0 && s.st.cons_tag(u) == tc::ARRAY { return self.construct(t, &|off, n| st.iter().find(|x| x.0 <= base + off * 16 && base + (off + n) * 16 <= x.0 + x.1).map(|w| Rc::new(sub_e(w.2.clone(), off + base / 16 - w.0 / 16, n)))); }
+        if u != 0 && s.st.cons_tag(u) == tc::ARRAY {
+            return self.construct(t, &|off, n| {
+                let (lo, hi) = (base + off * 16, base + (off + n) * 16);
+                if let Some(w) = st.iter().find(|x| x.0 <= lo && hi <= x.0 + x.1) { return Some(Rc::new(sub_e(w.2.clone(), lo / 16 - w.0 / 16, n))); }
+                // an element that is a record or an array of its own
+                let part: Vec<(u32, u32, X)> = st.iter().filter(|x| x.0 >= lo && x.0 + x.1 <= hi).map(|x| (x.0 - lo, x.1, x.2.clone())).collect();
+                if part.iter().map(|x| x.1).sum::<u32>() != hi - lo { return None; }
+                Some(Rc::new(E::Row { t: s.st.arr_component_type(u), st: part, n }))
+            });
+        }
         // `s^ ← [length: 0, maxlength: n, text:]`
         if let ([(b0, 16, len), (b1, 16, max)], true) = (st, s.is_string_body(t)) { if *b0 == base && *b1 == base + 16 { return Some(format!("[length: {}, maxlength: {}, text:]", self.at(len, T_CARD, 1), self.at(max, T_CARD, 1))); } }
         if u == 0 || s.st.cons_tag(u) != tc::RECORD || s.is_string_body(t) || !s.enough(t) { return None; }
@@ -2209,6 +2218,19 @@ impl<'c, 'a> Ren<'c, 'a> {
                 k += 1;
                 continue;
             }
+            // an array or a record stored part by part
+            if let Some((i, row, n)) = self.by_parts(fs, &b[k..]) {
+                let t = self.trouble.borrow().len();
+                let v = self.given(&row, fs[i].ty);
+                let fits = self.trouble.borrow().len() == t;
+                self.trouble.borrow_mut().truncate(t);
+                if i >= next && fits {
+                    init.insert(fs[i].sei, format!(" ← {v}"));
+                    next = i + 1;
+                    k += n;
+                    continue;
+                }
+            }
             let whole = if let E::Mem { p, off: 0, n } = &**d { if let E::LA { lvl: 0, wd, v } = &**p { x_loc(*wd, *n, *v) } else { None } } else { None };
             let d = whole.as_ref().unwrap_or(d);
             if let Some(v) = var_of(d) { if let Some(i) = fs.iter().position(|f| f.sei == v) { if i + 1 >= next && self.by_type(d, x) { init.entry(v).or_default(); next = i + 1; k += 1; continue; } } }
@@ -2230,6 +2252,25 @@ impl<'c, 'a> Ren<'c, 'a> {
             }
         }
         (init, k, with)
+    }
+    /// The variable that the first statements store part by part, in order,
+    /// its value, and how many statements that takes.
+    fn by_parts(&self, fs: &[Field], b: &[A]) -> Option<(usize, X, usize)> {
+        let part = |a: &A| match a { A::S(_, S::Set(d, x)) => match &**d { E::Loc { lvl: 0, wd, n, v } if *v != 0 => Some((*wd, *n, *v, x.clone())), _ => None }, _ => None };
+        let (base, _, id, _) = part(b.first()?)?;
+        let i = fs.iter().position(|f| f.sei == id)?;
+        let size = self.s.words(fs[i].ty);
+        let (mut at, mut st) = (0, vec![]);
+        while at < size {
+            let (wd, n, v, x) = part(b.get(st.len())?)?;
+            if v != id || wd != base + at || at + n > size { return None; }
+            if x.any(&mut |e| match e { E::Loc { v, .. } | E::LA { v, .. } => fs[i..].iter().any(|f| f.sei == *v), E::Tmp { .. } => true, _ => false }) { return None; }
+            st.push((at * 16, n * 16, x));
+            at += n;
+        }
+        if st.len() < 2 { return None; }
+        let k = st.len();
+        Some((i, Rc::new(E::Row { t: fs[i].ty, st, n: size }), k))
     }
     /// Strings declared with their size, wherever the code sets them up.
     pub fn rooms(&self, fs: &[Field], b: &mut Vec<A>) -> HashMap<SEIndex, String> {
