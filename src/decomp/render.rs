@@ -126,6 +126,18 @@ impl<'c, 'a> Ren<'c, 'a> {
         self.op(name, args, res, bytes)
     }
 
+    /// The low word of a long number, one of the values of an IF, as it is
+    /// when the type says it: the compiler works all of the number out, and
+    /// takes the low word after the IF.
+    fn low(&self, t: String, want: Ty) -> String {
+        if want != 0 && !self.s.is_num(want) && !self.s.is_unspec(want) { return t; }
+        let Some(inner) = ["Inline.LowHalf[", "LowHalf[", "LowWord["].iter().find_map(|p| t.strip_prefix(p)).and_then(|r| r.strip_suffix(']')) else { return t };
+        let mut deep = 0i32;
+        for c in inner.chars() { deep += match c { '[' => 1, ']' => -1, _ => 0 }; if deep < 0 { return t; } }
+        if inner.starts_with("LOOPHOLE[") { return t; }
+        format!("CARDINAL[{inner}]")
+    }
+
     /// Inline's LowHalf or HighHalf, or one like it.
     fn half(&self, low: bool) -> String {
         let (name, field) = if low { ("LowHalf", "low") } else { ("HighHalf", "high") };
@@ -331,7 +343,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                         return v(format!("IF {} THEN {} ELSE {}", self.expr(c, T_BOOL), one(a), one(b)), ANY, 0);
                     }
                 }
-                V { s: format!("IF {} THEN {} ELSE {}", self.expr(c, T_BOOL), self.way(a, t), self.way(b, t)), p: ANY, ty: t, addr: None, fits: want != 0 }
+                V { s: format!("IF {} THEN {} ELSE {}", self.expr(c, T_BOOL), self.low(self.way(a, t), t), self.low(self.way(b, t), t)), p: ANY, ty: t, addr: None, fits: want != 0 }
             }
             E::Case { .. } if super::tree::case(e).is_some() => self.val(&super::tree::case(e).unwrap(), want),
             E::Case { on: Some(on), arms, other, n } if self.arms_fit(on, arms) < arms.len() => {
@@ -1813,6 +1825,12 @@ impl<'c, 'a> Ren<'c, 'a> {
         }
         if let ([0o244], [a]) = (code, args) {
             if matches!(&**a, E::Call(_)) { return v(format!("LOOPHOLE[{}, {}].low", self.val(a, 0).s, self.long_words()), PRIM, T_UNSPEC); }
+            if let (E::Bin { op: Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod, num, b, .. }, true) = (&**a, want == 0 || self.s.is_num(want) || self.s.is_unspec(want)) {
+                if *num != Num::Real && !matches!(&**b, E::K(_) | E::KK(_)) {
+                    let x = self.val(a, 0);
+                    if x.fits || x.ty != 0 && self.s.is_num(x.ty) { return v(format!("CARDINAL[{}]", x.s), PRIM, T_CARD); }
+                }
+            }
             let f = self.op("LowWord", "LONG UNSPECIFIED", "UNSPECIFIED", &[code]);
             return v(format!("{f}[{}]", self.loose(a, 2)), PRIM, T_UNSPEC);
         }
