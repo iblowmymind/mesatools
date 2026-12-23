@@ -49,10 +49,22 @@ pub enum Kind {
     Length,
     /// `f[g[], h[]]` for `t ← h[]; f[g[], t]`.
     Temps,
+    /// `[a: v] ← f[]` for `v ← f[].a`.
+    Extracts,
+    /// `p ← z.NEW[T ← a]` for `p ← z.NEW[T]; p^ ← a`.
+    Made,
+    /// `IF NOT c THEN RETURN; a` for `IF c THEN a ELSE RETURN`.
+    Guard,
+    /// `1000B + a` for `a + 1000B`, of long values.
+    First,
+    /// `IF c THEN {a; c} ELSE {b; c}` for `IF c THEN a ELSE b; c`.
+    Tails,
+    /// The other way round.
+    Shared,
 }
 use Kind::*;
 /// The order they are tried in.
-const ALL: [Kind; 16] = [Given, Length, Temps, Limit, Inside, Before, Statements, Joined, Returns, NoSeq, Said, Selects, Tests, Turned, Swapped, OtherArm];
+const ALL: [Kind; 22] = [Given, Length, Made, Temps, Extracts, Limit, Guard, First, Tails, Shared, Inside, Before, Statements, Joined, Returns, NoSeq, Said, Selects, Tests, Turned, Swapped, OtherArm];
 /// Places tried one by one.
 const PLACES: u16 = 10;
 
@@ -72,6 +84,11 @@ pub fn apply(way: &Way, t: Vec<A>, results: &std::collections::BTreeSet<u32>, se
         match k {
             Returns | Said | Limit => continue,
             Length => length(&mut t, &mut s),
+            Extracts => extracts(&mut t, &mut s),
+            Tails => tails(&mut t, &mut s),
+            Shared => shared(&mut t, &mut s),
+            Made => made(&mut t, &mut s),
+            Guard => guard(&mut t, &mut s),
             Temps => { let n = super::emit::tmps(&t); temps(&mut t, &n, &mut s) }
             Given => given(&mut t, results, &mut s),
             Joined => joined(&mut t, &mut s),
@@ -83,6 +100,7 @@ pub fn apply(way: &Way, t: Vec<A>, results: &std::collections::BTreeSet<u32>, se
             Inside => inside(&mut t, &mut s),
             OtherArm => other_arm(&mut t, &mut s),
             Turned | Swapped => t = super::tree::map(&t, &mut |e| turned(e, k == Swapped, &mut s)),
+            First => t = super::tree::map(&t, &mut |e| first(e, &mut s)),
         }
         *seen = s.seen;
     }
@@ -119,6 +137,101 @@ fn given(v: &mut Vec<A>, results: &std::collections::BTreeSet<u32>, s: &mut Site
         open &= matches!(a, A::S(_, S::Set(..)));
         !(open && first && s.here())
     });
+}
+
+/// `v ← f[].a` as `[a: v] ← f[]`.
+fn extracts(v: &mut Vec<A>, s: &mut Sites) {
+    for a in v.iter_mut() {
+        if let A::S(_, S::Set(d, e)) = a {
+            if let (E::Sub { e: f, off, n }, E::Loc { .. } | E::Glo { .. }) = (&**e, &**d) {
+                if matches!(&**f, E::Call(_)) && s.here() {
+                    let new = S::Extract(vec![(Some(d.clone()), *off, *n)], f.clone());
+                    let A::S(_, old) = a else { unreachable!() };
+                    *old = new;
+                }
+            }
+        }
+        each_list(a, &mut |v| extracts(v, s));
+    }
+}
+
+/// `p ← z.NEW[T]; p^ ← a` as `p ← z.NEW[T ← a]`.
+fn made(v: &mut Vec<A>, s: &mut Sites) {
+    let mut i = 0;
+    while i < v.len() {
+        each_list(&mut v[i], &mut |v| made(v, s));
+        let new = match (&v[i], v.get(i + 1)) {
+            (A::S(pc, S::Set(p, e)), Some(A::S(_, S::Set(d, k)))) => match (&**e, &**d) {
+                (E::Call(c), E::Mem { p: q, off: 0, n }) if c.to == Callee::Sys(super::place::SYS_NEW) && c.args.len() == 2 && q == p && !k.any(&mut |e| *e == **p) => {
+                    let mut c = (**c).clone();
+                    c.args.push(x(E::Set(x(E::Mem { p: x(E::MsgPtr), off: 0, n: *n }), k.clone())));
+                    Some(A::S(*pc, S::Set(p.clone(), x(E::Call(c.into())))))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(a) = new.filter(|_| s.here()) { v[i] = a; v.remove(i + 1); }
+        i += 1;
+    }
+}
+
+/// `IF c THEN a ELSE RETURN` as `IF NOT c THEN RETURN; a`.
+fn guard(v: &mut Vec<A>, s: &mut Sites) {
+    let mut i = 0;
+    while i < v.len() {
+        if let A::If(c, a, b) = &mut v[i] {
+            if !a.is_empty() && !b.is_empty() {
+                let (p, q) = (super::tree::falls(a), super::tree::falls(b));
+                if (!p || !q) && s.here() {
+                    let rest = if !p { std::mem::take(b) } else { *c = not(c); std::mem::replace(a, std::mem::take(b)) };
+                    v.splice(i + 1..i + 1, rest);
+                }
+            }
+        }
+        each_list(&mut v[i], &mut |v| guard(v, s));
+        i += 1;
+    }
+}
+
+/// The statement after an IF or a SELECT, in each of the arms that go on to it.
+fn tails(v: &mut Vec<A>, s: &mut Sites) {
+    let mut i = v.len();
+    while i > 0 {
+        i -= 1;
+        if matches!(v[i], A::If(..) | A::Select(..)) && matches!(v.get(i + 1), Some(A::S(..) | A::Ret(..))) && s.here() {
+            let next = v.remove(i + 1);
+            each_list(&mut v[i], &mut |b| if super::tree::falls(b) { b.push(next.clone()); });
+        }
+        each_list(&mut v[i], &mut |v| tails(v, s));
+    }
+}
+
+/// A statement that all arms end with, after them.
+fn shared(v: &mut Vec<A>, s: &mut Sites) {
+    let mut i = v.len();
+    while i > 0 {
+        i -= 1;
+        each_list(&mut v[i], &mut |v| shared(v, s));
+        if !matches!(v[i], A::If(..) | A::Select(..)) { continue; }
+        // (wherever its code is)
+        let same = |a: &A, b: &A| match (a, b) { (A::S(_, p), A::S(_, q)) => p == q, _ => false };
+        let mut last: Option<A> = None;
+        let mut all = true;
+        each_list(&mut v[i], &mut |b| if super::tree::falls(b) { match (b.last(), &last) { (Some(a), None) if matches!(a, A::S(..)) => last = Some(a.clone()), (Some(a), Some(l)) if same(a, l) => {} _ => all = false } });
+        let Some(a) = last.filter(|_| all) else { continue };
+        if !s.here() { continue; }
+        each_list(&mut v[i], &mut |b| if super::tree::falls(b) { b.pop(); });
+        v.insert(i + 1, a);
+    }
+}
+
+/// `a + 1000B` as `1000B + a`.
+fn first(e: &X, s: &mut Sites) -> X {
+    let e = x(e.map(&mut |k| first(k, s)));
+    let E::Bin { op: Op::Add, num, w: 2, a, b } = &*e else { return e };
+    if !matches!(&**b, E::KK(_)) || !s.here() { return e; }
+    x(E::Bin { op: Op::Add, num: *num, w: 2, a: b.clone(), b: a.clone() })
 }
 
 /// `p ← z.NEW[T[3]]; p.length ← 3`: only the first.

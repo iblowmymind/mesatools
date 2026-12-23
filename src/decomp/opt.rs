@@ -747,13 +747,21 @@ fn params(cx: &Cx, p: &mut Proc) {
     // parameters used straight from the stack
     if let Some(s) = cx.sym {
         let mut homes: Vec<(u32, u32, X)> = homes.iter().filter(|h| !s.id(h.0).is_empty()).map(|&(id, off)| { let n = s.words(s.st.id_type(id)); (off, n, x(E::Loc { lvl: 0, wd: crate::mesac::symops::BitAddress::from_unspec(s.st.id_value(id)).wd, n, v: id })) }).collect();
-        homes.retain(|h| !p.b.iter().any(|b| b.s.iter().any(|(_, s)| matches!(s, S::Set(d, _) if matches!((&**d, &*h.2), (E::Loc { v, .. }, E::Loc { v: w, .. }) if v == w)))));
         fn go(e: &X, id: u32, h: &[(u32, u32, X)]) -> X {
             let (off, n) = match &**e { E::Sub { e, off, n } if matches!(&**e, E::Tmp { id: i, .. } if *i == id) => (*off, *n), E::Tmp { id: i, n } if *i == id => (0, *n), _ => (0, 0) };
             if n > 0 { if let Some(q) = h.iter().find(|q| q.0 <= off && off + n <= q.0 + q.1) { return x(sub_e(q.2.clone(), off - q.0, n)); } return e.clone(); }
             if e.uses_tmp(id) == 0 { return e.clone(); }
             x(e.map(&mut |k| go(k, id, h)))
         }
+        // (one that is changed later still has its value at the start)
+        let mut still = homes.clone();
+        for (_, s) in p.b[0].s.iter_mut() {
+            *s = s.map(&mut |e| go(e, id, &still));
+            let mut gone = |v: u32| s.exprs().iter().any(|e| e.any(&mut |e| matches!(e, E::LA { v: w, .. } if *w == v))) || matches!(s, S::Set(d, _) if matches!(&**d, E::Loc { v: w, .. } if *w == v) || d.any(&mut |e| matches!(e, E::Loc { v: w, .. } if *w == v)));
+            still.retain(|h| !matches!(&*h.2, E::Loc { v, .. } if gone(*v)));
+        }
+        p.b[0].t = p.b[0].t.map(&mut |e| go(e, id, &still));
+        homes.retain(|h| !p.b.iter().any(|b| b.s.iter().any(|(_, s)| matches!(s, S::Set(d, _) if matches!((&**d, &*h.2), (E::Loc { v, .. }, E::Loc { v: w, .. }) if v == w)))));
         for b in p.b.iter_mut() { for (_, s) in b.s.iter_mut() { *s = s.map(&mut |e| go(e, id, &homes)); } b.t = b.t.map(&mut |e| go(e, id, &homes)); }
     }
     if cx.sym.is_none() {
