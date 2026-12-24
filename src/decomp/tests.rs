@@ -207,3 +207,43 @@ fn values_and_tests() {
     assert_eq!((same, of), (6, 6), "{}", o.text);
     for t in ["NARROW[s, ", "n: CARDINAL = s.size", " IN [0..", "on = TRUE", "s.from ← (s.to ← "] { assert!(o.text.contains(t), "no {t}:\n{}", o.text); }
 }
+
+/// Elements of packed arrays, records of less than a word, a string that no
+/// code uses, and a SELECT with one arm that goes on.
+#[test]
+fn small_parts() {
+    const TEXT: &str = "Test: PROGRAM = BEGIN
+  Color: TYPE = {red, green, blue};
+  Pair: TYPE = RECORD [state: [0..255], link: [0..127]];
+  Bits: TYPE = PACKED ARRAY [0..64) OF BOOLEAN;
+  bits: LONG POINTER TO Bits ← NIL;
+  color: Color ← red;
+  pair: Pair ← [0, 0];
+  Mark: PROCEDURE [i: CARDINAL] RETURNS [BOOLEAN] = {
+    IF bits[i] THEN RETURN[TRUE];
+    bits[i] ← TRUE;
+    RETURN[FALSE];
+    };
+  Put: PROCEDURE [p: Pair, s: STRING] = {pair ← p};
+  Num: PROCEDURE RETURNS [[0..127]] = {RETURN[pair.link]};
+  Push: PROCEDURE [n: [0..255]] = {Put[[state: n, link: Num[]], NIL]};
+  Quiet: PROCEDURE = {
+    IF FALSE THEN Put[pair, \"not said\"L];
+    pair.state ← 1;
+    };
+  Go: PROCEDURE = {
+    SELECT color FROM red => ERROR; green => NULL; ENDCASE => ERROR;
+    Quiet[];
+    pair.link ← 5;
+    };
+  IF Mark[3] THEN Push[4];
+  Go[];
+  END.
+";
+    let first = compile(TEXT);
+    let b = Bcd::parse(&to_words(&first)).unwrap();
+    let u = input::from_bcd(&b, "Test.bcd", &[], None).remove(0).1.unwrap();
+    let (o, same, of) = super::ways::checked(&u, &first).unwrap();
+    assert_eq!((same, of), (7, 7), "{}", o.text);
+    for t in ["bits[i] ← TRUE", "\"not said\"L", "green => NULL"] { assert!(o.text.contains(t), "no {t}:\n{}", o.text); }
+}

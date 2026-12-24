@@ -493,6 +493,7 @@ fn unify(p: &X, e: &X, m: &mut Vec<Option<X>>) -> bool {
                 (E::Bits { pos, size, .. }, E::Bits { pos: o, size: k, .. }) => pos == o && size == k,
                 (E::Sub { off, n, .. }, E::Sub { off: o, n: k, .. }) => off == o && n == k,
                 (E::Byte { off, .. }, E::Byte { off: o, .. }) => off == o,
+                (E::Elem { by, at, size, .. }, E::Elem { by: b, at: a, size: s, .. }) => (by, at, size) == (b, a, s),
                 (E::All(_, n), E::All(_, k)) => n == k,
                 (E::Bin { op, num, w, .. }, E::Bin { op: o, num: k, w: v, .. }) => op == o && w == v && (num.plain() == k.plain() || op == &Op::Eq || op == &Op::Ne),
                 (E::LDiv { rem, .. }, E::LDiv { rem: r, .. }) => rem == r,

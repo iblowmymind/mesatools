@@ -647,7 +647,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
         // the variable's old value
         if v != dx { let me = dx.clone(); self.flush(&move |e| *e == *me); }
         // the value on the stack is now also the variable's
-        let whole = !matches!(&*dx, E::Bits { .. } | E::Byte { .. });
+        let whole = !matches!(&*dx, E::Bits { .. } | E::Byte { .. } | E::Elem { .. });
         if whole && !matches!(&*v, E::K(_) | E::KK(_) | E::Tmp { .. }) {
             let clash = dx.any(&mut |e| matches!(e, E::Call(_)));
             if !clash {
@@ -663,24 +663,24 @@ impl<'c, 'a> Lifter<'c, 'a> {
                 let (l, w, n) = (*lvl, *wd, *n);
                 let far = l > 0 || (w..w + n).any(|k| taken.contains(&(0, k)));
                 let me = dx.clone();
-                Box::new(move |e: &E| *e != *me && e.any(&mut |k| match k { E::Loc { lvl, wd, n: m, .. } => *lvl == l && *wd < w + n && w < wd + m, E::Mem { .. } | E::Byte { .. } => far, _ => false }))
+                Box::new(move |e: &E| *e != *me && e.any(&mut |k| match k { E::Loc { lvl, wd, n: m, .. } => *lvl == l && *wd < w + n && w < wd + m, E::Mem { .. } | E::Byte { .. } | E::Elem { .. } => far, _ => false }))
             }
             E::Bits { e, .. } if matches!(&**e, E::Loc { .. }) => {
                 let E::Loc { lvl, wd, .. } = &**e else { unreachable!() };
                 let (l, w) = (*lvl, *wd);
-                Box::new(move |e: &E| e.any(&mut |k| match k { E::Loc { lvl, wd, n: m, .. } => *lvl == l && *wd <= w && w < wd + m, E::Mem { .. } | E::Byte { .. } => true, _ => false }))
+                Box::new(move |e: &E| e.any(&mut |k| match k { E::Loc { lvl, wd, n: m, .. } => *lvl == l && *wd <= w && w < wd + m, E::Mem { .. } | E::Byte { .. } | E::Elem { .. } => true, _ => false }))
             }
             E::Glo { wd, n } => {
                 let (w, n) = (*wd, *n);
                 let me = dx.clone();
-                Box::new(move |e: &E| *e != *me && e.any(&mut |k| match k { E::Glo { wd, n: m } => *wd < w + n && w < wd + m, E::Mem { .. } | E::Byte { .. } => true, _ => false }))
+                Box::new(move |e: &E| *e != *me && e.any(&mut |k| match k { E::Glo { wd, n: m } => *wd < w + n && w < wd + m, E::Mem { .. } | E::Byte { .. } | E::Elem { .. } => true, _ => false }))
             }
             _ => {
                 let me = dx.clone();
                 let taken = taken.clone();
                 Box::new(move |e: &E| *e != *me && e.any(&mut |k| match k {
                     E::Mem { p, off, n } => match &*me { E::Mem { p: q, off: o, n: m } if p == q => *off < o + m && *o < off + n, _ => true },
-                    E::Glo { .. } | E::Byte { .. } => true,
+                    E::Glo { .. } | E::Byte { .. } | E::Elem { .. } => true,
                     E::Loc { lvl, wd, n, .. } => *lvl > 0 || (*wd..wd + n).any(|w| taken.contains(&(0, w))),
                     _ => false,
                 }))
@@ -754,7 +754,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
         let mut d = self.deref(p.clone(), off, v.words());
         if let Some(f) = spec { d = self.field(d, f); }
         let (pos, bits) = spec.map_or((0, v.words() * 16), |f| ((f >> 4) as u32, (f & 15) as u32 + 1));
-        self.cx.rows.borrow_mut().insert(self.pc, super::rows::Row { p: p.clone(), at: off * 16 + pos, bits, keep });
+        self.cx.rows.borrow_mut().insert(self.pc, super::rows::Row { p: p.clone(), at: off * 16 + pos, bits, keep, under: false });
         if keep { self.push(p); let sp = self.sp; self.store_at(d, v); self.sp = sp; } else { self.store_at(d, v); }
     }
 
@@ -1171,12 +1171,18 @@ impl<'c, 'a> Lifter<'c, 'a> {
                 let pw = if long { 2 } else { 1 };
                 let (p, v) = if under { let v = self.pop(1)?; (self.pop(pw)?, v) } else { let p = self.pop(pw)?; (p, self.pop(1)?) };
                 self.put(p, off, v, Some(spec), i.name.starts_with("PS"));
+                if i.name == "WS0F" { if let Some(r) = self.cx.rows.borrow_mut().get_mut(&self.pc) { r.under = true; } }
             }
             "RLFS" | "WLFS" => {
                 let d = self.pop(1)?;
                 let p = self.pop(2)?;
                 let E::K(d) = &*d else {
                     let read = fam == "RLFS";
+                    // an element of a packed array
+                    if let Some(e) = self.cx.elem(&p, &d) {
+                        if read { self.push(x(e)); } else { let v = self.pop(1)?; self.store(e, v); }
+                        return Ok(());
+                    }
                     let mut args = vec![p, d];
                     if !read { args.insert(0, self.pop(1)?); }
                     let e = x(E::Inst { code: vec![if read { 0o151 } else { 0o164 }], args, n: read as u32 });

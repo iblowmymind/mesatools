@@ -293,7 +293,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 }
                 fit(long_num(*k), PRIM, 0)
             }
-            E::Loc { .. } | E::Glo { .. } | E::Mem { .. } | E::Bits { .. } | E::Byte { .. } => self.storage(e, want),
+            E::Loc { .. } | E::Glo { .. } | E::Mem { .. } | E::Bits { .. } | E::Byte { .. } | E::Elem { .. } => self.storage(e, want),
             E::Sub { e: x, off, n } => {
                 if let Some(p) = self.cx.place(e, want) { if let Some(t) = self.place_value(&p) { return v(t, PRIM, p.ty); } }
                 if matches!(&**x, E::Cond { .. } | E::Case { .. }) && self.cx.sym.is_some() {
@@ -618,6 +618,15 @@ impl<'c, 'a> Ren<'c, 'a> {
                     let kt = if w == 1 { self.as_int(k, false, ADD + 1).s } else { self.long(k, ADD + 1) };
                     return v(format!("{} {sign} {kt}", self.at(p, 0, ADD)), ADD, if pa { ta } else { tb });
                 }
+                // an offset from a base that is a constant
+                if op == Op::Add && w == 2 && !s.is_num(want) {
+                    for (k, n) in [(a, b), (b, a)] {
+                        let (E::KK(k), Some(n)) = (&**k, if n.words() == 1 { Some(n) } else { is_uint(n) }) else { continue };
+                        if *k < 0x10000 || *k & 0xFFFF != 0 || matches!(&**n, E::K(_)) { continue; }
+                        let base = self.type_op("Base", "LONG BASE POINTER".into());
+                        return v(format!("@LOOPHOLE[{}, {base}][LOOPHOLE[{}, {base} RELATIVE POINTER TO UNSPECIFIED]]", num32(*k), self.val(n, 0).s), ADD, 0);
+                    }
+                }
                 if s.is_char(ta) || s.is_char(tb) {
                     let (l, r) = (self.at(a, if s.is_char(ta) { ta } else { T_CHAR }, ADD), if s.is_char(tb) { self.at(b, tb, ADD + 1) } else { self.as_int(b, matches!(&**b, E::K(_)), ADD + 1).s });
                     let l = if s.is_char(ta) { l } else { self.as_int(a, false, ADD).s };
@@ -663,6 +672,10 @@ impl<'c, 'a> Ren<'c, 'a> {
             let (x, y) = (self.long(a, prec), self.long(b, prec + 1));
             let t = [ta, tb].into_iter().find(|&t| t != 0 && s.is_num(t) && s.words(t) == 2).unwrap_or(0);
             let short = |e: &X| e.words() == 1 || matches!(&**e, E::Lint(_)) || is_uint(e).is_some() || matches!(&**e, E::KK(k) if *k < 0x10000);
+            // (one word made long is good for both kinds of division)
+            if matches!(op, Op::Div | Op::Mod) && num == Num::Unsigned && !(want != 0 && s.is_num(want) && !s.is_signed(want)) && !self.long_unsigned(a) && !self.long_unsigned(b) && !x.starts_with("LOOPHOLE[") {
+                return v(format!("LOOPHOLE[{}, LONG CARDINAL] {sign} {y}", self.expr(a, 0)), prec, t);
+            }
             // two short operands make a short sum
             let x = if short(a) && short(b) && !x.starts_with("LONG[") { format!("LONG[{x}]") } else { x };
             let mut r = v(format!("{x} {sign} {y}"), prec, t);
@@ -800,6 +813,17 @@ impl<'c, 'a> Ren<'c, 'a> {
         Some(fit(format!("{} IN [{}..{}{}", paren(&x, REL + 1), self.expr(lo, t), self.expr(hi, t), if *o2 == Op::Le { "]" } else { ")" }), REL, T_BOOL))
     }
 
+    /// Whether a two word number is only good as a LONG CARDINAL.
+    fn long_unsigned(&self, e: &X) -> bool {
+        match &**e {
+            E::KK(k) => *k >= 1 << 31,
+            E::Lint(_) => false,
+            _ if is_uint(e).is_some() => false,
+            E::Bin { op: Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod, a, b, .. } => self.long_unsigned(a) || self.long_unsigned(b),
+            _ => { let t = self.cx.ty(e); t != 0 && self.s.is_num(t) && !self.s.is_any(t) && !self.s.is_signed(t) }
+        }
+    }
+
     /// Whether a two word number is signed, if its text says.
     fn long_sign(&self, e: &X) -> Option<bool> {
         match &**e {
@@ -808,7 +832,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             _ if is_uint(e).is_some() => is_uint(e).filter(|a| !matches!(&***a, E::K(_)) && !self.s.is_nat(self.cx.ty(a))).map(|_| false),
             E::Bin { op: Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod, a, b, .. } => self.long_sign(a).or_else(|| self.long_sign(b)),
             E::Neg(_) => Some(true),
-            _ => { let t = self.cx.ty(e); (t != 0 && self.s.is_num(t) && !self.s.is_unspec(t)).then(|| self.s.is_signed(t)) }
+            _ => { let t = self.cx.ty(e); (t != 0 && self.s.is_num(t) && !self.s.is_any(t)).then(|| self.s.is_signed(t)) }
         }
     }
 
@@ -822,7 +846,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             if s.is_bool(ta) && *k == 1 { return fit(format!("{} {sign} TRUE", self.at(a, T_BOOL, REL + 1)), REL, T_BOOL); }
             if s.is_bool(ta) { return if (op == Op::Ne) == (*k == 0) { let x = self.val(a, T_BOOL); V { ty: T_BOOL, ..x } } else { fit(format!("NOT {}", self.at(a, T_BOOL, NOT)), NOT, T_BOOL) }; }
         }
-        if w == 2 && (s.is_num(ta) || s.is_num(tb) || ta == 0 && tb == 0) {
+        if w == 2 && (s.is_num(ta) || s.is_num(tb) || [ta, tb].iter().all(|&t| t == 0 || s.is_any(t))) {
             let ptr = |e: &X| matches!(&**e, E::Lp(_) | E::Str { .. } | E::PDesc(_) | E::Link(_) | E::SDesc(_));
             if !ptr(a) && !ptr(b) {
                 let (mut x, mut y) = (self.long(a, REL + 1), self.long(b, REL + 1));
@@ -832,7 +856,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                     let (p, q) = (self.long_sign(a), self.long_sign(b));
                     let t = if g { "LONG INTEGER" } else { "LONG CARDINAL" };
                     let seen = |x: &str| format!("LOOPHOLE[{}, {t}]", x);
-                    if p == Some(!g) || p.is_none() && q != Some(g) && g { x = seen(&self.expr(a, 0)); }
+                    if p == Some(!g) || p.is_none() && q != Some(g) && (g || ta == 0 || s.is_any(ta)) && !matches!(&**a, E::KK(_)) { x = seen(&self.expr(a, 0)); }
                     if q == Some(!g) { y = seen(&self.expr(b, 0)); }
                     // a constant with the sign bit is negative beside a signed number
                     if let (true, E::KK(k)) = (g, &**b) { if (*k as i32) < 0 { y = if *k == 1 << 31 { "FIRST[LONG INTEGER]".into() } else if *k as i32 == -32768 { "FIRST[INTEGER]".into() } else { (*k as i32).to_string() }; } }
@@ -897,9 +921,19 @@ impl<'c, 'a> Ren<'c, 'a> {
             let signed = num == Num::Signed;
             // constants take the other side's kind; a natural number has both
             let (x, y) = (self.as_int(a, signed, REL + 1), self.as_int(b, signed, REL + 1));
+            // (UNSPECIFIEDs compare as signed numbers)
+            let told = |e: &X, v: &V| if let E::K(k) = &**e { *k >= 0x8000 } else { v.ty != 0 && s.is_num(v.ty) && !s.is_unspec(v.ty) && !s.is_signed(v.ty) && !s.is_nat(v.ty) };
+            if num == Num::Unsigned && s.is_unspec(x.ty) && !matches!(&**a, E::K(_)) && !told(a, &x) && !told(b, &y) { return fit(format!("LOOPHOLE[{}, CARDINAL] {sign} {}", self.expr(a, 0), y.s), REL, T_BOOL); }
             return fit(format!("{} {sign} {}", x.s, y.s), REL, T_BOOL);
         }
-        fit(format!("{} {sign} {}", self.long(a, REL + 1), self.long(b, REL + 1)), REL, T_BOOL)
+        let (mut x, y) = (self.long(a, REL + 1), self.long(b, REL + 1));
+        let fixed = |e: &X| matches!(&**e, E::KK(_)) || is_uint(e).is_some_and(|a| matches!(&**a, E::K(_)));
+        let free = |e: &X, t: Ty| fixed(e) || self.long_sign(e).is_none() && (t == 0 || s.is_any(t) || !s.is_num(t));
+        if matches!(num, Num::Signed | Num::Unsigned) && !matches!(op, Op::Eq | Op::Ne) && !fixed(a) && free(a, ta) && free(b, tb) {
+            let t = if num == Num::Signed { "LONG INTEGER" } else { "LONG CARDINAL" };
+            if !x.starts_with("LOOPHOLE[") { x = format!("LOOPHOLE[{}, {t}]", self.expr(a, 0)); } else if num == Num::Signed { if let Some(p) = x.strip_suffix(", LONG CARDINAL]") { x = format!("{p}, {t}]"); } }
+        }
+        fit(format!("{x} {sign} {y}"), REL, T_BOOL)
     }
 
     /// `@place`, for an address.
@@ -1067,13 +1101,24 @@ impl<'c, 'a> Ren<'c, 'a> {
             E::Mem { p, off, .. } => {
                 let l = p.words() == 2;
                 let b = self.val(p, 0);
+                // an offset, and then the base that is a constant
+                let based = match &**p {
+                    E::Bin { op: Op::Add, w: 2, a, b, .. } if a.words() == 1 && matches!(&**b, E::KK(k) if *k >= 0x10000 && *k & 0xFFFF == 0) => {
+                        let base = self.type_op("Base", "LONG BASE POINTER".into());
+                        let E::KK(k) = &**b else { unreachable!() };
+                        Some(format!("LOOPHOLE[{}, {base}][LOOPHOLE[{}, {base} RELATIVE POINTER TO ", num32(*k), self.val(a, 0).s))
+                    }
+                    _ => None,
+                };
                 // a field that far into a record, so that the code is the same
                 let small = !(bits.is_some() || tty == 0 || tty == T_UNSPEC || s.bits(tty) >= 16);
                 if *off > 0 && off + n < 4096 {
                     let name: String = target.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(|w| { let mut c = w.chars(); let h = c.next().unwrap(); let t: String = c.collect(); format!("{}{}", h.to_uppercase(), if t.chars().all(|c| c.is_uppercase()) { t.to_lowercase() } else { t }) }).collect();
                     let t = self.type_op(&format!("At{off}{name}"), if small { format!("MACHINE DEPENDENT RECORD [a(0): ARRAY [0..{off}) OF CARDINAL, f({off}:0..15): {target}]") } else { format!("RECORD [a: ARRAY [0..{off}) OF CARDINAL, f: {target}]") });
+                    if let Some(p) = &based { return v(format!("{p}{t}]].f{}", if bits.is_some() { ".f" } else { "" }), PRIM, tty); }
                     return v(format!("LOOPHOLE[{}, {}POINTER TO {t}].f{}", b.s, if l { "LONG " } else { "" }, if bits.is_some() { ".f" } else { "" }), PRIM, tty);
                 }
+                if let (Some(p), 0) = (&based, *off) { return v(format!("{p}{target}]]{}", if bits.is_some() { ".f" } else { "" }), PRIM, tty); }
                 let b = if *off == 0 { b.s } else if b.ty != 0 && s.referent(b.ty).is_some() { format!("{} + {off}", paren(&b, ADD)) } else { format!("LOOPHOLE[{}, {}CARDINAL] + {off}", b.s, if l { "LONG " } else { "" }) };
                 v(format!("LOOPHOLE[{b}, {}POINTER TO {target}]{tail}", if l { "LONG " } else { "" }), PRIM, tty)
             }
@@ -1082,6 +1127,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 let l = self.cx.u.long_globals && matches!(inner, E::Glo { .. });
                 v(format!("LOOPHOLE[{}, {}POINTER TO {target}]{tail}", a.s, if l { "LONG " } else { "" }), PRIM, tty)
             }
+            E::Elem { .. } => { let (p, d) = field_of(inner); self.val(&Rc::new(E::Inst { code: vec![0o151], args: vec![p, d], n: 1 }), want) }
             E::Byte { p, i, off } => {
                 let t = self.type_op("Bytes", "PACKED ARRAY CARDINAL OF [0..377B]".into());
                 let l = p.words() == 2;
@@ -1467,7 +1513,7 @@ impl<'c, 'a> Ren<'c, 'a> {
         if self.left_out(t, st) || self.all_defaults(t, st) { return false; }
         let was = self.trouble.take();
         let r = self.fields_value(t, st, 0).or_else(|| self.split_constants(t, st.to_vec()).and_then(|st| self.fields_value(t, &st, 0)));
-        self.trouble.replace(was).is_empty() && r.is_some_and(|r| loose || !r.contains(": NULL"))
+        self.trouble.replace(was).is_empty() && r.is_some_and(|r| loose || ![": NULL", ": ]", ": ,"].iter().any(|n| r.contains(n)))
     }
     /// The same for what a new object of type `t` gets.
     pub fn fits_new(&self, t: Ty, sets: &[X]) -> bool {
@@ -1599,12 +1645,20 @@ impl<'c, 'a> Ren<'c, 'a> {
         if let [(b, n, val)] = st { if *b == base && (*n == s.bits(t) || *n == s.words(t) * 16 || (s.bits(t)..=16).contains(n)) { return Some(self.given(val, t)); } }
         let u = s.under(t);
         if u != 0 && s.st.cons_tag(u) == tc::ARRAY {
+            // elements closer than a word
+            let c = s.st.arr_component_type(u);
+            let eb = s.st.bits_per_element(c, s.st.arr_packed(u));
+            if eb > 0 && eb < 16 {
+                let n = s.st.cardinality(s.st.arr_index_type(u));
+                if st.len() as u32 != n || !st.iter().enumerate().all(|(i, f)| f.0 == base + i as u32 * eb && f.1 == eb) { return None; }
+                return Some(format!("[{}]", st.iter().map(|f| self.given(&f.2, c)).collect::<Vec<_>>().join(", ")));
+            }
             return self.construct(t, &|off, n| {
                 let (lo, hi) = (base + off * 16, base + (off + n) * 16);
                 if let Some(w) = st.iter().find(|x| x.0 <= lo && hi <= x.0 + x.1) { return Some(Rc::new(sub_e(w.2.clone(), lo / 16 - w.0 / 16, n))); }
                 // an element that is a record or an array of its own
                 let part: Vec<(u32, u32, X)> = st.iter().filter(|x| x.0 >= lo && x.0 + x.1 <= hi).map(|x| (x.0 - lo, x.1, x.2.clone())).collect();
-                let c = s.st.arr_component_type(u);
+                let part = s.unpad(c, part);
                 // (a record can have fields without a value, and a variant shorter than others)
                 if part.iter().map(|x| x.1).sum::<u32>() != hi - lo && (part.is_empty() || s.tag(c) != tc::RECORD || !self.fits_value(c, &part, true)) { return None; }
                 Some(Rc::new(E::Row { t: c, st: part, n }))
@@ -1631,7 +1685,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 if [T_LOCK, T_CONDITION].iter().any(|&t| s.under(f.ty) == s.under(t)) || f.name.is_empty() { continue; }
                 // (left out, a field gets its default)
                 if self.has_default(&f) { if st.iter().any(|x| x.0 < hi && lo < x.0 + x.1) { continue; } if !s.field_voidable(&f) { return None; } }
-                out.push(format!("{}: NULL", f.name));
+                out.push(format!("{}: {}", f.name, if self.has_default(&f) { "NULL" } else { "" }));
                 continue;
             }
             used += part.len();
@@ -1669,12 +1723,12 @@ impl<'c, 'a> Ren<'c, 'a> {
                 let inner: Vec<_> = here.iter().filter(|x| x.0 != tb).cloned().collect();
                 match self.variant_value(g.ty, &inner, base, base + g.bit)? {
                     Some((v, n)) => { used += n; fv.push(if g.name.is_empty() { v } else { format!("{}: {v}", g.name) }); }
-                    None => fv.push(format!("{}: NULL", g.name)),
+                    None => fv.push(format!("{}: ", g.name)),
                 }
                 continue;
             }
             let part: Vec<_> = here.iter().filter(|x| x.0 >= base + g.bit && x.0 + x.1 <= base + g.bit + g.bits && x.0 != tb).cloned().collect();
-            if part.is_empty() { if s.default_known(g.sei).is_empty() && s.type_default_known(g.ty).is_empty() && g.bit != a.wd * 16 + a.bd { fv.push(format!("{}: NULL", g.name)); } continue; }
+            if part.is_empty() { if s.default_known(g.sei).is_empty() && s.type_default_known(g.ty).is_empty() && g.bit != a.wd * 16 + a.bd { fv.push(format!("{}: ", g.name)); } continue; }
             used += part.len();
             // bits left over
             if g.name.is_empty() && part.iter().all(|p| matches!(&*p.2, E::K(0))) { continue; }
@@ -2577,12 +2631,17 @@ impl<'c, 'a> Ren<'c, 'a> {
             let u = s.under(ty);
             if u == 0 || s.tag(ty) != tc::RECORD { return false; }
             // the tag of `x: read Operation`
+            let unused = 16u32.saturating_sub(s.bits(ty).max(1));
             if s.st.rec_linked(u) && s.st.rec_link_type(u) != ty {
                 if let (Some(un), E::K(_)) = (s.union_of(s.st.rec_link_type(u)).filter(|&un| s.st.union_controlled(un)), &**v) {
                     let tag = s.st.union_tag_sei(un);
                     let a = crate::mesac::symops::BitAddress::from_unspec(s.st.id_value(tag));
-                    if (a.wd * 16 + a.bd, s.st.id_info(tag)) == (off, size) { return true; }
+                    // (in a record of less than a word, with the unused bits before it)
+                    let end = a.wd * 16 + a.bd + s.st.id_info(tag) + unused;
+                    if off + size == end && (off == a.wd * 16 + a.bd + unused || off == 0 && end == s.st.id_info(tag) + unused) { return true; }
                 }
+                // (one whose variants aren't among these symbols: what no field has)
+                if s.union_of(s.st.rec_link_type(u)).is_none() && bits.is_some() && matches!(&**v, E::K(_)) && !s.fields(ty).iter().any(|f| f.bit + unused < off + size && off < f.bit + f.bits + unused) { return true; }
             }
             let fs = s.fields(ty);
             if off == 0 && size == s.words(ty) * 16 && !fs.is_empty() {
@@ -2763,6 +2822,10 @@ impl<'c, 'a> Ren<'c, 'a> {
     fn simple(&self, st: &S) -> Vec<String> {
         match st {
             S::Set(d, x) => {
+                if matches!(&**d, E::Elem { .. }) && self.cx.place(d, 0).is_none() {
+                    let (p, f) = field_of(d);
+                    return self.simple(&S::Do(Rc::new(E::Inst { code: vec![0o164], args: vec![x.clone(), p, f], n: 0 })));
+                }
                 if let E::Row { t: rt @ 1..NO_TYPE, st, .. } = &**x {
                     if self.s.tag(*rt) == tc::UNION {
                         let y = self.val(d, 0);
@@ -2781,7 +2844,9 @@ impl<'c, 'a> Ren<'c, 'a> {
                 // a record some of which stays as it was, and can't be left out
                 if let (E::Row { t, st, .. }, E::Loc { .. } | E::Glo { .. } | E::Mem { .. }) = (&**x, &**d) {
                     if *t != 0 && *t != NO_TYPE && self.left_out(*t, st) && st.iter().all(|f| f.0 % 16 + f.1 <= 16 || f.0 % 16 == 0 && f.1 % 16 == 0) && !st.iter().any(|f| f.2.acts()) {
+                        let pad = self.s.pad(*t);
                         return st.iter().flat_map(|(b, n, y)| {
+                            let (b, n) = (&if *b == 0 { 0 } else { b + pad }, &if *b == 0 { n + pad } else { *n });
                             let w = Rc::new(sub_e(d.clone(), b / 16, n.div_ceil(16)));
                             self.simple(&S::Set(if n % 16 == 0 { w } else { Rc::new(E::Bits { e: w, pos: b % 16, size: *n }) }, y.clone()))
                         }).collect();
@@ -3245,3 +3310,15 @@ fn first_item(a: &str) -> (&str, &str) {
 
 /// The statements of an ENABLE, after its catch phrase.
 pub fn without_phrase(b: &[A]) -> &[A] { if let [A::Catch(..), r @ ..] = b { r } else { b } }
+
+/// The operands of RLFS and WLFS for an element of a packed array: the pointer,
+/// and which bits (word, first bit and how many less one).
+fn field_of(e: &E) -> (X, X) {
+    let E::Elem { p, i, by, at, size, wide } = e else { return (Rc::new(e.clone()), Rc::new(E::K(0))) };
+    let bin = |op, w, a: X, k: u32| Rc::new(E::Bin { op, num: Num::Unsigned, w, a, b: Rc::new(E::K(k as u16)) });
+    let per = 16 / by.clamp(&1, &16);
+    let (p, i) = if *wide { (Rc::new(E::Bin { op: Op::Add, num: Num::Any, w: 2, a: p.clone(), b: bin(Op::Div, 1, i.clone(), per) }), bin(Op::And, 1, i.clone(), per - 1)) } else { (p.clone(), i.clone()) };
+    let i = bin(Op::Mul, 1, i, by * 16);
+    let k = at * 16 + size - 1;
+    (p, if k == 0 { i } else { bin(Op::Add, 1, i, k) })
+}

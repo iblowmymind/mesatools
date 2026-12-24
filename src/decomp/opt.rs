@@ -31,6 +31,7 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
         // `v ← 1; IF v` rather than `v ← 1; IF 1`
         if first { again |= copies(p); }
         first = false;
+        again |= packed(cx, p);
         again |= steps(p);
         again |= inline(p);
         again |= copies(p);
@@ -149,6 +150,27 @@ fn resumes(cx: &Cx, p: &mut Proc) {
         b.s.pop();
         b.t = T::Resume(vec![x(E::Call(Rc::new(c)))]);
     }
+}
+
+/// Elements of packed arrays whose pointer and index have come together only
+/// now.
+fn packed(cx: &Cx, p: &mut Proc) -> bool {
+    fn go(cx: &Cx, e: &X, any: &mut bool) -> X {
+        let e = x(e.map(&mut |e| go(cx, e, any)));
+        if let E::Inst { code, args, .. } = &*e { if let ([0o151], [p, d]) = (&code[..], &args[..]) { if let Some(e) = cx.elem(p, d) { *any = true; return x(e); } } }
+        e
+    }
+    let mut any = false;
+    for b in p.b.iter_mut() {
+        for (_, s) in b.s.iter_mut() {
+            if s.exprs().iter().any(|e| e.any(&mut |e| matches!(e, E::Inst { code, .. } if code[..] == [0o151]))) { *s = s.map(&mut |e| go(cx, e, &mut any)); }
+            let S::Do(e) = &*s else { continue };
+            let E::Inst { code, args, .. } = &**e else { continue };
+            if let ([0o164], [v, p, d]) = (&code[..], &args[..]) { if let Some(e) = cx.elem(p, d) { any = true; *s = S::Set(x(e), v.clone()); } }
+        }
+        if b.t.exprs().iter().any(|e| e.any(&mut |e| matches!(e, E::Inst { code, .. } if code[..] == [0o151]))) { b.t = b.t.map(&mut |e| go(cx, e, &mut any)); }
+    }
+    any
 }
 
 /// Descriptors whose two words have come together only now.
@@ -865,7 +887,7 @@ fn dead(p: &mut Proc) -> bool {
             if let S::Set(d, v) = &b.s[k].1 {
                 if let E::Tmp { id, .. } = &**d {
                     if v == d { b.s.remove(k); ch = true; continue; }
-                    if !u.contains_key(id) { ch = true; if v.acts() { b.s[k].1 = S::Do(v.clone()); } else { b.s.remove(k); continue; } }
+                    if !u.contains_key(id) { ch = true; if v.needed() { b.s[k].1 = S::Do(v.clone()); } else { b.s.remove(k); continue; } }
                 }
             }
             k += 1;
@@ -888,8 +910,8 @@ fn clash(s: &S, e: &E) -> bool {
             E::Tmp { .. } => false,
             E::Sub { e: t, .. } if matches!(&**t, E::Tmp { .. }) => false,
             _ if acts => true,
-            E::Loc { lvl, wd, n, .. } => e.any(&mut |k| matches!(k, E::Loc { lvl: l, wd: w, n: m, .. } if l == lvl && *w < wd + n && *wd < w + m) || matches!(k, E::Mem { .. } | E::Byte { .. })),
-            E::Glo { wd, n } => e.any(&mut |k| matches!(k, E::Glo { wd: w, n: m } if *w < wd + n && *wd < w + m) || matches!(k, E::Mem { .. } | E::Byte { .. })),
+            E::Loc { lvl, wd, n, .. } => e.any(&mut |k| matches!(k, E::Loc { lvl: l, wd: w, n: m, .. } if l == lvl && *w < wd + n && *wd < w + m) || matches!(k, E::Mem { .. } | E::Byte { .. } | E::Elem { .. })),
+            E::Glo { wd, n } => e.any(&mut |k| matches!(k, E::Glo { wd: w, n: m } if *w < wd + n && *wd < w + m) || matches!(k, E::Mem { .. } | E::Byte { .. } | E::Elem { .. })),
             _ => e.reads(),
         }
     };

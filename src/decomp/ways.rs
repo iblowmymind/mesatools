@@ -37,6 +37,10 @@ pub enum Kind {
     Returns,
     /// `IF (v ← a) = b` for `v ← a; IF v = b`.
     Inside,
+    /// `DO IF c THEN RETURN; a ENDLOOP` for `UNTIL c DO a ENDLOOP; RETURN`.
+    Leaves,
+    /// `f[b, (v ← a)]` for `v ← a; f[b, v]`, where v is anywhere in the next statement.
+    Held,
     /// `v ← a; UNTIL c DO ...; v ← b` for `FOR v ← a, b UNTIL c`.
     NoSeq,
     /// `IF c THEN v ← a ELSE v ← b` for `v ← IF c THEN a ELSE b`.
@@ -69,7 +73,8 @@ pub enum Kind {
     Extracts,
     /// `p ← z.NEW[T ← a]` for `p ← z.NEW[T]; p^ ← a`.
     Made,
-    /// `IF NOT c THEN RETURN; a` for `IF c THEN a ELSE RETURN`.
+    /// `IF NOT c THEN RETURN; a` for `IF c THEN a ELSE RETURN`, and the same of
+    /// the only arm of a SELECT that goes on.
     Guard,
     /// `1000B + a` for `a + 1000B`, of long values.
     First,
@@ -110,7 +115,7 @@ pub enum Kind {
 }
 use Kind::*;
 /// The order they are tried in.
-const ALL: [Kind; 40] = [Late, Args, Ranged, Exits, Last, Built, Filled, Loose, Chosen, Parted, United, Given, Stored, Length, Made, Temps, Extracts, Limit, Guard, First, Tails, Rest, Apart, Across, Shared, Inside, Before, Statements, Joined, Returns, NoSeq, Said, Named, Selects, Tests, Turned, Swapped, Between, Within, OtherArm];
+const ALL: [Kind; 42] = [Late, Args, Ranged, Exits, Last, Built, Filled, Loose, Chosen, Parted, United, Given, Stored, Length, Made, Temps, Extracts, Limit, Guard, First, Tails, Rest, Apart, Across, Shared, Inside, Held, Leaves, Before, Statements, Joined, Returns, NoSeq, Said, Named, Selects, Tests, Turned, Swapped, Between, Within, OtherArm];
 const COPIES: [Kind; 3] = [Both, Primed, Copied];
 /// Places tried one by one.
 const PLACES: u16 = 10;
@@ -181,6 +186,8 @@ pub fn apply(way: &Way, t: Vec<A>, results: &std::collections::BTreeSet<u32>, r:
             Statements => statements(&mut t, &mut s),
             NoSeq => no_seq(&mut t, &mut s),
             Inside => inside(&mut t, &mut s),
+            Held => held(&mut t, &mut s),
+            Leaves => leaves(&mut t, &mut s),
             OtherArm => other_arm(&mut t, &mut s),
             Turned | Swapped => t = super::tree::map(&t, &mut |e| turned(e, k == Swapped, &mut s)),
             Within => t = super::tree::map(&t, &mut |e| within(e, &mut s)),
@@ -568,6 +575,11 @@ fn guard(v: &mut Vec<A>, s: &mut Sites) {
                 }
             }
         }
+        // `SELECT v FROM a => NULL; ENDCASE => ERROR; b`, where only one arm goes on
+        if let A::Select(_, arms, d) = &mut v[i] {
+            let mut on: Vec<&mut Vec<A>> = arms.iter_mut().map(|a| &mut a.1).chain([d]).filter(|b| super::tree::falls(b) || matches!(b.last(), Some(A::Ret(..)))).collect();
+            if let [b] = &mut on[..] { if !b.is_empty() && s.here() { let rest = std::mem::take(*b); v.splice(i + 1..i + 1, rest); } }
+        }
         each_list(&mut v[i], &mut |v| guard(v, s));
         i += 1;
     }
@@ -853,6 +865,31 @@ fn before(v: &mut Vec<A>, s: &mut Sites) {
 
 /// `IF v = 1 THEN a ELSE IF v = 2 THEN b` as a SELECT.
 fn selects(v: &mut Vec<A>, s: &mut Sites) {
+    // whether these statements begin with a test of `on`
+    let same = |a: Option<&A>, on: &X| match a { Some(A::If(c, ..)) => picked(c).is_some_and(|p| p.0 == *on), Some(A::Select(o, ..)) => o == on, _ => false };
+    let mut i = 0;
+    while i < v.len() {
+        let on = if let A::If(c, ..) = &v[i] { picked(c).map(|p| p.0) } else { None };
+        if let Some(on) = on {
+            // `IF v = a THEN RETURN[p]; IF v = b ...`
+            if matches!(&v[i], A::If(_, p, q) if q.is_empty() && !super::tree::falls(p)) && same(v.get(i + 1), &on) {
+                let rest = v.split_off(i + 1);
+                if let A::If(_, _, q) = &mut v[i] { *q = rest; }
+            }
+            // `... ELSE RETURN[IF v = b THEN p ELSE q]`
+            if let A::If(_, _, q) = &mut v[i] {
+                let new = match &q[..] {
+                    [A::Ret(pc, r)] => match &r[..] { [e] => match &**e { E::Cond { c, a, b, .. } if picked(c).is_some_and(|p| p.0 == on) => {
+                        let ret = |e: &X| if is_error(e) { vec![A::S(*pc, S::Do(e.clone())), A::Never] } else { vec![A::Ret(*pc, vec![e.clone()])] };
+                        Some(A::If(c.clone(), ret(a), ret(b)))
+                    } _ => None }, _ => None },
+                    _ => None,
+                };
+                if let Some(n) = new { *q = vec![n]; }
+            }
+        }
+        i += 1;
+    }
     for a in v.iter_mut() {
         each_list(a, &mut |v| selects(v, s));
         let A::If(c, p, q) = a else { continue };
@@ -867,6 +904,7 @@ fn selects(v: &mut Vec<A>, s: &mut Sites) {
 /// The value a condition tests, and how, also where that is of two words.
 fn picked(c: &X) -> Option<(X, Vec<X>)> {
     super::tree::tests(c).or_else(|| match &**c {
+        E::Bin { op: Op::Eq, w: 2, a, b, .. } if !a.acts() && !b.acts() => Some((a.clone(), vec![b.clone()])),
         E::Bin { op, w: 2, a, b, .. } if op.is_rel() && *op != Op::Ne && !a.acts() && !b.acts() => Some((a.clone(), vec![super::tree::with_value(c, &x(E::K(0)))])),
         _ => None,
     })
@@ -877,7 +915,9 @@ fn select_value(e: &X, s: &mut Sites) -> X {
     let E::Cond { c, a, b, n } = &*e else { return e };
     let Some((on, ks)) = picked(c) else { return e };
     if !s.here() { return e; }
-    x(E::Case { on: Some(on), arms: vec![(ks, a.clone())], other: b.clone(), n: *n })
+    let mut arms = vec![(ks, a.clone())];
+    let other = match &**b { E::Case { on: Some(o), arms: more, other, .. } if *o == on => { arms.extend(more.iter().cloned()); other } _ => b };
+    x(E::Case { on: Some(on), arms, other: other.clone(), n: *n })
 }
 
 /// A RETURN in the only arm of a SELECT that comes to one, after the SELECT,
@@ -964,6 +1004,71 @@ fn inside(v: &mut Vec<A>, s: &mut Sites) {
             }
         }
         i += 1;
+    }
+}
+
+/// A loop's test as its first statement, with what follows the loop in it.
+fn leaves(v: &mut Vec<A>, s: &mut Sites) {
+    let mut i = 0;
+    while i < v.len() {
+        each_list(&mut v[i], &mut |v| leaves(v, s));
+        i += 1;
+        let ends = matches!(v[i..], [A::Ret(..) | A::Never] | [A::S(..), A::Ret(..) | A::Never]);
+        let A::Loop(id, head, body) = &v[i - 1] else { continue };
+        let (c, head) = match head {
+            Head::Until(c) => (c.clone(), Head::Ever),
+            Head::While(c) => (not(c), Head::Ever),
+            Head::Seq { v, a, b, cond: Some(c) } => (c.clone(), Head::Seq { v: v.clone(), a: a.clone(), b: b.clone(), cond: None }),
+            Head::For { v, a, b, closed, open, down, cond: Some(c) } => (c.clone(), Head::For { v: v.clone(), a: a.clone(), b: b.clone(), closed: *closed, open: *open, down: *down, cond: None }),
+            _ => continue,
+        };
+        if !s.here() { continue; }
+        let id = *id;
+        let whole = ends && !matches!(head, Head::For { .. }) && super::tree::count(body, &A::Exit(id)) == 0;
+        let body = body.clone();
+        let out = if whole { v.split_off(i) } else { vec![A::Exit(id)] };
+        v[i - 1] = A::Loop(id, head, [vec![A::If(c, out, vec![])], body].concat());
+    }
+}
+
+/// `v ← a; f[b, v]` as `f[b, (v ← a)]`.
+fn held(v: &mut Vec<A>, s: &mut Sites) {
+    // the only mention of v, if it is always evaluated
+    fn put(e: &X, d: &X, y: &X, hit: &mut bool) -> X {
+        if e == d { *hit = true; return x(E::Set(d.clone(), y.clone())); }
+        let first = matches!(&**e, E::AndIf(..) | E::OrIf(..) | E::Cond { .. });
+        if matches!(&**e, E::Case { .. }) { return e.clone(); }
+        let mut n = 0;
+        x(e.map(&mut |k| { n += 1; if *hit || first && n > 1 { k.clone() } else { put(k, d, y, hit) } }))
+    }
+    let mut i = 0;
+    while i < v.len() {
+        each_list(&mut v[i], &mut |v| held(v, s));
+        i += 1;
+        if i >= v.len() { break; }
+        let A::S(_, S::Set(d, y)) = &v[i - 1] else { continue };
+        let E::Loc { v: id @ 1.., .. } = &**d else { continue };
+        if y.acts() || matches!(&**y, E::Row { .. } | E::Cond { .. } | E::Case { .. } | E::Cat(_) | E::All(..) | E::Fill(..)) { continue; }
+        let mine = |e: &X| { let mut n = 0; e.count(&mut |e| if matches!(e, E::Loc { v, .. } | E::LA { v, .. } if v == id) { n += 1; }); n };
+        let mut hit = false;
+        let f = &mut |e: &X| if hit { e.clone() } else { put(e, d, y, &mut hit) };
+        // (what is stored through a pointer comes before the pointer)
+        let (new, n) = match &v[i] {
+            A::S(pc, S::Set(q, e)) if q != d => {
+                let e2 = f(e);
+                let q2 = if let E::Mem { p, off, n } = &**q { x(E::Mem { p: f(p), off: *off, n: *n }) } else { q.clone() };
+                (A::S(*pc, S::Set(q2, e2)), mine(q) + mine(e))
+            }
+            A::S(pc, S::Do(e)) => (A::S(*pc, S::Do(f(e))), mine(e)),
+            A::Ret(pc, r) => (A::Ret(*pc, r.iter().map(&mut *f).collect()), r.iter().map(mine).sum()),
+            A::If(c, a, b) => (A::If(f(c), a.clone(), b.clone()), mine(c)),
+            A::Select(c, arms, o) => (A::Select(f(c), arms.clone(), o.clone()), mine(c)),
+            _ => continue,
+        };
+        if !hit || n != 1 || !s.here() { continue; }
+        v[i] = new;
+        i -= 1;
+        v.remove(i);
     }
 }
 
@@ -1198,7 +1303,7 @@ pub fn module(u: &Unit, original: &[u8], compile: &dyn Fn(Vec<u8>) -> Result<Vec
     // and now where they didn't help before
     search(&COPIES, None, &mut ways, &mut now, &mut best);
     // what is said twice in all places may be needed in only some of them
-    for kind in [Both, Copied, Primed, Tails, Rest, Parted, Statements, Swapped, Turned, OtherArm, Inside, Selects, Across, Apart, Built, Filled, Loose, Named] {
+    for kind in [Both, Copied, Primed, Tails, Rest, Parted, Statements, Swapped, Turned, OtherArm, Inside, Held, Leaves, Selects, Across, Apart, Built, Filled, Loose, Named] {
         // (of two that are as good the one that says less)
         let less = !matches!(kind, Both | Copied | Primed | Tails | Rest | Parted | Statements);
         let mut done: BTreeSet<u32> = BTreeSet::new();

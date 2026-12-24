@@ -18,6 +18,8 @@ pub struct Row {
     pub bits: u32,
     /// The pointer is pushed again.
     pub keep: bool,
+    /// The pointer was there before the value: a constructor, not an assignment.
+    pub under: bool,
 }
 
 /// (The first time, runs that go on in another block are left for the second,
@@ -95,7 +97,9 @@ fn row(cx: &Cx, s: &[(usize, S)], reads: &HashMap<u32, usize>, first: bool) -> O
     while k < s.len() {
         // values worked out on the way
         if let (S::Set(d, v), true) = (&s[k].1, !out.is_empty()) {
-            if matches!(&**d, E::Tmp { .. }) && Some(v) != of.as_ref() && !v.any(&mut |e| matches!(e, E::Mem { .. } | E::Loc { lvl: 0, v: 0, .. })) { copies.push(s[k].clone()); k += 1; continue; }
+            // (nothing else reads a temporary of the frame that is not finished)
+            let own = matches!(of.as_deref(), Some(E::LA { lvl: 0, v: 0, .. }));
+            if matches!(&**d, E::Tmp { .. }) && Some(v) != of.as_ref() && !v.any(&mut |e| matches!(e, E::Loc { lvl: 0, v: 0, .. }) || !own && matches!(e, E::Mem { .. })) { copies.push(s[k].clone()); k += 1; continue; }
             if let E::Tmp { id, .. } = &**d {
                 let field = |s: &(usize, S)| rows.get(&s.0).is_some_and(|r| Some(&r.p) == of.as_ref()) && matches!(&s.1, S::Set(q, v) if !matches!(&**q, E::Tmp { .. }) && v.uses_tmp(*id) > 0);
                 if !v.acts() && reads.get(id) == Some(&1) && s[k + 1..].iter().take_while(|s| matches!(&s.1, S::Set(q, _) if matches!(&**q, E::Tmp { .. })) || rows.get(&s.0).is_some_and(|r| Some(&r.p) == of.as_ref())).any(field) {
@@ -110,6 +114,11 @@ fn row(cx: &Cx, s: &[(usize, S)], reads: &HashMap<u32, usize>, first: bool) -> O
             // a block of words goes through the pointer from a temporary
             let (Some(p), S::Set(d, v)) = (&of, &s[k].1) else { break };
             if matches!(&**d, E::Loc { lvl: 0, v: 0, .. } | E::Tmp { .. }) && v == p { copies.push(s[k].clone()); k += 1; continue; }
+            // (what else was on the stack is put away before a call for one of the values)
+            if let (E::Loc { lvl: 0, wd, n, v: 0 }, E::LA { lvl: 0, wd: at, v: 0 }) = (&**d, &**p) {
+                let end = out.iter().map(|o| (o.0 + o.1).div_ceil(16)).max().unwrap_or(1);
+                if !v.acts() && !v.any(&mut |e| matches!(e, E::Mem { .. })) && (wd + n <= *at || at + end <= *wd) && !v.any(&mut |e| matches!(e, E::Loc { lvl: 0, wd, n, .. } if *wd < at + end && *at < wd + n)) { copies.push(s[k].clone()); k += 1; continue; }
+            }
             let E::Mem { p: q, off, n } = &**d else { break };
             // (words are copied from elsewhere, constant ones from the code, with the pointer loaded again)
             let on = k > 0 && *n > 2 && q == p && !v.acts() && !v.any(&mut |e| matches!(e, E::Mem { p, .. } if p == q)) && kept && out.last().is_some_and(|l| l.0 + l.1 == off * 16);
@@ -141,7 +150,7 @@ fn row(cx: &Cx, s: &[(usize, S)], reads: &HashMap<u32, usize>, first: bool) -> O
         // (the address of a temporary is loaded again when a call comes between)
         if !r.keep && !matches!(&*r.p, E::LA { lvl: 0, v: 0, .. }) { break; }
     }
-    if out.is_empty() || out.len() < 2 && !rows.get(&s[0].0).is_some_and(|r| r.keep) { return None; }
+    if out.is_empty() || out.len() < 2 && !rows.get(&s[0].0).is_some_and(|r| r.keep || r.under && matches!(&*out[0].2, E::K(_))) { return None; }
     if !read.is_empty() {
         fn put(e: &X, read: &[(X, X)]) -> X { if let Some(r) = read.iter().find(|r| r.0 == *e) { return put(&r.1, read); } x(e.map(&mut |k| put(k, read))) }
         if read.iter().any(|(t, _)| !out.iter().any(|o| o.2.any(&mut |e| *e == **t)) && !read.iter().any(|r| r.1.any(&mut |e| *e == **t))) { return None; }
@@ -153,15 +162,21 @@ fn row(cx: &Cx, s: &[(usize, S)], reads: &HashMap<u32, usize>, first: bool) -> O
 }
 
 fn whole(cx: &Cx, s: &super::sym::Sym, p: &X, sets: &[(u32, u32, X)], raw: bool) -> Option<S> {
+    // from the beginning of the variable
+    if let ([only], E::LA { lvl: 0, wd, v: v @ 1.. }) = (sets, &**p) {
+        let at = s.word_of(*v);
+        if *wd > at { return whole(cx, s, &x(E::LA { lvl: 0, wd: at, v: *v }), &[(only.0 + (wd - at) * 16, only.1, only.2.clone())], raw); }
+    }
     let first = sets[0].0 / 16;
     let end = sets.iter().map(|x| x.0 + x.1).max()?.div_ceil(16);
     // what the pointer points to, or a part of it
     for from in if first == 0 { vec![0] } else { vec![first, 0] } {
-        for n in end - from..end - from + 24 {
+        for n in end - from..end - from + if sets.len() == 1 { 64 } else { 24 } {
             let d = x(mem(p.clone(), from, n));
             let Some(pl) = cx.place(&d, 0) else { continue };
             if pl.ty == 0 || !matches!(s.tag(pl.ty), tc::RECORD | tc::ARRAY) || s.words(pl.ty) != n { continue; }
             let st: Vec<(u32, u32, X)> = sets.iter().map(|k| (k.0 - from * 16, k.1, k.2.clone())).collect();
+            let st = s.unpad(pl.ty, st);
             let r = Ren::new(cx, s);
             if r.in_sequence(pl.ty, &st) { continue; }
             if let Some(st) = r.split_constants(pl.ty, st.clone()).filter(|st| r.fields_value(pl.ty, st, 0).is_some()) { return Some(S::Set(d, x(E::Row { t: pl.ty, st, n }))); }
@@ -208,7 +223,7 @@ pub fn settle(cx: &Cx, p: &mut Proc) {
             if let S::Set(d, v) = &b.s[i].1 { if let E::Row { t: 0, st, n } = &**v {
                 let t = cx.ty(d);
                 let r = Ren::new(cx, s);
-                let fit = if t != 0 && s.words(t) == *n { r.split_constants(t, st.clone()).filter(|st| r.fields_value(t, st, 0).is_some()) } else { None };
+                let fit = if t != 0 && s.words(t) == *n { r.split_constants(t, s.unpad(t, st.clone())).filter(|st| r.fields_value(t, st, 0).is_some()) } else { None };
                 let (t, st) = match fit { Some(st) => (t, st), None => (NO_TYPE, st.clone()) };
                 b.s[i].1 = S::Set(d.clone(), x(E::Row { t, st, n: *n }));
             } }

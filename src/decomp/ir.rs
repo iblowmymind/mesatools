@@ -52,6 +52,10 @@ pub enum E {
     Bits { e: X, pos: u32, size: u32 },
     /// Byte `i` + `off` from `p`.
     Byte { p: X, i: X, off: u32 },
+    /// `size` bits of an array packed closer than bytes: `i` times `by` bits,
+    /// and `at` bits, from `p`; `wide`: the code divides `i` into a word and an
+    /// element of it.
+    Elem { p: X, i: X, by: u32, at: u32, size: u32, wide: bool },
     /// Addresses: of a frame word, of a global (a long pointer if `long`).
     LA { lvl: u32, wd: u32, v: u32 },
     GA { wd: u32, long: bool },
@@ -185,7 +189,7 @@ impl E {
         match self {
             E::All(_, n) => *n,
             E::Fill(a, n) => a.words() * n,
-            E::K(_) | E::Bits { .. } | E::Byte { .. } | E::LA { .. } | E::Sem(_) | E::Not(_) | E::AndIf(..) | E::OrIf(..) | E::MsgPtr => 1,
+            E::K(_) | E::Bits { .. } | E::Byte { .. } | E::Elem { .. } | E::LA { .. } | E::Sem(_) | E::Not(_) | E::AndIf(..) | E::OrIf(..) | E::MsgPtr => 1,
             E::CodeAddr(_) | E::Str { .. } | E::Room(_) => 1,
             E::KK(_) | E::Lp(_) | E::Lint(_) | E::Link(_) | E::PDesc(_) | E::SDesc(_) | E::MulL(..) => 2,
             E::GA { long, .. } => if *long { 2 } else { 1 },
@@ -207,7 +211,7 @@ impl E {
             E::Mem { p, .. } => vec![p],
             E::Code { i: Some(i), .. } => vec![i],
             E::Bits { e, .. } | E::Sub { e, .. } => vec![e],
-            E::Byte { p, i, .. } => vec![p, i],
+            E::Byte { p, i, .. } | E::Elem { p, i, .. } => vec![p, i],
             E::Lp(a) | E::Lint(a) | E::Neg(a) | E::Not(a) | E::Sem(a) | E::All(a, _) | E::Fill(a, _) => vec![a],
             E::Bin { a, b, .. } | E::MulL(a, b) | E::LDiv { a, b, .. } | E::AndIf(a, b) | E::OrIf(a, b) => vec![a, b],
             E::Cat(v) => v.iter().collect(),
@@ -229,6 +233,7 @@ impl E {
             E::Bits { e, pos, size } => E::Bits { e: f(e), pos: *pos, size: *size },
             E::Sub { e, off, n } => sub_e(f(e), *off, *n),
             E::Byte { p, i, off } => { let p = f(p); E::Byte { p, i: f(i), off: *off } }
+            E::Elem { p, i, by, at, size, wide } => { let p = f(p); E::Elem { p, i: f(i), by: *by, at: *at, size: *size, wide: *wide } }
             E::Lp(a) => E::Lp(f(a)),
             E::Lint(a) => E::Lint(f(a)),
             E::Neg(a) => E::Neg(f(a)),
@@ -262,8 +267,11 @@ impl E {
     pub fn any(&self, f: &mut dyn FnMut(&E) -> bool) -> bool { f(self) || matches!(self, E::Set(d, _) if f(d)) || self.kids().iter().any(|k| k.any(f)) }
     /// Changes something, or can (a call, an assignment, an odd instruction).
     pub fn acts(&self) -> bool { self.any(&mut |e| matches!(e, E::Call(_) | E::Set(..)) || matches!(e, E::Inst { code, .. } if !pure_inst(code))) }
+    /// Something is lost when it isn't evaluated; reading a register's or a
+    /// frame's word (ROB) is no loss.
+    pub fn needed(&self) -> bool { self.any(&mut |e| matches!(e, E::Call(_) | E::Set(..)) || matches!(e, E::Inst { code, .. } if !pure_inst(code) && !matches!(code[..], [0o371, 0o36, _]))) }
     /// Reads storage that a call or a store through a pointer can change.
-    pub fn reads(&self) -> bool { self.any(&mut |e| match e { E::Loc { lvl, wd, n, .. } => *lvl > 0 || shared(*wd, *n), E::Glo { .. } | E::Mem { .. } | E::Byte { .. } => true, _ => false }) }
+    pub fn reads(&self) -> bool { self.any(&mut |e| match e { E::Loc { lvl, wd, n, .. } => *lvl > 0 || shared(*wd, *n), E::Glo { .. } | E::Mem { .. } | E::Byte { .. } | E::Elem { .. } => true, _ => false }) }
     pub fn uses_tmp(&self, id: u32) -> u32 { let mut n = 0; self.count(&mut |e| if matches!(e, E::Tmp { id: i, .. } if *i == id) { n += 1 }); n }
     pub fn count(&self, f: &mut dyn FnMut(&E)) { f(self); if let E::Set(d, _) = self { f(d); } for k in self.kids() { k.count(f); } }
 }

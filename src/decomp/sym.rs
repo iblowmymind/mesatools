@@ -289,6 +289,20 @@ impl<'a> Sym<'a> {
     pub fn is_bool(&self, t: Ty) -> bool { let u = self.under(t); u != 0 && u == self.under(T_BOOL) }
     pub fn is_char(&self, t: Ty) -> bool { let r = self.range_root(t); r != 0 && self.st.cons_tag(r) == tc::BASIC && self.st.basic_code(r) == CODE_CHAR }
     pub fn is_unspec(&self, t: Ty) -> bool { let u = self.under(t); u != 0 && self.st.cons_tag(u) == tc::BASIC && self.st.basic_code(u) == CODE_ANY }
+    /// The unused bits before a record of less than a word, when it has the
+    /// word to itself.
+    pub fn pad(&self, t: Ty) -> u32 { if self.tag(t) == tc::RECORD && self.words(t) == 1 { 16u32.saturating_sub(self.bits(t).max(1)) } else { 0 } }
+    /// The fields stored in such a word as those of the record: the first one
+    /// was stored with the unused bits.
+    pub fn unpad<V>(&self, t: Ty, st: Vec<(u32, u32, V)>) -> Vec<(u32, u32, V)> {
+        let pad = self.pad(t);
+        if pad == 0 || !st.iter().all(|f| if f.0 == 0 { f.1 > pad } else { f.0 > pad }) { return st; }
+        let fs = self.fields(t);
+        if !st.iter().all(|f| fs.iter().any(|g| g.bit == f.0.saturating_sub(pad) && (f.0 > 0 || g.bits == f.1 - pad))) && (st.len() < 2 || st.iter().map(|f| f.0 + f.1).max() != Some(16)) { return st; }
+        st.into_iter().map(|(b, n, v)| if b == 0 { (0, n - pad, v) } else { (b - pad, n, v) }).collect()
+    }
+    /// UNSPECIFIED or LONG UNSPECIFIED.
+    pub fn is_any(&self, t: Ty) -> bool { self.is_unspec(t) || self.tag(t) == tc::LONG && self.is_unspec(self.st.long_range_type(self.under(t))) }
     pub fn is_real(&self, t: Ty) -> bool { self.tag(t) == tc::REAL }
     pub fn is_string_body(&self, t: Ty) -> bool { let u = self.under(t); u != 0 && u == self.under(T_STRINGBODY) }
     /// The type a subrange is of, at the bottom.

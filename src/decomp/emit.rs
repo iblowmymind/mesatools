@@ -46,6 +46,8 @@ struct M<'c, 'a> {
     inside: BTreeMap<u32, BTreeSet<u32>>,
     texts: BTreeMap<u32, String>,
     /// The catch phrases of the procedure at hand.
+    /// The words in the code of the strings that the text has.
+    strs: RefCell<HashSet<u32>>,
     caught: RefCell<BTreeMap<u32, Proc>>,
     descs: RefCell<HashMap<u32, Rc<HashMap<u32, X>>>>,
     /// LOCKS: the lock, and the parameter it is found with, and its type.
@@ -114,7 +116,7 @@ pub fn module(u: &Unit) -> Output {
     }
     let (catch_pcs, enables) = catch_table(u);
     let r = Ren::new(&cx, &s);
-    let mut m = M { gstrings: Default::default(), u, s: &s, cx: &cx, r, catch_pcs, enables, failed: vec![], procs: 0, outside: Default::default(), inside: Default::default(), placed: Default::default(), texts: BTreeMap::new(), caught: Default::default(), descs: Default::default(), locks: None };
+    let mut m = M { gstrings: Default::default(), u, s: &s, cx: &cx, r, catch_pcs, enables, failed: vec![], procs: 0, outside: Default::default(), inside: Default::default(), placed: Default::default(), texts: BTreeMap::new(), strs: Default::default(), caught: Default::default(), descs: Default::default(), locks: None };
     if u.syms.is_none() { m.bare() } else { m.module() }
 }
 
@@ -311,6 +313,20 @@ impl<'c, 'a> M<'c, 'a> {
             self.u.places.borrow_mut().insert(e, copies.unwrap_or(n));
         }
         tree::by_strings(&mut t, &|c| levels[0].iter().find(|s| s.1 <= c && c < s.1 + s.2).map_or((0, c), |s| (s.1, c)), &mut vec![]);
+        // a string of a statement that is never done: `IF debug THEN Put["..."L]`
+        tree::each(&t, &mut |e| { e.any(&mut |e| { if let E::Str { wd, local: true } = e { self.strs.borrow_mut().insert(*wd); } false }); });
+        if let (Kind::Proc(_), true) = (kind, self.inner_of(b).is_empty()) {
+            let strs = self.strs.borrow();
+            let mut dead = vec![];
+            for &(_, c, n) in &levels[0] {
+                let mut k = c;
+                while let (true, Some(t)) = (k < c + n, self.u.string(k as usize)) { if !strs.contains(&k) { dead.push(k); } k += 2 + (t.len() as u32).div_ceil(2); }
+            }
+            for wd in dead.into_iter().rev() {
+                let is = E::Bin { op: Op::Ne, num: Num::Any, w: 1, a: x(E::Str { wd, local: true }), b: x(E::K(0)) };
+                t.insert(0, A::If(x(E::AndIf(x(E::K(0)), x(is))), vec![], vec![]));
+            }
+        }
         tree::pair_locks(&mut t);
         if extra.spill.get() { bail!("statements outside an ENABLE are mixed with those in it") }
         // blocks with declarations; what procedures inside use is declared with them

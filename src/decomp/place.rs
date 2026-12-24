@@ -154,7 +154,7 @@ impl<'a> Cx<'a> {
         let Some(s) = self.s() else { return 0 };
         match e {
             E::K(_) | E::KK(_) | E::Cat(_) | E::All(..) | E::Fill(..) | E::CodeAddr(_) | E::Code { .. } | E::MsgPtr => 0,
-            E::Loc { .. } | E::Glo { .. } | E::Mem { .. } | E::Bits { .. } | E::Byte { .. } => self.place(e, 0).map_or(0, |p| p.ty),
+            E::Loc { .. } | E::Glo { .. } | E::Mem { .. } | E::Bits { .. } | E::Byte { .. } | E::Elem { .. } => self.place(e, 0).map_or(0, |p| p.ty),
             E::Lp(a) if matches!(&**a, E::Str { .. } | E::Room(_)) => s.long_string,
             E::LA { .. } | E::GA { .. } | E::Lp(_) => 0,
             E::Row { t, .. } => if *t == NO_TYPE { 0 } else { *t },
@@ -292,6 +292,32 @@ impl<'a> Cx<'a> {
         }
     }
 
+    /// The bits that `d`, the operand of RLFS or WLFS, says are wanted from `p`,
+    /// as an element of a packed array.
+    pub fn elem(&self, p: &X, d: &X) -> Option<E> {
+        let (mut k, mut ts) = (0, vec![]);
+        self.terms(d, 1, &mut k, &mut ts);
+        let [(i, sc)] = &ts[..] else { return None };
+        if k < 0 || sc % 16 != 0 { return None; }
+        let (by, at, size) = (sc / 16, k as u32 / 16, k as u32 % 16 + 1);
+        if at % by + size > by { return None; }
+        // `p + i / n`, and there element `i MOD n`
+        let per = 16 / by.clamp(1, 16);
+        if let (E::Bin { op: r @ (Op::And | Op::Mod), a: i, b: m, .. }, E::Bin { op: Op::Add, w: 2, a: p, b: q, .. }) = (&**i, &**p) {
+            let q = match &**q { E::Cat(v) if v.len() == 2 && matches!(&*v[1], E::K(0)) => &v[0], E::Lp(q) | E::Lint(q) => q, _ => q };
+            let same = match &**q {
+                E::Bin { op: Op::Div, a: j, b, .. } => i == j && matches!(&**b, E::K(n) if *n as u32 == per),
+                E::Bin { op: Op::Shift, a: j, b, .. } => i == j && matches!(&**b, E::K(n) if (*n as i16) < 0 && 1 << -(*n as i16) == per as i32),
+                _ => false,
+            };
+            if same && matches!(&**m, E::K(n) if *n as u32 + (*r == Op::And) as u32 == per) {
+                let e = E::Elem { p: p.clone(), i: i.clone(), by, at, size, wide: true };
+                // (what a made-up variable stands for can still come in)
+                if matches!(&**i, E::Tmp { .. }) || self.place(&e, 0).is_some() { return Some(e); }
+            }
+        }
+        Some(E::Elem { p: p.clone(), i: i.clone(), by, at, size, wide: false }).filter(|e| self.place(e, 0).is_some())
+    }
     /// The path to the storage `e` names.  `want` helps choose between a
     /// record and its only field.
     pub fn place(&self, e: &E, want: Ty) -> Option<Place> {
@@ -314,6 +340,12 @@ impl<'a> Cx<'a> {
                 let mut k = *off as i64 * 8;
                 let d = self.byte_index(i, &mut k);
                 self.mem_place(p, k, 8, d, want)
+            }
+            E::Elem { p, i, by, at, size, .. } => {
+                let (mut k, mut ts) = (0, vec![]);
+                self.terms(i, 1, &mut k, &mut ts);
+                let (i, k) = if let ([(j, 1)], true) = (&ts[..], k != 0) { (j, k) } else { (i, 0) };
+                self.mem_place(p, *at as i64 + k * *by as i64, *size, vec![(i.clone(), *by)], want)
             }
             E::Sub { e: v, off, n } => {
                 let t = self.ty(v);
@@ -486,6 +518,10 @@ impl<'a> Cx<'a> {
                     return;
                 }
                 let fs = s.fields(t);
+                // the first field of less than a word is taken with the unused bits before it
+                if let (true, true, Some(f)) = (at < 0 && at >= size as i64 - 16, dyn_ok(d), fs.first()) {
+                    if f.bit == 0 && at + bits as i64 == f.bits as i64 { return self.find(t, 0, f.bits, d, path, out, depth); }
+                }
                 for near in [true, false] {
                     if !near && (dyn_ok(d) || !out.is_empty()) { break; }
                     for f in &fs {
@@ -513,7 +549,9 @@ impl<'a> Cx<'a> {
                         if !f.name.is_empty() { path.push(Sel::Field(f.name.clone())); }
                         // a field that fills up its word
                         if dyn_ok(d) && at == lo && bits == f.bits && bits < 16 && (s.bits(f.ty) < bits || s.is_rel(f.ty) && s.bits(f.ty) != bits) { out.push((path.clone(), f.ty)); }
-                        self.find(f.ty, at - lo, bits, d, path, out, depth + 1);
+                        // a record narrower than its field is at the right of it
+                        let pad = if f.bits <= 16 && s.tag(f.ty) == tc::RECORD && !self.ends_open(f.ty) { f.bits.saturating_sub(s.bits(f.ty)) as i64 } else { 0 };
+                        if pad > 0 && bits < f.bits { self.find(f.ty, at - lo - pad, bits, d, path, out, depth + 1); } else { self.find(f.ty, at - lo, bits, d, path, out, depth + 1); }
                         if !f.name.is_empty() { path.pop(); }
                     }
                 }
@@ -548,7 +586,9 @@ impl<'a> Cx<'a> {
                 let ft = s.tag(f.ty);
                 if ft == tc::UNION { if l <= at { self.find_union(s.under(f.ty), l, at, bits, d, path, out, depth + 1); } continue; }
                 let open = ft == tc::SEQUENCE;
-                if !(l <= at && (at + bits as i64 <= h || open || !dyn_ok(d) && at < h)) { continue; }
+                // (`a[i - 1]`, and an array said to have no elements)
+                let near = !dyn_ok(d) && out.is_empty() && at < l && at + 64 > l && ft == tc::ARRAY;
+                if !near && !(l <= at && (at + bits as i64 <= h || open || !dyn_ok(d) && (at < h || h == l))) { continue; }
                 if open {
                     let q = s.under(f.ty);
                     let tag = s.st.seq_tag_sei(q);
