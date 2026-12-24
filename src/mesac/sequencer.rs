@@ -78,6 +78,8 @@ impl Compiler {
         out.warnings = self.data.n_warnings;
         out.log = self.log_text();
         out.debug = std::mem::take(&mut self.debug);
+        out.mentions = std::mem::take(&mut self.data.mentions);
+        out.locals = std::mem::take(&mut self.data.locals);
         out.unset_rel_offsets = self.unset_rel_offsets();
         let _ = ec::ABORTED;
         Ok(out)

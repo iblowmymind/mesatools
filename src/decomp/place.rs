@@ -389,6 +389,8 @@ impl<'a> Cx<'a> {
 
     fn mem_place(&self, p: &X, at: i64, bits: u32, extra: Vec<(X, u32)>, want: Ty) -> Option<Place> {
         let s = self.s()?;
+        // (a long copy to or from what is short: `r ← p^`)
+        let p = match &**p { E::Lp(q) if bits > 32 && s.referent(self.ty(q)).is_some() => q, _ => p };
         let (mut k, mut ts) = (0i64, vec![]);
         self.terms(p, 1, &mut k, &mut ts);
         let at = at + k * 16;

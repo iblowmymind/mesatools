@@ -36,6 +36,8 @@ pub struct Ren<'c, 'a> {
     pub s: &'a Sym<'a>,
     /// Catch phrases' statements, by catch index.
     pub catches: RefCell<HashMap<u32, Vec<A>>>,
+    /// The catch phrases of ENTRY procedures with an arm for UNWIND.
+    pub unwinds: RefCell<HashSet<u32>>,
     /// Procedures declared in catch phrases: name and text.
     pub inside: RefCell<HashMap<u32, Vec<(String, Vec<String>)>>>,
     /// The arguments of the signal whose arm this is.
@@ -49,6 +51,10 @@ pub struct Ren<'c, 'a> {
     /// Variables whose only use is one FOR loop.
     pub loop_vars: RefCell<HashSet<SEIndex>>,
     pub loop_tmps: RefCell<HashSet<u32>>,
+    /// Whether constants may go by their names: not where they are declared.
+    pub naming: Cell<bool>,
+    /// Temporaries declared in a block, by its number.
+    pub scope_tmps: RefCell<HashMap<usize, Vec<u32>>>,
     /// The loop EXIT and LOOP belong to.
     inner: Cell<usize>,
     /// How deep the statement being written is.
@@ -79,7 +85,7 @@ fn paren(v: &V, p: u8) -> String { if v.p < p { format!("({})", v.s) } else { v.
 
 impl<'c, 'a> Ren<'c, 'a> {
     pub fn new(cx: &'c Cx<'a>, s: &'a Sym<'a>) -> Self {
-        Ren { cx, s, own_results: Default::default(), scope_procs: Default::default(), locked: Cell::new(0), catches: Default::default(), inside: Default::default(), msg: Default::default(), trouble: Default::default(), names: Default::default(), declared: Default::default(), loop_vars: Default::default(), loop_tmps: Default::default(), inner: Cell::new(usize::MAX), ind: Cell::new(0), scopes: Default::default(), results: Default::default(), consts: Default::default(), inner_consts: Default::default(), inner_used: Default::default(), locked_by: Default::default(), frame: Default::default(), globs: Default::default(), depth: Cell::new(0) }
+        Ren { cx, s, naming: Cell::new(true), scope_tmps: Default::default(), own_results: Default::default(), scope_procs: Default::default(), locked: Cell::new(0), catches: Default::default(), unwinds: Default::default(), inside: Default::default(), msg: Default::default(), trouble: Default::default(), names: Default::default(), declared: Default::default(), loop_vars: Default::default(), loop_tmps: Default::default(), inner: Cell::new(usize::MAX), ind: Cell::new(0), scopes: Default::default(), results: Default::default(), consts: Default::default(), inner_consts: Default::default(), inner_used: Default::default(), locked_by: Default::default(), frame: Default::default(), globs: Default::default(), depth: Cell::new(0) }
     }
     fn bad(&self, s: impl Into<String>) { let s = s.into(); let mut t = self.trouble.borrow_mut(); if !t.contains(&s) { t.push(s); } }
 
@@ -240,6 +246,16 @@ impl<'c, 'a> Ren<'c, 'a> {
 
     pub fn val(&self, e: &E, want: Ty) -> V {
         let s = self.s;
+        // `(SELECT f[] FROM a, b => TRUE, ENDCASE => FALSE)`, a condition
+        if let E::Bin { op: op @ (Op::Ne | Op::Eq), w: 1, a, b, .. } = e {
+            if let (E::Case { arms, other, .. }, E::K(0)) = (&**a, &**b) {
+                if arms.iter().map(|a| &a.1).chain([other]).all(|v| matches!(**v, E::K(0 | 1))) {
+                    let k = self.val(a, T_BOOL);
+                    let k = if matches!(**a, E::Case { .. }) && k.s.ends_with(')') { k.s } else { format!("({})", k.s) };
+                    return fit(if *op == Op::Ne { k } else { format!("NOT {k}") }, if *op == Op::Ne { PRIM } else { NOT }, T_BOOL);
+                }
+            }
+        }
         if !matches!(e, E::K(_) | E::KK(_) | E::Cond { .. } | E::Case { .. } | E::Set(..)) {
             let o = s.origin(want);
             if o != 0 && e.words() == 1 && s.origin(self.cx.ty(e)) != o {
@@ -463,14 +479,16 @@ impl<'c, 'a> Ren<'c, 'a> {
         name
     }
 
-    fn konst(&self, t: Ty, k: u16) -> String { if let Some(x) = self.const_words(t, &[k]) { x } else { self.s.const_text(t, k) } }
+    /// The name of a number, if a constant that the text names has it.
+    fn number(&self, w: &[u16]) -> Option<V> { if self.naming.get() { self.s.text_const(0, w).map(|n| v(n, PRIM, 0)) } else { None } }
+    fn konst(&self, t: Ty, k: u16) -> String { if let (true, Some(n)) = (t != 0 && self.s.is_num(t) && self.s.words(t) == 1, self.number(&[k])) { n.s } else if let Some(x) = self.const_words(t, &[k]) { x } else { self.s.const_text(t, k) } }
 
     /// A constant by its name in the interface that `t` is from.
     fn named(&self, t: Ty, w: &[u16]) -> Option<String> {
         let s = self.s;
         if w.len() as u32 != s.words(t) || w.len() == 1 && !s.const_text(t, w[0]).starts_with("LOOPHOLE[") || w.len() == 2 && s.const2_text(t, w[0], w[1]) == "NIL" || s.is_num(t) { return None; }
-        let n = s.named_const(t, w)?;
-        s.used.borrow_mut().insert(n.split('.').next().unwrap_or_default().to_string());
+        let n = s.named_const(t, w).or_else(|| if self.naming.get() { s.text_const(t, w) } else { None })?;
+        if let Some((m, _)) = n.split_once('.') { s.used.borrow_mut().insert(m.to_string()); }
         Some(n)
     }
     /// Constant words as a `t`: records and arrays as constructors.
@@ -568,7 +586,7 @@ impl<'c, 'a> Ren<'c, 'a> {
     /// An INTEGER (or CARDINAL): the operand of an instruction that takes it so.
     fn as_int(&self, e: &E, signed: bool, p: u8) -> V {
         let s = self.s;
-        if let E::K(k) = e { return fit(if signed { signed_dec(*k, true) } else { num(*k) }, if signed && (*k as i16) < 0 { UNARY } else { PRIM }, if signed { T_INT } else { T_CARD }); }
+        if let E::K(k) = e { if let Some(n) = self.number(&[*k]) { return fit(n.s, PRIM, if signed { T_INT } else { T_CARD }); } return fit(if signed { signed_dec(*k, true) } else { num(*k) }, if signed && (*k as i16) < 0 { UNARY } else { PRIM }, if signed { T_INT } else { T_CARD }); }
         if s.origin(self.cx.ty(e)) != 0 { return self.as_int(&self.cx.un(&Rc::new(e.clone())), signed, p); }
         let x = self.val(e, 0);
         let ok = x.ty != 0 && (s.is_num(x.ty) && s.words(x.ty) == 1 && (s.is_nat(x.ty) || s.is_signed(x.ty) == signed) || s.is_unspec(x.ty));
@@ -687,7 +705,7 @@ impl<'c, 'a> Ren<'c, 'a> {
         let signed = match num { Num::Signed => true, Num::Unsigned => false, _ => want_num(ta) && s.is_signed(ta) || want_num(tb) && s.is_signed(tb) || !want_num(ta) && !want_num(tb) && s.is_num(want) && s.is_signed(want) };
         let mixed = matches!(op, Op::Add | Op::Sub | Op::Mul);
         let side = |e: &X, p: u8| -> V {
-            if let E::K(k) = &**e { return fit(if signed { signed_dec(*k, true) } else { num_text(*k) }, if signed && (*k as i16) < 0 { UNARY } else { PRIM }, 0); }
+            if let E::K(k) = &**e { if let Some(n) = self.number(&[*k]) { return fit(n.s, PRIM, 0); } return fit(if signed { signed_dec(*k, true) } else { num_text(*k) }, if signed && (*k as i16) < 0 { UNARY } else { PRIM }, 0); }
             if mixed { let x = self.val(e, 0); if x.ty != 0 && (s.is_num(x.ty) || s.is_unspec(x.ty)) { return V { s: paren(&x, p), ..x }; } }
             self.as_int(e, signed, p)
         };
@@ -744,7 +762,7 @@ impl<'c, 'a> Ren<'c, 'a> {
         if e.words() == 1 { return self.as_int(e, false, p).s; }
         if let E::Lint(a) = &**e { return self.as_int(a, true, p).s; }
         if let Some(a) = is_uint(e) { return self.card(a, p).s; }
-        if let E::KK(k) = &**e { return num32(*k); }
+        if let E::KK(k) = &**e { return self.number(&[*k as u16, (*k >> 16) as u16]).map_or_else(|| num32(*k), |n| n.s); }
         let x = self.val(e, 0);
         if x.ty == 0 && x.fits || x.ty != 0 && s.is_num(x.ty) { return paren(&x, p); }
         if x.ty == 0 && matches!(&**e, E::Bin { .. } | E::MulL(..) | E::Neg(_)) { return paren(&x, p); }
@@ -885,6 +903,8 @@ impl<'c, 'a> Ren<'c, 'a> {
             if (x.s.starts_with("BASE[") || x.addr.is_some()) && zero { return fit(format!("{} {sign} NIL", x.s), REL, T_BOOL); }
             // a record without a name for its type: its one field
             if t != 0 && s.st.se_is_cons(t) { if let ([f], true) = (&s.fields(t)[..], s.tag(t) == tc::RECORD && !matches!(&**b, E::Call(_))) { if !f.name.is_empty() && f.bits == w * 16 && matches!(&**a, E::Loc { .. } | E::Glo { .. } | E::Mem { .. }) { return fit(format!("{}.{} {sign} {}", paren(&x, PRIM), f.name, self.at(b, f.ty, REL + 1)), REL, T_BOOL); } } }
+            // (one of variants has no constants)
+            if let (true, E::K(_), tc::RECORD) = (w == 1, &**b, s.tag(t)) { if s.fields(t).iter().any(|f| s.tag(f.ty) == tc::UNION) { return fit(format!("{} {sign} {}", self.as_int(a, false, REL + 1).s, self.as_int(b, false, REL + 1).s), REL, T_BOOL); } }
             // (on the left nothing says what type a name or a constructor has)
             let left = if x.s.starts_with('[') && t != 0 { self.typed(a, t, REL + 1) }
                 else if matches!(&**a, E::K(_)) && !matches!(&**b, E::K(_)) && !s.is_bool(tb) && tb != 0 && !s.st.se_is_cons(tb) && s.tag(s.range_root(tb)) == tc::ENUMERATED && x.s.bytes().all(|c| c.is_ascii_alphanumeric()) { format!("{}[{}]", s.type_text(tb), x.s) }
@@ -2164,7 +2184,9 @@ impl<'c, 'a> Ren<'c, 'a> {
     /// A relation without the value that it tests: `< 3`, `IN [1..n)`.
     fn after(&self, on: &X, k: &X) -> String {
         let k = super::tree::with_value(k, on);
-        let r = match &*k { E::AndIf(p, q) => self.range(p, q).map_or(String::new(), |v| v.s), _ => self.val(&k, T_BOOL).s };
+        // (the SELECT keeps the value for the second test)
+        let again = |q: &X| match &**q { E::Bin { op, num, w, a, b } => x(E::Bin { op: *op, num: match num { Num::Signed => Num::AgainS, Num::Unsigned => Num::AgainU, _ => Num::Again }, w: *w, a: a.clone(), b: b.clone() }), _ => q.clone() };
+        let r = match &*k { E::AndIf(p, q) => self.range(p, &again(q)).map_or(String::new(), |v| v.s), _ => self.val(&k, T_BOOL).s };
         let head = self.val(on, 0).s;
         let plain = r.strip_prefix(&head).and_then(|r| r.strip_prefix(' '));
         plain.or_else(|| [T_INT, T_CARD].iter().find_map(|&t| r.strip_prefix(&self.as_number(&head, t)).and_then(|r| r.strip_prefix(' ')))).unwrap_or("").to_string()
@@ -2399,7 +2421,9 @@ impl<'c, 'a> Ren<'c, 'a> {
                 let all = procs.is_some();
                 let procs = procs.unwrap_or_default();
                 let fs: Vec<Field> = fs.into_iter().filter(|f| !self.loop_vars.borrow().contains(&f.sei) && (all || uses_var(b, f.sei) > 0)).collect();
-                if fs.is_empty() && procs.is_empty() { return self.block(b, ind, last); }
+                let own = self.scope_tmps.borrow().get(k).cloned().unwrap_or_default();
+                let own: Vec<(String, String)> = own.into_iter().filter(|id| !self.loop_tmps.borrow().contains(id)).map(|id| (self.tmp(id), self.tmp_decl(id))).collect();
+                if fs.is_empty() && procs.is_empty() && own.is_empty() { return self.block(b, ind, last); }
                 // an ENABLE of all of it is outside the declarations
                 let (first, b) = match &b[..] {
                     [A::Enable(k, e)] => {
@@ -2411,6 +2435,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 let mut v = vec![first];
                 let (decls, rest) = self.with_inits(&fs, b);
                 v.extend(decls.into_iter().map(|d| format!("{pad}{d};")));
+                v.extend(self.s.group(own).into_iter().map(|d| format!("{pad}{d};")));
                 for (at, text) in procs { let more = "  ".repeat(ind.saturating_sub(at)); v.extend(text.into_iter().map(|l| if l.is_empty() { l } else { more.clone() + &l.replace('\n', &format!("\n{more}")) })); }
                 v.extend(self.block(&rest, ind, last));
                 v.push(format!("{pad}END;"));
@@ -2418,6 +2443,9 @@ impl<'c, 'a> Ren<'c, 'a> {
             }
         }
     }
+
+    /// Whether a temporary is declared elsewhere than at the procedure's top.
+    pub fn placed_tmp(&self, id: u32) -> bool { self.loop_tmps.borrow().contains(&id) || self.scope_tmps.borrow().values().any(|v| v.contains(&id)) }
 
     /// Whether the text has the name of any of the variables.
     pub fn names_any(&self, fs: &[Field], text: &str) -> bool {
@@ -2956,6 +2984,8 @@ impl<'c, 'a> Ren<'c, 'a> {
                     if fs.iter().zip(&to).any(|(f, &t)| t != 0 && f.ty != 0 && self.differ(t, f.ty)) && !fs.iter().zip(&to).any(|(f, &t)| self.transient(if t != 0 { t } else { f.ty })) {
                         let small = fs.iter().zip(&to).any(|(f, &t)| self.s.bits(if t != 0 { t } else { f.ty }) % 16 != 0);
                         let l: Vec<String> = fs.iter().zip(&to).enumerate().map(|(i, (f, &t))| format!("f{i}{}: {}", if small { format!("({}:0..{})", f.bit / 16, f.bits - 1) } else { String::new() }, self.s.type_text(if t != 0 { t } else { f.ty }))).collect();
+                        // (a procedure's own type becomes the module's)
+                        for (f, &t) in fs.iter().zip(&to) { let t = if t != 0 { t } else { f.ty }; if s_local(self.s, t) { self.type_op(&self.s.id(t), self.s.type_text(self.s.st.id_info(t))); } }
                         let text = format!("{}RECORD [{}]", if small { "MACHINE DEPENDENT " } else { "" }, l.join(", "));
                         let mut name = "Results".to_string();
                         while self.cx.ops.borrow().get(&name).is_some_and(|d| *d != format!("TYPE = {text}")) { name.push('x'); }
@@ -3117,7 +3147,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             self.results.replace(res);
             let head = format!("{} =>", names.join(", "));
             // its own temporaries
-            let ts: Vec<(String, String)> = super::emit::tmps(&super::emit::outside(b)).keys().filter(|id| !self.loop_tmps.borrow().contains(id)).map(|&id| (self.tmp(id), self.tmp_decl(id))).collect();
+            let ts: Vec<(String, String)> = super::emit::tmps(&super::emit::outside(b)).keys().filter(|id| !self.placed_tmp(**id)).map(|&id| (self.tmp(id), self.tmp_decl(id))).collect();
             // and procedures
             let mut inside = self.inside.borrow().get(&k).cloned().unwrap_or_default();
             let text = if inside.is_empty() { vec![] } else { self.block(b, ind + 1, true) };
@@ -3155,6 +3185,9 @@ impl<'c, 'a> Ren<'c, 'a> {
             [A::Reject] | [] => arm(Some(&[x(E::KK(0x10000))]), &[]),
             t => arm(None, t),
         }
+        // (its code only gives the monitor lock back)
+        let said = out.iter().any(|t| t.trim_start().split(" =>").next().unwrap_or("").split(", ").any(|n| n == "UNWIND" || n == "ANY"));
+        if self.unwinds.borrow().contains(&k) && !said { out.push(format!("{}UNWIND => NULL", "  ".repeat(ind))); }
         self.msg.replace(save.0);
         self.results.replace(save.1);
         out
@@ -3356,4 +3389,11 @@ fn field_of(e: &E) -> (X, X) {
     let i = bin(Op::Mul, 1, i, by * 16);
     let k = at * 16 + size - 1;
     (p, if k == 0 { i } else { bin(Op::Add, 1, i, k) })
+}
+
+/// Whether a type is one that a procedure declares.
+fn s_local(s: &Sym, t: Ty) -> bool {
+    if t == 0 || s.st.se_is_cons(t) || s.id(t).is_empty() { return false; }
+    let c = s.st.id_ctx(t);
+    c != s.outer_ctx() && c != 0 && s.st.ctx_tag(c) == crate::mesac::symtab::ctx_tag::SIMPLE && s.st.ctx_level(c) > 0 && s.is_type_id(t)
 }

@@ -25,8 +25,13 @@ struct Report { t: Tally, lines: Vec<String>, name: String,
 
 pub struct Side { code: Vec<u8>, pub procs: BTreeMap<String, (usize, usize)>, entries: BTreeMap<usize, String>, pub names: BTreeMap<String, u32>,
     /// Globals: first word, words, name.
-    globals: Vec<(u32, u32, String)>, links: BTreeMap<u32, String>, signals: BTreeMap<u32, String>,
-    strings: emit::Strings }
+    globals: Vec<(u32, u32, String)>, links: BTreeMap<u32, String>, imports: Vec<(String, u32)>, pub first: Vec<String>, signals: BTreeMap<u32, String>,
+    strings: emit::Strings,
+    /// By where a procedure starts: its catch phrases, and what the ENABLEs
+    /// in it cover (from, to, catch phrase, level).
+    catches: BTreeMap<usize, Vec<(usize, usize)>>, enables: BTreeMap<usize, Vec<(usize, usize, usize, usize)>>,
+    /// The first of its catch phrases.
+    phrase: BTreeMap<usize, usize> }
 
 impl Side {
     /// What the global word `n` is of: a variable by its name, a string
@@ -44,10 +49,18 @@ impl Side {
 }
 
 /// How far the places of links and globals are from the original's, and how
-/// many procedures have other bytes for it.
+/// many procedures have other bytes for it. (`ours` is what was compiled
+/// last.)
 pub fn misplaced(theirs: &Side, ours: &Side) -> usize {
     let other = theirs.procs.iter().filter(|(p, &at)| ours.procs.get(*p).is_none_or(|&us| listing(theirs, at) != listing(ours, us))).count();
-    super::ways::apart(&order(theirs), &order(ours), 400) + other
+    // the order in which the text comes to the imports says which way around
+    // some of it is
+    let order_of = |a: &Side, b: &Side| a.first.iter().filter(|n| b.first.contains(n)).cloned().collect::<Vec<_>>();
+    let other = other + super::ways::apart(&order_of(theirs, ours), &order_of(ours, theirs), 400);
+    match MENTIONS.with(|m| miscounted(theirs, ours, &m.borrow())) {
+        Some((off, _, which)) => 2 * off + 2 * which.iter().filter(|w| w.0 == "?").map(|w| w.1 as usize).sum::<usize>() + other,
+        None => super::ways::apart(&order(theirs), &order(ours), 400) + other,
+    }
 }
 
 /// The links and globals in the order of their places.
@@ -93,18 +106,77 @@ pub fn side(bytes: &[u8]) -> Option<Side> {
         names.insert(n.clone(), e);
         procs.insert(n, (start, start + st.bb_bytes(k) as usize));
     }
+    // catch phrases, with the procedure that they are in
+    let (pcs, covers) = emit::catch_table(&u);
+    let (mut catches, mut enables, mut phrase): (BTreeMap<usize, Vec<(usize, usize)>>, BTreeMap<usize, Vec<_>>, BTreeMap<usize, usize>) = Default::default();
+    let mut phrases: Vec<(usize, u32)> = lift::bodies(&s).into_iter().filter(|&k| st.bb_kind(k) == body::CALLABLE && !st.bb_inline(k) && st.bb_nesting(k) == body::CATCH).map(|k| (st.bb_catch_index(k) as usize, k)).collect();
+    phrases.sort();
+    for (c, k) in phrases {
+        let mut b = k;
+        while b != lift::NO_BODY && st.bb_nesting(b) == body::CATCH { b = lift::outer(&s, b); }
+        if b == lift::NO_BODY { continue; }
+        let (Some(&start), Some(&at)) = (u.entries.get(st.bb_entry_index(b) as usize), pcs.get(c)) else { continue };
+        if at == 0 { continue; }
+        phrase.entry(start).or_insert(c);
+        catches.entry(start).or_default().push((at, at + st.bb_bytes(k) as usize));
+    }
+    for (&start, &first) in &phrase {
+        let Some(own) = procs.values().find(|p| p.0 == start) else { continue };
+        for (i, part) in std::iter::once(own).chain(&catches[&start]).enumerate() {
+            for e in covers.iter().filter(|e| part.0 <= e.lo && e.lo < part.1) { enables.entry(start).or_default().push((e.lo - part.0, e.hi - part.0, (e.catch as usize).wrapping_sub(first), e.level | i << 8)); }
+        }
+    }
     let cx = super::place::Cx::new(&u, Some(&s));
     let globals = cx.globals.iter().map(|g| (g.bit / 16, g.bits.div_ceil(16), g.name.clone())).collect();
     let signals = cx.signals.iter().map(|(&k, &i)| (k, s.id(i))).collect();
     let links = (0..256).filter_map(|n| s.link_id(n).map(|i| (n as u32, s.id(i)))).collect();
-    Some(Side { strings: vec![], globals, links, signals, code: u.code.clone(), procs, entries, names })
+    let imports = (0..256).filter_map(|n| s.link_id(n)).map(|i| st.mentioned(i)).collect();
+    Some(Side { strings: vec![], globals, links, imports, first: s.import_order(), signals, code: u.code.clone(), procs, entries, names, catches, enables, phrase })
 }
 
 /// The instructions of a procedure, free of where the procedure is: its jumps
-/// are relative, calls name what they call, and constants are what they hold.
+/// are relative, calls name what they call, and constants in the code are
+/// what they hold.
 fn listing(s: &Side, p: (usize, usize)) -> Vec<String> {
+    let mut v = plain(s, p);
+    for e in s.enables.get(&p.0).into_iter().flatten() { v.push(format!("ENABLE {e:?}")); }
+    for c in s.catches.get(&p.0).into_iter().flatten() { v.push("catch phrase".into()); v.extend(leaves(s, p.0, *c, plain(s, (c.0 - 1, c.1)).into_iter().skip(1).collect(), false)); }
+    v
+}
+
+/// Where a catch phrase goes to, `LI pc; LI 3; RET`, as a place in the
+/// procedure that has it: how far in it, or how many instructions.
+fn leaves(s: &Side, own: usize, c: (usize, usize), v: Vec<String>, count: bool) -> Vec<String> {
+    let to = |pc: usize| -> Option<String> {
+        let within = |p: &&(usize, usize)| p.0 <= pc && pc < p.1;
+        let (of, from) = match s.procs.iter().find(|p| within(&p.1)) {
+            Some((n, p)) => (n.clone(), p.0 + 1),
+            None => (String::from("phrase"), s.catches.values().flatten().find(within)?.0),
+        };
+        let mut at = from;
+        let mut n = 0;
+        while at < pc { at += full_len(&s.code, at).max(1); n += 1; }
+        Some(format!("{of} {}", if count { n } else { pc - from }))
+    };
+    // the constants of the phrase in the order that they come
+    let (mut pc, mut k) = (c.0, vec![]);
+    while pc < c.1.min(s.code.len()) { let i = decode(&s.code, pc); if let Some(c) = lift::konst(&i) { k.push(c as usize); } else if count && matches!(&*i.name, "JEP" | "JNEP" | "JEBB" | "JNEBB") { k.push(0); } pc += full_len(&s.code, pc).max(1); }
+    let mut k = k.into_iter();
+    let known: Vec<Option<usize>> = v.iter().map(|t| if t.starts_with("LI") && !t.starts_with("LID") || t.starts_with("CODE") { k.next() } else { None }).collect();
+    (0..v.len()).map(|i| match (known[i], v.get(i + 1), v.get(i + 2)) {
+        (Some(pc), Some(b), Some(c)) if matches!(b.trim_end(), "LI3" | "LI 3") && c.trim_end() == "RET" => to(pc).map_or(v[i].clone(), |t| format!("LEAVE to {t}")),
+        // (on to the phrase of an ENABLE around it)
+        (Some(k), Some(b), Some(c)) if matches!(b.trim_end(), "LI2" | "LI 2") && c.trim_end() == "RET" => format!("ON to {}", k.wrapping_sub(s.phrase.get(&own).copied().unwrap_or(0))),
+        _ => v[i].clone(),
+    }).collect()
+}
+
+/// The same without its catch phrases.
+fn plain(s: &Side, p: (usize, usize)) -> Vec<String> {
     let mut v = vec![format!("fsi {}", s.code.get(p.0).copied().unwrap_or(0))];
+    let first = s.phrase.get(&p.0).copied();
     let mut pc = p.0 + 1;
+    let constants: BTreeMap<usize, String> = meanings(s, p, false, false).into_iter().filter(|m| m.1.starts_with("CODE")).collect();
     while pc < p.1.min(s.code.len()) {
         let i = decode(&s.code, pc);
         let ops = &i.operands;
@@ -112,8 +184,9 @@ fn listing(s: &Side, p: (usize, usize)) -> Vec<String> {
         let t = match i.name.as_str() {
             "LFC" => format!("LFC {}", s.entries.get(&w).cloned().unwrap_or_else(|| "?".into())),
             "DESC" if s.entries.contains_key(&w) => format!("DESC {}", s.entries[&w]),
-            "RCFS" | "BLTC" | "BLTCL" | "CAW" | "JIB" | "JIW" => i.name.clone(),
-            "LIW" => match s.entries.get(&w) { _ => format!("LIW {w:x}") },
+            "CATCH" if first.is_some_and(|f| ops[0] as usize >= f) => format!("CATCH {}", ops[0] as usize - first.unwrap()),
+            "RCFS" | "BLTC" | "BLTCL" | "CATCH" | "CAW" | "JIB" | "JIW" => i.name.clone(),
+            "LIW" => constants.get(&pc).cloned().unwrap_or_else(|| format!("LIW {w:x}")),
             _ => format!("{} {}", i.name, ops.iter().map(|b| format!("{b:x}")).collect::<Vec<_>>().join(" ")),
         };
         v.push(t);
@@ -149,6 +222,24 @@ fn one(index: &Index, path: &Path, work: &Path, show: bool) -> Report {
         for (n, &(s, e)) in &p {
             if out.failed.iter().any(|f| f.0 == *n) || e - s > 8000 { continue; }
             if let Some(&(s2, e2)) = q.get(n) { let k = like::alike(&a[s..e], &b[s2..e2]); if show { r.lines.push(format!("LIKE {n} {k}")); } r.like.push(k); }
+        }
+        // how often the source and ours name the imports and globals
+        if std::env::var_os("DECOMP_PLACES").is_some() {
+            let count = |text: Vec<u8>| { MENTIONS.with(|m| m.borrow_mut().clear()); let _ = compile(text); MENTIONS.with(|m| m.borrow().iter().map(|m| (m.1.clone(), m.2 as i64)).collect::<BTreeMap<_, _>>()) };
+            let locals = || LOCALS.with(|l| { let mut m: BTreeMap<String, Vec<(String, u32)>> = BTreeMap::new(); let mut last = String::new(); for (n, v) in l.borrow().iter() { if !n.is_empty() { last = n.clone(); } m.entry(last.clone()).or_default().extend(v.iter().cloned()); } m });
+            let theirs = count(src);
+            let theirs_in = locals();
+            let ours = count(source_bytes(&out.text));
+            let ours_in = locals();
+            for (p, a) in &theirs_in {
+                let Some(b) = ours_in.get(p) else { continue };
+                let (mut x, mut y) = (a.clone(), b.clone());
+                x.sort(); y.sort();
+                if x == y && a != b { r.lines.push(format!("FRAME {p} [order {a:?} / {b:?}")); }
+                if x != y { r.lines.push(format!("FRAME {p} {:?} / {:?}", x.iter().filter(|v| !y.contains(v)).collect::<Vec<_>>(), y.iter().filter(|v| !x.contains(v)).collect::<Vec<_>>())); }
+            }
+            let off: Vec<_> = theirs.iter().filter_map(|(n, c)| Some((n, c - ours.get(n).unwrap_or(&0))).filter(|x| x.1 != 0)).collect();
+            r.lines.push(format!("COUNTS {} {:?}", theirs.len(), off));
         }
     }
     r.t.procs = theirs.procs.len();
@@ -244,8 +335,122 @@ pub fn within(text: Vec<u8>, opts: crate::mesac::Options, secs: u64) -> Option<C
     rx.recv_timeout(std::time::Duration::from_secs(secs)).ok()
 }
 
+thread_local! {
+    /// How often the text compiled last names its imports and globals.
+    pub static LOCALS: std::cell::RefCell<Vec<(String, Vec<(String, u32)>)>> = const { std::cell::RefCell::new(vec![]) };
+    pub static MENTIONS: std::cell::RefCell<Vec<(u32, String, u32)>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+/// The imports and the globals a text names, in the order the compiler gives
+/// them their places in for how often each is named (`counts`). `first`: one
+/// global of a word goes into global 0 by itself.
+fn placed(mentions: &[(u32, String, u32)], counts: &[u32], first: bool) -> Vec<usize> {
+    let mut out = vec![];
+    let sorted = |mut v: Vec<usize>| {
+        // (the compiler's own sort, which moves equal ones about)
+        let mut h = v.len();
+        loop {
+            h /= 2;
+            for j in h..v.len() {
+                let t = v[j];
+                let mut i = j as i64 - h as i64;
+                while i >= 0 && counts[t] > counts[v[i as usize]] { v[i as usize + h] = v[i as usize]; i -= h as i64; if h == 0 { break; } }
+                v[(i + h as i64) as usize] = t;
+            }
+            if h <= 1 { return v; }
+        }
+    };
+    let (imports, globals): (Vec<usize>, Vec<usize>) = (0..mentions.len()).partition(|&k| mentions[k].0 < 2);
+    let imports = sorted(imports);
+    out.extend(imports.iter().copied().filter(|&k| mentions[k].0 == 0));
+    out.extend(imports.iter().copied().filter(|&k| mentions[k].0 == 1));
+    let mut left = sorted(globals);
+    let words = |k: usize| mentions[k].0 - 2;
+    if first { if let Some(i) = left.iter().position(|&k| words(k) <= 1) { out.push(left.remove(i)); } }
+    while !left.is_empty() {
+        // narrower ones named more often together go before a wide one
+        let i = (0..left.len()).find(|&i| {
+            let (mut n, mut at) = (0, 0);
+            for &k in &left[i + 1..] {
+                if at >= words(left[i]) || at + words(k) > words(left[i]) { break; }
+                at += words(k);
+                n += counts[k];
+            }
+            n <= counts[left[i]]
+        }).unwrap_or(0);
+        out.push(left.remove(i));
+    }
+    out
+}
+
+/// How many times too often or too seldom a text names its imports and
+/// globals for the order they have in `theirs`; and which. None if the
+/// places in `ours` aren't what the counts say.
+pub fn miscounted(theirs: &Side, ours: &Side, mentions: &[(u32, String, u32)]) -> Option<(usize, usize, Vec<(String, i32)>)> {
+    let line = |s: &Side| -> Vec<String> {
+        let mut g: Vec<_> = s.globals.iter().map(|g| (g.0, &g.2)).collect();
+        g.sort();
+        s.imports.iter().map(|i| i.0.clone()).chain(g.into_iter().map(|g| g.1.clone())).collect()
+    };
+    let (theirs, ours) = (line(theirs), line(ours));
+    let counts: Vec<u32> = mentions.iter().map(|m| m.2).collect();
+    // where each is to be
+    let mut taken = vec![false; theirs.len()];
+    let goal: Vec<Option<usize>> = mentions.iter().map(|m| {
+        let k = theirs.iter().enumerate().position(|(k, n)| !taken[k] && *n == m.1)?;
+        taken[k] = true;
+        Some(k)
+    }).collect();
+    let names = |v: &[usize]| v.iter().map(|&k| mentions[k].1.clone()).collect::<Vec<_>>();
+    let known: std::collections::HashSet<&String> = ours.iter().collect();
+    let held = |v: Vec<String>| v.into_iter().filter(|n| known.contains(n)).collect::<Vec<_>>();
+    let first = [false, true].into_iter().find(|&f| held(names(&placed(mentions, &counts, f))) == ours)?;
+    // how many pairs are the wrong way around
+    let wrong = |c: &[u32]| -> usize {
+        let mut seen: Vec<usize> = vec![];
+        placed(mentions, c, first).into_iter().filter_map(|k| goal[k]).map(|k| { let at = seen.partition_point(|&s| s < k); seen.insert(at, k); seen.len() - 1 - at }).sum()
+    };
+    // which are in one
+    let amiss = |c: &[u32]| -> Vec<usize> {
+        let v: Vec<(usize, usize)> = placed(mentions, c, first).into_iter().filter_map(|k| Some((goal[k]?, k))).collect();
+        let mut top = 0;
+        let mut low: Vec<usize> = vec![usize::MAX; v.len() + 1];
+        for i in (0..v.len()).rev() { low[i] = low[i + 1].min(v[i].0); }
+        v.iter().enumerate().filter_map(|(i, x)| { let bad = i > 0 && top > x.0 || low[i + 1] < x.0; top = top.max(x.0); bad.then_some(x.1) }).collect()
+    };
+    let (mut c, mut off) = (counts.clone(), 0);
+    let mut now = wrong(&c);
+    let at_first = now;
+    let mut steps = 0;
+    while now > 0 && steps < 24 {
+        steps += 1;
+        let mut best: Option<(f64, usize, u32, usize)> = None;
+        for k in amiss(&c) {
+            let was = c[k];
+            for d in [-1i64, 1, -2, 2, -3, 3, -5, 5, -9, 9, -20, 20] {
+                let n = was as i64 + d;
+                if n < 1 { continue; }
+                c[k] = n as u32;
+                let w = wrong(&c);
+                if w < now {
+                    let gain = (now - w) as f64 / d.unsigned_abs() as f64;
+                    if best.is_none_or(|b| gain > b.0) { best = Some((gain, k, n as u32, w)); }
+                }
+            }
+            c[k] = was;
+        }
+        let Some((_, k, n, w)) = best else { break };
+        (c[k], now) = (n, w);
+    }
+    let mut which = vec![];
+    for k in 0..c.len() { let d = c[k] as i64 - counts[k] as i64; if d != 0 { off += d.unsigned_abs() as usize; which.push((mentions[k].1.clone(), d as i32)); } }
+    if now > 0 { which.push(("?".into(), now as i32)); }
+    Some((off, at_first, which))
+}
+
 /// The object compiled, or what the compiler said.
 pub fn object(c: Option<Compiled>) -> std::result::Result<Vec<u8>, String> {
+    let c = c.map(|c| c.map(|c| c.map(|mut o| { MENTIONS.with(|m| m.replace(std::mem::take(&mut o.mentions))); LOCALS.with(|m| m.replace(std::mem::take(&mut o.locals))); o })));
     match c { Some(Ok(Ok(o))) => o.object.ok_or(o.log), Some(Ok(Err(e))) => Err(format!("{e:#}")), _ => Err(String::new()) }
 }
 
@@ -315,10 +520,36 @@ pub fn run(target: &Path) -> Result<String> {
 /// and long forms of an instruction alike, jumps by the instruction they go
 /// to.  With `slots` the words of the frame are numbered as they first come.
 pub fn meaning(s: &Side, p: (usize, usize), slots: bool) -> Vec<String> {
+    let mut v: Vec<(usize, String)> = meanings(s, p, slots, false);
+    let own = v.len();
+    let mut from = vec![0];
+    for c in s.catches.get(&p.0).into_iter().flatten() {
+        v.push((c.0, "catch phrase".into()));
+        from.push(v.len());
+        let (at, text): (Vec<usize>, Vec<String>) = meanings(s, (c.0 - 1, c.1), slots, true).into_iter().skip(usize::from(!slots)).unzip();
+        v.extend(at.into_iter().zip(leaves(s, p.0, *c, text, true)));
+    }
+    let starts: Vec<usize> = std::iter::once(p.0).chain(s.catches.get(&p.0).into_iter().flatten().map(|c| c.0)).collect();
+    // what each ENABLE covers, by instructions
+    let covers: Vec<String> = s.enables.get(&p.0).into_iter().flatten().map(|&(lo, hi, c, level)| {
+        let part = level >> 8;
+        let end = if part == 0 { own } else { from.get(part + 1).map_or(v.len(), |&n| n - 1) };
+        let at = |pc: usize| v[from[part]..end].partition_point(|x| x.0 < starts[part] + pc);
+        format!("ENABLE {}..{} {c} {level}", at(lo), at(hi))
+    }).collect();
+    let mut v: Vec<String> = v.into_iter().map(|x| x.1).collect();
+    v.splice(own..own, covers);
+    v
+}
+
+/// The same, each with the instruction it is of.
+fn meanings(s: &Side, p: (usize, usize), slots: bool, catch: bool) -> Vec<(usize, String)> {
     let end = p.1.min(s.code.len());
     let mut v: Vec<(usize, String)> = if slots { vec![] } else { vec![(p.0, format!("fsi {}", s.code.get(p.0).copied().unwrap_or(0)))] };
     let mut seen: Vec<u32> = vec![];
     let mut slot = |n: u32| if slots { seen.iter().position(|&x| x == n).unwrap_or_else(|| { seen.push(n); seen.len() - 1 }) as u32 } else { n };
+    // (the link to the procedure's own frame)
+    if catch { slot(3); }
     let mut pc = p.0 + 1;
     // what the stack holds of constants, for the block transfers from the code
     let mut last: Vec<(usize, u32)> = vec![];
@@ -391,13 +622,13 @@ pub fn meaning(s: &Side, p: (usize, usize), slots: bool) -> Vec<String> {
     }
     // jumps by how many instructions on they go
     for (k, t) in targets { let to = v.partition_point(|x| x.0 < t); v[k].1 += &format!(" {}", to as i64 - k as i64); }
-    let mut v: Vec<String> = v.into_iter().map(|x| x.1).collect();
+    let (at, mut v): (Vec<usize>, Vec<String>) = v.into_iter().unzip();
     // the address of word 1 is only the frame's, marked, in a procedure's descriptor
     let frame = format!("GA {}", s.globals.iter().find(|g| g.0 <= 1 && 1 < g.0 + g.1.max(1)).map_or("?1".into(), |g| format!("{}+{}", g.2, 1 - g.0)));
     for k in 1..v.len() { if v[k].starts_with("LI or DESC") && v[k - 1] == frame { v[k - 1] = "GA frame".into(); } }
     // the words of the frame around it that a nested procedure uses
-    if slots && v.first().is_some_and(|t| t.starts_with("LKB")) {
-        v[0] = "LKB".into();
+    if slots && (catch || v.first().is_some_and(|t| t.starts_with("LKB"))) {
+        if !catch { v[0] = "LKB".into(); }
         let mut seen: Vec<String> = vec![];
         for k in 1..v.len() {
             if v[k - 1] != "LL 0" { continue; }
@@ -406,5 +637,5 @@ pub fn meaning(s: &Side, p: (usize, usize), slots: bool) -> Vec<String> {
             v[k] = format!("{op} outer {i}");
         }
     }
-    v
+    at.into_iter().zip(v).collect()
 }

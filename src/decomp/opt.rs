@@ -25,6 +25,7 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
     webs(cx, p)?;
     params(cx, p);
     halves(cx, p);
+    kept(cx, p);
     let mut first = true;
     for _ in 0..200 {
         let mut again = dead(p) | narrows(p) | or_errors(p);
@@ -36,7 +37,7 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
         again |= steps(p);
         again |= inline(p);
         again |= copies(p);
-        again |= pairs(cx, p);
+        again |= pairs(cx, p) | whole(p);
         again |= zones(cx, p);
         again |= thread(p);
         again |= shorts(p);
@@ -102,6 +103,25 @@ fn halves(cx: &Cx, p: &mut Proc) {
     }
 }
 
+/// The temporaries of the code that are to stay, those with a variable's
+/// value first.
+fn kept(cx: &Cx, p: &mut Proc) {
+    let (u, d) = counts(p);
+    let mut all: Vec<(bool, u32, X)> = vec![];
+    for b in &p.b { for (_, s) in &b.s { if let S::Set(t, v) = s { if let E::Tmp { id, .. } = &**t {
+        if u.get(id) != Some(&1) || d.get(id) != Some(&1) || matches!(&**v, E::K(_) | E::KK(_) | E::LA { .. } | E::GA { .. } | E::Link(_) | E::Row { .. } | E::Tmp { .. }) { continue; }
+        all.push((!matches!(&**v, E::Loc { .. }), *id, t.clone()));
+    } } } }
+    // `THROUGH (a..b]`, whose value goes round on the stack
+    let sets: Vec<(X, X)> = p.b.iter().flat_map(|b| &b.s).filter_map(|(_, s)| if let S::Set(d, v) = s { Some((d.clone(), v.clone())) } else { None }).collect();
+    for (d, v) in &sets {
+        let (E::Tmp { id, n: 1 }, Some((t, _))) = (&**d, super::tree::step(v)) else { continue };
+        if matches!(&*t, E::Tmp { .. }) && t != *d && sets.iter().any(|(q, v)| *q == t && v == d) { p.keep.push(*id); }
+    }
+    all.sort_by_key(|k| k.0);
+    for (_, id, t) in all { if cx.asks(super::ways::Kind::Kept, &t) { p.keep.push(id); } }
+}
+
 /// The several results of one call or another, taken after both: after each.
 fn tails(cx: &Cx, p: &mut Proc) {
     if cx.sym.is_none() { return; }
@@ -127,7 +147,7 @@ fn tails(cx: &Cx, p: &mut Proc) {
         let pr = pr.clone();
         for i in pr {
             p.b[i].s.extend(b.s[..n].iter().cloned());
-            if ret { p.b[i].t = b.t.clone(); }
+            if ret { p.b[i].t = b.t.clone(); p.b[i].end += 1; }
         }
         p.b[j].s.drain(..n);
         if ret { all = preds(&p.b); }
@@ -317,6 +337,19 @@ fn fills(cx: &Cx, p: &mut Proc) {
                     }
                 }
             }
+            // (the pointer to an element, kept in a word of the frame for the copy)
+            if let S::Set(d, c) = &b.s[k].1 { if let (E::Mem { p: q, off, n }, E::Mem { p: r, off: o, n: m }) = (&**d, &**c) {
+                let quiet = |s: &S| matches!(s, S::Set(t, e) if matches!(&**t, E::Tmp { .. } | E::Loc { v: 0, .. }) && t != r && !e.acts() && !e.any(&mut |e| matches!(e, E::Mem { .. })));
+                let j = (k.saturating_sub(3)..k).rev().find(|&j| !quiet(&b.s[j].1));
+                if let (Some(j), true) = (j, n == m && *off == o + 1 && matches!(&**r, E::Tmp { .. })) {
+                    let same = q == r || b.s[j + 1..k].iter().any(|s| matches!(&s.1, S::Set(t, v) if t == q && v == r));
+                    if let (S::Set(a, v), true) = (&b.s[j].1, same && j + 1 < k) { if matches!(&**a, E::Mem { p, off: x, n: 1 } if p == r && x == o) && matches!(&**v, E::K(_)) {
+                        b.s[k].1 = S::Set(x(E::Mem { p: r.clone(), off: *o, n: n + 1 }), x(E::All(v.clone(), n + 1)));
+                        b.s.remove(j);
+                        continue;
+                    } }
+                }
+            } }
             if let (S::Set(a, v), S::Set(d, c)) = (&b.s[k - 1].1, &b.s[k].1) {
                 if let (Some(e), false) = (whole(a, d, c), v.acts()) {
                     let n = e.words();
@@ -401,7 +434,7 @@ fn copies(p: &mut Proc) -> bool {
             // t ← a
             if let S::Set(t, a) = &b.s[k].1 {
                 if let (E::Tmp { id, .. }, E::Loc { lvl: 0, wd, n, v }) = (&**t, &**a) {
-                    if *v != 0 && d.get(id) == Some(&1) && !shared(*wd, *n) {
+                    if *v != 0 && d.get(id) == Some(&1) && !shared(*wd, *n) && !p.keep.contains(id) {
                         let (id, a) = (*id, a.clone());
                         let mut left = u.get(&id).copied().unwrap_or(0);
                         let mut j = k + 1;
@@ -471,7 +504,7 @@ fn coalesce(p: &mut Proc, these: &[u32]) -> bool {
     let round: Vec<u32> = round(p).into_iter().filter(|i| !these.contains(i)).collect();
     let mut seen: Vec<(u32, X)> = vec![];
     for (id, v) in tries {
-        if round.contains(&id) || matches!(&*v, E::Tmp { id, .. } if round.contains(id)) { continue; }
+        if round.contains(&id) || p.keep.contains(&id) || matches!(&*v, E::Tmp { id, .. } if round.contains(id)) { continue; }
         if seen.iter().any(|s| s.0 == id && s.1 == v) { continue; }
         if !apart(p, id, &v) {
             for b in p.b.iter_mut() {
@@ -523,7 +556,7 @@ pub fn round(p: &Proc) -> Vec<u32> {
         let id = match (&**d, &**v) {
             (E::Loc { .. } | E::Tmp { .. }, E::Tmp { id, .. }) => *id,
             // `FOR v IN (a..b]`, `FOR v DECREASING IN [a..b)`
-            (E::Loc { lvl: 0, .. }, E::Bin { w: 1, .. }) => {
+            (E::Loc { lvl: 0, .. } | E::Tmp { .. }, E::Bin { w: 1, .. }) => {
                 let Some((t, _)) = super::tree::step(v) else { return None };
                 let E::Tmp { id, .. } = &*t else { return None };
                 if !p.b.iter().flat_map(|b| &b.s).any(|(_, s)| matches!(s, S::Set(q, x) if *q == t && x == d)) { return None; }
@@ -544,6 +577,7 @@ pub fn round(p: &Proc) -> Vec<u32> {
 /// Join these temporaries, of loops that are no FOR, to their variables.
 pub fn settle(cx: &Cx, p: &mut Proc, these: &[u32]) -> bool {
     let mut ch = false;
+    p.keep.retain(|k| !p.b.iter().flat_map(|b| &b.s).any(|(_, s)| matches!(s, S::Set(t, v) if matches!((&**t, &**v), (E::Tmp { id, .. }, E::Tmp { id: v, .. }) if v == k && these.contains(id)))));
     while coalesce(p, these) { ch = true; }
     if ch { while dead(p) | inline(p) | thread(p) {} types(cx, p); }
     ch
@@ -665,7 +699,11 @@ fn locks(cx: &Cx, p: &mut Proc) {
         }
     }
     if p.entry_lock.is_some() || entry && matches!(p.kind, Kind::Catch(_)) {
-        for b in p.b.iter_mut() { b.s.retain(|s| !matches!(&s.1, S::Unlock(_))); }
+        for b in p.b.iter_mut() {
+            let n = b.s.len();
+            b.s.retain(|s| !matches!(&s.1, S::Unlock(_)));
+            p.unwinds |= b.s.len() < n && matches!(p.kind, Kind::Catch(_));
+        }
     }
 }
 
@@ -1064,7 +1102,7 @@ fn inline(p: &mut Proc) -> bool {
             i -= 1;
             let S::Set(t, v) = &b.s[i].1 else { continue };
             let E::Tmp { id, .. } = &**t else { continue };
-            if matches!(&**v, E::Row { t: 0, .. }) { continue; }
+            if matches!(&**v, E::Row { t: 0, .. }) || p.keep.contains(id) { continue; }
             if u.get(id) != Some(&1) || d.get(id) != Some(&1) {
                 if d.get(id) == Some(&1) && !matches!(&**v, E::K(_) | E::KK(_) | E::LA { .. } | E::GA { .. } | E::Link(_)) && !matches!(&**v, E::Cond { a, b, .. } if !least(v) && a != b) {
                     let (id, v) = (*id, v.clone());
@@ -1158,6 +1196,53 @@ fn pairs(cx: &Cx, p: &mut Proc) -> bool {
         }
     }
     ch
+}
+
+/// Two temporaries that are always set together, and only used as the halves
+/// of one long value, are one.
+fn whole(p: &mut Proc) -> bool {
+    let mut found: Vec<(X, X)> = vec![];
+    let mut seen = |e: &E| if let E::Cat(v) = e { if let [a, b] = &v[..] { if let (E::Tmp { id: i, n: 1 }, E::Tmp { id: j, n: 1 }) = (&**a, &**b) { if i != j && !found.iter().any(|f| f.0 == *a || f.1 == *b) { found.push((a.clone(), b.clone())); } } } };
+    for b in &p.b { for e in b.s.iter().flat_map(|s| s.1.exprs()).chain(b.t.exprs()) { e.count(&mut seen); } }
+    for (a, c) in found {
+        let (E::Tmp { id: i, .. }, E::Tmp { id: j, .. }) = (&*a, &*c) else { continue };
+        let both = x(E::Cat(vec![a.clone(), c.clone()]));
+        let (mut one, mut two, mut pair, mut sets, mut ok) = (0, 0, 0, 0, true);
+        for b in &p.b {
+            for e in b.s.iter().flat_map(|s| s.1.exprs()).chain(b.t.exprs()) { one += e.uses_tmp(*i); two += e.uses_tmp(*j); e.count(&mut |e| if *e == *both { pair += 1; }); }
+            for (k, (_, s)) in b.s.iter().enumerate() { match s {
+                S::Set(d, _) if *d == a => {
+                    sets += 1;
+                    ok &= matches!(b.s.get(k + 1), Some((_, S::Set(d, v))) if *d == c && v.uses_tmp(*i) == 0);
+                }
+                S::Set(d, _) if *d == c => ok &= k > 0 && matches!(&b.s[k - 1].1, S::Set(d, _) if *d == a),
+                S::Set(d, _) => ok &= d.uses_tmp(*i) + d.uses_tmp(*j) == 0,
+                S::Extract(ds, _) => ok &= !ds.iter().filter_map(|d| d.0.as_ref()).any(|d| d.uses_tmp(*i) + d.uses_tmp(*j) > 0),
+                _ => {}
+            } }
+        }
+        if !ok || sets < 2 || one != pair || two != pair { continue; }
+        let new = x(E::Tmp { id: *i, n: 2 });
+        fn put(e: &X, both: &X, new: &X) -> X { if e == both { new.clone() } else { x(e.map(&mut |e| put(e, both, new))) } }
+        for b in p.b.iter_mut() {
+            let mut k = 0;
+            while k < b.s.len() {
+                if let S::Set(d, v) = &b.s[k].1 { if *d == a {
+                    let S::Set(_, w) = &b.s[k + 1].1 else { unreachable!() };
+                    let v = x(cat_e(vec![v.clone(), w.clone()]));
+                    b.s[k].1 = S::Set(new.clone(), put(&v, &both, &new));
+                    b.s.remove(k + 1);
+                    k += 1;
+                    continue;
+                } }
+                b.s[k].1 = b.s[k].1.map(&mut |e| put(e, &both, &new));
+                k += 1;
+            }
+            b.t = b.t.map(&mut |e| put(e, &both, &new));
+        }
+        return true;
+    }
+    false
 }
 
 /// NEW with a constructor, FREE with its store of NIL.
@@ -1489,7 +1574,7 @@ fn thread(p: &mut Proc) -> bool {
     let n = p.b.len();
     // a block that takes over from an empty one is where that was
     let (pr, live) = (preds(&p.b), reach(&p.b));
-    for i in 1..n { if let (T::Jump(j), true, true) = (&p.b[i].t, live[i], p.b[i].s.is_empty()) { let j = *j; if j != 0 && j != i && pr[j].iter().all(|&q| q == i || !live[q]) { p.b[j].pc = p.b[i].pc; } } }
+    for i in 1..n { if let (T::Jump(j), true, true) = (&p.b[i].t, live[i], p.b[i].s.is_empty()) { let j = *j; if j != 0 && j != i && pr[j].iter().all(|&q| q == i || !live[q]) { if p.b[i].jumps && matches!(p.b[j].t, T::Ret(_)) && p.b[j].s.is_empty() { p.b[j].end = p.b[i].end + 1; } p.b[j].pc = p.b[i].pc; } } }
     let to: Vec<usize> = (0..n).map(|i| { let mut t = i; for _ in 0..n { match &p.b[t] { Block { s, t: T::Jump(q), x, .. } if s.is_empty() && *q != t && x.is_empty() => t = *q, _ => break } } t }).collect();
     let keep: BTreeSet<usize> = p.b.iter().flat_map(|b| b.x.iter().copied()).collect();
     for b in p.b.iter_mut() {
@@ -1507,9 +1592,12 @@ fn thread(p: &mut Proc) -> bool {
             if !pr[j].iter().all(|&q| q == i) { // merged already: its only pred was folded into i
                 break;
             }
-            let b = std::mem::replace(&mut p.b[j], Block { pc: 0, s: vec![], t: T::Never, x: vec![], way: Way::Unknown });
+            let b = std::mem::replace(&mut p.b[j], Block { pc: 0, end: 0, jumps: false, back: 0, s: vec![], t: T::Never, x: vec![], way: Way::Unknown });
             p.b[i].s.extend(b.s);
             p.b[i].t = b.t;
+            // (a jump to a RET stands for it)
+            if p.b[i].jumps && matches!(p.b[i].t, T::Ret(_)) { p.b[i].end += 1; } else { p.b[i].end = b.end; }
+            p.b[i].jumps = b.jumps;
             p.b[i].way = b.way;
             return true;
         }
@@ -1542,7 +1630,7 @@ fn shorts(p: &mut Proc) -> bool {
             let t = if first {
                 if db == other { Some(T::If(x(E::AndIf(c.clone(), d)), da, db)) } else if da == other { Some(T::If(x(E::AndIf(c.clone(), not(&d))), db, da)) } else { None }
             } else if da == other { Some(T::If(x(E::OrIf(c.clone(), d)), da, db)) } else if db == other { Some(T::If(x(E::OrIf(c.clone(), not(&d))), db, da)) } else { None };
-            if let Some(t) = t { p.b[i].t = t; p.b[i].way = p.b[k].way; p.b[k] = Block { pc: 0, s: vec![], t: T::Never, x: vec![], way: Way::Unknown }; return true; }
+            if let Some(t) = t { p.b[i].t = t; p.b[i].way = p.b[k].way; p.b[i].end = p.b[k].end; p.b[i].jumps = p.b[k].jumps; p.b[k] = Block { pc: 0, end: 0, jumps: false, back: 0, s: vec![], t: T::Never, x: vec![], way: Way::Unknown }; return true; }
         }
     }
     false
@@ -1618,6 +1706,19 @@ fn diamonds(p: &mut Proc, all: bool) -> bool {
             T::If(c, a, b) => {
                 if a == b { continue; }
                 let one = |k: usize| pr[k].len() == 1;
+                // `v ← IF c THEN p ELSE q`, of conditions
+                let test = |k: usize| match &p.b[k] { Block { s, t: T::If(c, a, b), x, .. } if s.is_empty() && x.is_empty() && one(k) && a != b => Some((c.clone(), *a, *b)), _ => None };
+                if let (Some((c1, a1, b1)), Some((c2, a2, b2))) = (test(a), test(b)) {
+                    let known = |k: usize| if pr[k].len() == 2 { sets_tmp(&p.b[k]).and_then(|v| if let E::K(n @ 0..=1) = &*v.1 { Some((v.0, *n, v.2)) } else { None }) } else { None };
+                    if let (true, Some((t1, n1, j1)), Some((t2, n2, j2))) = (a1 == a2 && b1 == b2 || a1 == b2 && b1 == a2, known(a1), known(b1)) { if t1 == t2 && j1 == j2 && n1 != n2 {
+                        let c1 = if n1 == 1 { c1 } else { not(&c1) };
+                        let c2 = if (n1 == 1) == (a1 == a2) { c2 } else { not(&c2) };
+                        let (yes, no) = if n1 == 1 { (a1, b1) } else { (b1, a1) };
+                        let v = if p.b[b].pc < p.b[a].pc { x(E::Cond { c: not(&c), a: c2, b: c1, n: 1 }) } else { x(E::Cond { c, a: c1, b: c2, n: 1 }) };
+                        p.b[i].t = T::If(v, yes, no);
+                        return true;
+                    } }
+                }
                 if let (true, true, Some((t1, v1, j1)), Some((t2, v2, j2))) = (one(a), one(b), arm_value(p, &pr, a), arm_value(p, &pr, b)) {
                     // RETURN in each way rather than assignments in its value
                     if (p.b[a].s.len() > 1 || p.b[b].s.len() > 1) && p.b[j1].s.is_empty() && matches!(p.b[j1].t, T::Ret(_)) { continue; }

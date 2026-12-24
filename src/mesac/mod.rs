@@ -194,6 +194,13 @@ pub struct Outcome {
     /// The Other bodies (by index in the body table) that got no code, so no
     /// relOffset: the Xerox compiler left theirs unspecified.
     pub unset_rel_offsets: Vec<u32>,
+    /// How often the text names each import and global, which says where they
+    /// are, in the order they were counted in: 0 for a procedure imported, 1
+    /// for something else imported, 2 and its words for a global.
+    pub mentions: Vec<(u32, String, u32)>,
+    /// How often each variable of a procedure is named, and then those of the
+    /// blocks in it, which have no name.
+    pub locals: Vec<(String, Vec<(String, u32)>)>,
 }
 
 /// The whole compiler state for one compilation.

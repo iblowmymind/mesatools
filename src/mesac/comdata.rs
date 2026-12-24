@@ -59,6 +59,10 @@ pub struct ComData {
     pub n_sig_codes: u32,
     pub def_body_limit: u32,
     pub link_count: u32,
+    /// How often each import and global is named, see `Outcome`.
+    pub mentions: Vec<(u32, String, u32)>,
+    /// The same for the variables of each procedure, and of the blocks in it.
+    pub locals: Vec<(String, Vec<(String, u32)>)>,
     pub catch_index: u32,
     pub id_any: ISEIndex,
     pub id_int: ISEIndex,

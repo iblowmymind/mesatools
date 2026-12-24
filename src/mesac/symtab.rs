@@ -543,6 +543,13 @@ fields!(alloc::CTX;
 );
 
 impl SymTab {
+    /// An import by its interface and name, and 1 if it isn't a procedure.
+    pub fn mentioned(&self, sei: u32) -> (String, u32) {
+        let (name, ctx) = (self.ht_name(self.id_hash(sei)), self.id_ctx(sei));
+        if self.ctx_tag(ctx) != ctx_tag::IMPORTED { return (name, 1); }
+        let of = self.ht_name(self.md_module_id(self.ctx_module(self.ctx_include_link(ctx))));
+        (format!("{of}.{name}"), (self.xfer_mode(self.id_type(sei)) != xm::PROC) as u32)
+    }
     pub fn ctx_size(&self, i: u32) -> u32 { if self.ctx_tag(i) == ctx_tag::INCLUDED { SIZE_CTX_INCLUDED } else { 2 } }
 }
 

@@ -285,3 +285,77 @@ fn tests_and_loops() {
     assert_eq!((same, of), (6, 6), "{}", o.text);
     for t in ["< 3 =>", "> 9 =>", "n IN (low..high]", "i^ ← Make[7]"] { assert!(o.text.contains(t), "no {t}:\n{}", o.text); }
 }
+
+/// Loops with an open range or no first value of their own, one whose arms each
+/// end its turn, and a SELECT used as a condition.
+#[test]
+fn more_loops() {
+    const TEXT: &str = "Test: PROGRAM = BEGIN
+  total: CARDINAL ← 0;
+  Put: PROCEDURE [c: CHARACTER] = {total ← total + ORD[c]};
+  Next: PROCEDURE RETURNS [CARDINAL] = {RETURN[total ← total + 1]};
+  Fill: PROCEDURE [i, n: CARDINAL] = {
+    THROUGH (i..n] DO Put['x]; ENDLOOP;
+    };
+  Down: PROCEDURE [a, b: CARDINAL] = {
+    FOR i: CARDINAL DECREASING IN (a..b] DO Put[VAL[i]]; ENDLOOP;
+    };
+  Turn: PROCEDURE [n: CARDINAL] = {
+    FOR i: CARDINAL IN [0..n) DO
+      IF i > 5 THEN Put['a] ELSE {Put['b]; Put[VAL[i]]};
+      ENDLOOP;
+    };
+  Test: PROCEDURE RETURNS [BOOLEAN] = {
+    RETURN[SELECT Next[] FROM 3, 5 => TRUE, ENDCASE => FALSE];
+    };
+  Fill[0, 4]; Down[1, 9]; Turn[7];
+  IF Test[] THEN total ← 0;
+  END.
+";
+    let first = compile(TEXT);
+    let b = Bcd::parse(&to_words(&first)).unwrap();
+    let u = input::from_bcd(&b, "Test.bcd", &[], None).remove(0).1.unwrap();
+    let (o, same, of) = super::ways::checked(&u, &first).unwrap();
+    assert_eq!((same, of), (7, 7), "{}", o.text);
+    for t in ["THROUGH (i..n]", "DECREASING IN (a..b]", "IN [0..n)"] { assert!(o.text.contains(t), "no {t}:\n{}", o.text); }
+}
+
+/// ENABLEs, monitor entries and what a catch phrase does.
+#[test]
+fn catch_phrases() {
+    const TEXT: &str = "Test: MONITOR = BEGIN
+  Trouble: SIGNAL [n: CARDINAL] = CODE;
+  Stop: ERROR = CODE;
+  total: CARDINAL ← 0;
+  Try: PROCEDURE [n: CARDINAL] RETURNS [CARDINAL] = {
+    IF n = 0 THEN ERROR Stop;
+    IF n > 9 THEN SIGNAL Trouble[n];
+    RETURN[n + total];
+    };
+  Enter: ENTRY PROCEDURE [n: CARDINAL] = {
+    ENABLE UNWIND => NULL;
+    total ← Try[n];
+    };
+  Each: PROCEDURE = {
+    DO
+      ENABLE Trouble => {total ← n; RESUME};
+      IF Try[total] > 7 THEN EXIT;
+      total ← total + 1;
+      ENDLOOP;
+    };
+  Once: PROCEDURE [n: CARDINAL] RETURNS [BOOLEAN] = {
+    total ← Try[n ! Stop => GO TO none; Trouble => CONTINUE];
+    RETURN[TRUE];
+    EXITS none => RETURN[FALSE];
+    };
+  Enter[1]; Each[];
+  IF Once[2] THEN total ← 0;
+  END.
+";
+    let first = compile(TEXT);
+    let b = Bcd::parse(&to_words(&first)).unwrap();
+    let u = input::from_bcd(&b, "Test.bcd", &[], None).remove(0).1.unwrap();
+    let (o, same, of) = super::ways::checked(&u, &first).unwrap();
+    assert_eq!((same, of), (5, 5), "{}", o.text);
+    for t in ["UNWIND => NULL", "ENABLE Trouble", "Stop =>"] { assert!(o.text.contains(t), "no {t}:\n{}", o.text); }
+}

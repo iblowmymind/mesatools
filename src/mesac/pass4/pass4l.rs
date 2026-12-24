@@ -381,11 +381,24 @@ impl Compiler {
                 v_i += 1;
             }
         });
+        let id = self.own.bb_id(bti);
+        let name = self.own.ht_name(self.own.id_hash(id));
+        self.p4l_note_locals(name, &v_profile);
         sort_profile(&mut v_profile);
         origin = self.p4l_assign_vars(&mut v_profile, origin, LOCAL_ORIGIN + LOCAL_SLOTS * WORD_LENGTH);
         let length = self.p4l_assign_vars(&mut v_profile, origin, FRAME_LIMIT);
         self.p4l_check_frame_overflow(&v_profile);
         length
+    }
+
+    /// Keep how often the variables of a frame, or of a block, are named.
+    fn p4l_note_locals(&mut self, of: String, v: &[VarInfo]) {
+        let v = v.iter().map(|p| match p.link {
+            VarLink::Symbol(sei) => (self.own.ht_name(self.own.id_hash(sei)), p.key),
+            VarLink::Body(bti) => (self.own.ht_name(self.own.id_hash(self.own.bb_id(bti))), p.key),
+            VarLink::Empty => (String::new(), p.key),
+        }).collect();
+        self.data.locals.push((of, v));
     }
 
     pub fn p4_layout_globals(&mut self, bti: CBTIndex, stopping: bool, fragments: bool) -> u32 {
@@ -448,6 +461,14 @@ impl Compiler {
             };
             self.p4l_gen_body_vars(bti, &mut insert_var);
             self.p4l_gen_imported_vars(&mut insert_var);
+        }
+        for (import, l) in [(true, &x_profile), (false, &v_profile)] {
+            for p in l.iter() {
+                let VarLink::Symbol(sei) = p.link else { continue };
+                let (name, class) = self.own.mentioned(sei);
+                let class = if import { class } else { 2 + self.own.id_info(sei) / WORD_LENGTH };
+                self.data.mentions.push((class, name, p.key));
+            }
         }
         if self.data.switch('s') {
             sort_profile(&mut v_profile);
@@ -515,6 +536,7 @@ impl Compiler {
                 v_i += 1;
             }
         });
+        self.p4l_note_locals(String::new(), &v_profile);
         sort_profile(&mut v_profile);
         let length = self.p4l_assign_vars(&mut v_profile, origin, FRAME_LIMIT);
         self.p4l_check_frame_overflow(&v_profile);

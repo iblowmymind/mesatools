@@ -142,6 +142,12 @@ pub enum T {
 #[derive(Clone, Debug)]
 pub struct Block {
     pub pc: usize,
+    /// The pc of its last instruction.
+    pub end: usize,
+    /// Whether that is a jump.
+    pub jumps: bool,
+    /// The last jump back to it, of a loop.
+    pub back: usize,
     /// Statements, each with the pc it ends at.
     pub s: Vec<(usize, S)>,
     pub t: T,

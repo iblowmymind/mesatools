@@ -36,11 +36,15 @@ pub struct Proc {
     pub param_tmp: u32,
     pub results: u32,
     pub entry_lock: Option<X>,
+    /// A catch phrase that gives back the lock when the frame is unwound.
+    pub unwinds: bool,
     /// Loc words of string literals: (word in the frame, word in the code).
     pub strings: Vec<(u32, u32, u32)>,
     /// Variables of INLINE procedures whose value is written as an argument:
     /// at which pc, of which procedure and parameter.
     pub given: Vec<(usize, u32, usize, X)>,
+    /// Temporaries that stay, though their value could stand where they are used.
+    pub keep: Vec<u32>,
     pub start: usize,
     pub end: usize,
 }
@@ -66,6 +70,7 @@ pub struct Lifter<'c, 'a> {
     again: Option<usize>,
     /// Some way into the block ends with a test.
     tested: bool,
+    unwinds: bool,
     /// Whether this instruction, and the one before it, stored a value.
     stored: (bool, bool),
     /// The last store's variable, and where on the stack its value was.
@@ -365,7 +370,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
             let mut apart = vec![];
             loop {
                 let param = cx.new_tmp(n.max(1), 0);
-                let mut l = Lifter { cx, kind, body, scope: sc.clone(), has_link: matches!(kind, Kind::Catch(_)), skip: BTreeSet::new(), st: vec![], sp: 0, again: None, tested: false, stored: (false, false), last: vec![], kept: None, apart: apart.clone(), start, out: vec![], pc: start, taken: BTreeSet::new(), param, nparams: n, entry: start, results: nr };
+                let mut l = Lifter { cx, kind, body, scope: sc.clone(), has_link: matches!(kind, Kind::Catch(_)), skip: BTreeSet::new(), st: vec![], sp: 0, again: None, tested: false, unwinds: false, stored: (false, false), last: vec![], kept: None, apart: apart.clone(), start, out: vec![], pc: start, taken: BTreeSet::new(), param, nparams: n, entry: start, results: nr };
                 match l.run(start, body, extra) {
                     Ok(p) => return Ok(p),
                     Err(_) if l.apart.len() > apart.len() => { cx.next_tmp.set(mark); apart = l.apart; }
@@ -538,10 +543,10 @@ impl<'c, 'a> Lifter<'c, 'a> {
                     _ => Way::Falls,
                 }
             } else { Way::Unknown };
-            blocks[b] = Some(Block { pc: bpc, s: std::mem::take(&mut self.out), t, x: vec![], way });
+            blocks[b] = Some(Block { pc: bpc, end: last[b], jumps: is_goto(&f.insts[&last[b]].name), back: preds[b].iter().map(|&p| last[p]).filter(|&p| p >= bpc).max().unwrap_or(0), s: std::mem::take(&mut self.out), t, x: vec![], way });
             exits[b] = Some((self.st.clone(), self.sp));
         }
-        let mut b: Vec<Block> = blocks.into_iter().enumerate().map(|(i, b)| b.unwrap_or(Block { pc: leaders[i], s: vec![], t: T::Never, x: vec![], way: Way::Unknown })).collect();
+        let mut b: Vec<Block> = blocks.into_iter().enumerate().map(|(i, b)| b.unwrap_or(Block { pc: leaders[i], end: leaders[i], jumps: false, back: 0, s: vec![], t: T::Never, x: vec![], way: Way::Unknown })).collect();
         // set the temporaries on the way into each join
         for &j in &order {
             let Some((want, ts)) = phis.get(&j) else { continue };
@@ -575,7 +580,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
                 if matches!(b[p].t, T::Jump(_)) { b[p].s.extend(sets); }
                 else {
                     let nb = b.len();
-                    b.push(Block { pc, s: sets, t: T::Jump(j), x: vec![], way: Way::Unknown });
+                    b.push(Block { pc, end: pc, jumps: false, back: 0, s: sets, t: T::Jump(j), x: vec![], way: Way::Unknown });
                     b[p].t.retarget(&mut |t| if t == j { nb } else { t });
                 }
             }
@@ -588,7 +593,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
         let _ = pos;
         let end = f.insts.iter().next_back().map_or(first, |(p, i)| p + i.len);
         let E::Tmp { id, .. } = &*self.param else { unreachable!() };
-        Ok(Proc { kind: self.kind, b, body, scope: self.scope.clone(), params: self.nparams, param_tmp: *id, results: self.results.unwrap_or(0), entry_lock: None, strings: vec![], given: vec![], start, end })
+        Ok(Proc { kind: self.kind, b, body, scope: self.scope.clone(), params: self.nparams, param_tmp: *id, results: self.results.unwrap_or(0), entry_lock: None, unwinds: self.unwinds, strings: vec![], given: vec![], keep: vec![], start, end })
     }
 
     // ------------------------------------------------------ the stack
@@ -1195,7 +1200,9 @@ impl<'c, 'a> Lifter<'c, 'a> {
             }
             "REC" => self.recover(if k == Some(2) { 2 } else { 1 })?,
             "DIS" => {
-                self.pop(if k == Some(2) { 2 } else { 1 })?;
+                let e = self.pop(if k == Some(2) { 2 } else { 1 })?;
+                // `UNWIND => NULL`, last in a catch phrase
+                if matches!(self.kind, Kind::Catch(_)) && matches!(&*e, E::Bin { a, b, .. } if matches!(**b, E::KK(0x10000)) || matches!(**a, E::KK(0x10000))) { self.unwinds = true; }
                 // the low word of a long value
                 if k != Some(2) && self.sp > 0 && self.sp < self.st.len() {
                     let (lo, hi) = (&self.st[self.sp - 1], &self.st[self.sp]);
@@ -1211,7 +1218,10 @@ impl<'c, 'a> Lifter<'c, 'a> {
             "DDUP" => { let a = self.pop(2)?; self.push(a.clone()); self.push(a); }
             "EXDIS" => { let b = self.pop(1)?; self.pop(1)?; self.push(b); }
             "NEG" => { let a = self.pop(1)?; self.push(x(E::Neg(a))); }
-            "INC" => { let a = self.pop(1)?; self.push(x(E::Bin { op: Op::Add, num: Num::Any, w: 1, a, b: x(E::K(1)) })); }
+            "INC" => { let a = self.pop(1)?; 
+                // (what a SELECT has tried a table of jumps with, less its lowest key)
+                if let E::Bin { op: Op::Sub, w: 1, a, b, .. } = &*a { if matches!(**b, E::K(1)) { let a = a.clone(); self.push(a); return Ok(()); } }
+                self.push(x(E::Bin { op: Op::Add, num: Num::Any, w: 1, a, b: x(E::K(1)) })); }
             "DEC" => { let a = self.pop(1)?; self.push(x(E::Bin { op: Op::Sub, num: Num::Any, w: 1, a, b: x(E::K(1)) })); }
             "DINC" => { let a = self.pop(2)?; self.push(x(E::Bin { op: Op::Add, num: Num::Any, w: 2, a, b: x(E::K(1)) })); }
             "DBL" => { let a = self.pop(1)?; self.push(bin(Op::Mul, Num::Any, 1, a, x(E::K(2)))); }
@@ -1222,6 +1232,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
             "ADDSB" => {
                 let l = self.pop(1)?;
                 let v = a as i8 as i16;
+                if let E::Bin { op: Op::Sub, w: 1, a, b, .. } = &*l { if matches!(**b, E::K(k) if k as i16 == v) { let a = a.clone(); self.push(a); return Ok(()); } }
                 self.push(if v < 0 { x(E::Bin { op: Op::Sub, num: Num::Any, w: 1, a: l, b: x(E::K((-v) as u16)) }) } else { bin(Op::Add, Num::Any, 1, l, x(E::K(v as u16))) });
             }
             // (the compiler adds two constants itself, unless one is a pointer)

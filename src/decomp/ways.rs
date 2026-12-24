@@ -71,6 +71,8 @@ pub enum Kind {
     Length,
     /// `f[g[], h[]]` for `t ← h[]; f[g[], t]`.
     Temps,
+    /// `t ← v; f[a, t]` for `f[a, v]`, where the code does so.
+    Kept,
     /// `[a: v] ← f[]` for `v ← f[].a`.
     Extracts,
     /// `p ← z.NEW[T ← a]` for `p ← z.NEW[T]; p^ ← a`.
@@ -114,18 +116,25 @@ pub enum Kind {
     Both,
     /// `RETURN[r]` for a RETURN that gives the result r.
     Named,
+    /// `ENABLE UNWIND => NULL` in an ENTRY procedure where nothing can unwind.
+    Freed,
+    /// `IF c THEN f[a] ELSE f[b]` for `f[IF c THEN a ELSE b]`.
+    Spread,
+    /// `IF c THEN {a; RETURN}; b` for `IF c THEN a ELSE b` at the procedure's
+    /// end, and `IF NOT c THEN RETURN; a` for `IF c THEN a` there.
+    Gone,
 }
 use Kind::*;
 /// The order they are tried in.
-const ALL: [Kind; 43] = [Late, Args, Ranged, Exits, Last, Built, Filled, Loose, Chosen, Parted, United, Given, Stored, Length, Made, Temps, Extracts, Limit, Guard, First, Tails, Rest, Apart, Across, Shared, Inside, Held, Leaves, Outs, Before, Statements, Joined, Returns, NoSeq, Said, Named, Selects, Tests, Turned, Swapped, Between, Within, OtherArm];
+const ALL: [Kind; 46] = [Late, Args, Ranged, Exits, Last, Built, Filled, Loose, Chosen, Parted, United, Given, Stored, Length, Made, Temps, Kept, Extracts, Limit, Guard, Gone, First, Tails, Rest, Apart, Across, Shared, Inside, Held, Leaves, Outs, Before, Statements, Joined, Returns, NoSeq, Said, Named, Spread, Selects, Tests, Turned, Swapped, Between, Within, OtherArm];
 const COPIES: [Kind; 3] = [Both, Primed, Copied];
 /// Places tried one by one.
 const PLACES: u16 = 10;
 
 /// Those that change what is named how often, and may leave the code the same.
-const PLAIN: [Kind; 17] = [Dotted, Said, Named, Parted, United, Chosen, Tails, Rest, Apart, Across, Shared, Returns, Guard, Joined, Statements, Temps, Inside];
+const PLAIN: [Kind; 20] = [Dotted, Said, Freed, Spread, Named, Gone, Parted, United, Chosen, Tails, Rest, Apart, Across, Shared, Returns, Guard, Joined, Statements, Temps, Inside];
 /// Those of them that are tried in every module.
-const MOST: [Kind; 10] = [Dotted, Said, Parted, United, Tails, Rest, Copied, Statements, Joined, Shared];
+const MOST: [Kind; 13] = [Dotted, Said, Freed, Spread, Gone, Parted, United, Tails, Rest, Copied, Statements, Joined, Shared];
 /// Procedures with other code that a module may have for all of that to be tried.
 const LEFT: usize = 4;
 /// How often that is tried where a module has more of them.
@@ -155,14 +164,14 @@ pub fn apply(way: &Way, t: Vec<A>, results: &std::collections::BTreeSet<u32>, r:
     for &(k, at) in way {
         let mut s = Sites { at, seen: 0 };
         match k {
-            Ranged | Returns | Said | Named | Limit | Dotted | Primed | Copied | Both => continue,
+            Ranged | Kept | Returns | Said | Named | Freed | Limit | Dotted | Primed | Copied | Both => continue,
             Args => args(&mut t, kept, &mut s),
             Late => t = super::tree::map(&t, &mut |e| late(e, &mut s)),
             Last => last(&mut t, &mut s),
             Length => length(&mut t, &mut s),
             Extracts => extracts(&mut t, &mut s),
             Tails => tails(&mut t, false, &mut s),
-            Stored => { stored(&mut t, results, &mut s); unsaid(&mut t, results, r, &mut s); }
+            Stored => { stored(&mut t, results, r, &mut s); unsaid(&mut t, results, r, &mut s); }
             Built => { built(&mut t, r, false, &mut s); built_there(&mut t, r, false, &mut s); }
             Loose => { built(&mut t, r, true, &mut s); built_there(&mut t, r, true, &mut s); }
             Chosen => chosen(&mut t, &mut s),
@@ -175,6 +184,7 @@ pub fn apply(way: &Way, t: Vec<A>, results: &std::collections::BTreeSet<u32>, r:
             Shared => { shared(&mut t, &mut s); after(&mut t, &mut s); }
             Made => made(&mut t, &mut s),
             Guard => guard(&mut t, &mut s),
+            Gone => gone(&mut t, None, &mut s),
             Temps => {
                 let mut n = BTreeMap::new();
                 super::tree::each(&t, &mut |e| e.count(&mut |e| if let E::Tmp { id, .. } = e { *n.entry(*id).or_insert(0) += 1; }));
@@ -186,6 +196,7 @@ pub fn apply(way: &Way, t: Vec<A>, results: &std::collections::BTreeSet<u32>, r:
             Selects => { selects(&mut t, &mut s); t = super::tree::map(&t, &mut |e| select_value(e, &mut s)); }
             Tests => tests(&mut t, &mut s),
             Statements => statements(&mut t, &mut s),
+            Spread => spread(&mut t, &mut s),
             NoSeq => no_seq(&mut t, &mut s),
             Inside => inside(&mut t, &mut s),
             Held => held(&mut t, &mut s),
@@ -260,6 +271,33 @@ fn statements(v: &mut Vec<A>, s: &mut Sites) {
             }
         }
         each_list(a, &mut |v| statements(v, s));
+    }
+}
+
+/// `f[IF c THEN a ELSE b]` as `IF c THEN f[a] ELSE f[b]`, and of a SELECT.
+fn spread(v: &mut Vec<A>, s: &mut Sites) {
+    for a in v.iter_mut() {
+        let call: Option<&X> = match &*a { A::S(_, S::Do(e)) | A::S(_, S::Set(_, e)) => Some(e), A::Ret(_, r) => if let [e] = &r[..] { Some(e) } else { None }, _ => None };
+        if let Some(E::Call(k)) = call.map(|e| &**e) {
+            // (a pointer made long afterwards)
+            let inner = |e: &X| -> (X, bool) { match &**e { E::Lp(q) => (q.clone(), true), _ => (e.clone(), false) } };
+            let choice = |e: &X| matches!(&*inner(e).0, E::Cond { .. } | E::Case { on: Some(_), .. });
+            if let Some(i) = k.args.iter().position(choice).filter(|_| k.catch.is_none() && s.here()) {
+                let (of, long) = inner(&k.args[i]);
+                let arm = |e: &X| vec![if is_error(e) { A::S(0, S::Do(e.clone())) } else {
+                    let mut k = k.clone();
+                    std::rc::Rc::make_mut(&mut k).args[i] = if long { x(E::Lp(e.clone())) } else { e.clone() };
+                    let e = x(E::Call(k));
+                    match &*a { A::S(pc, S::Set(d, _)) => A::S(*pc, S::Set(d.clone(), e)), A::S(pc, _) => A::S(*pc, S::Do(e)), A::Ret(pc, _) => A::Ret(*pc, vec![e]), _ => unreachable!() }
+                }];
+                *a = match &*of {
+                    E::Cond { c, a: p, b: q, .. } => A::If(c.clone(), arm(p), arm(q)),
+                    E::Case { on: Some(on), arms, other, .. } => A::Select(on.clone(), arms.iter().map(|k| (k.0.clone(), arm(&k.1))).collect(), arm(other)),
+                    _ => unreachable!(),
+                };
+            }
+        }
+        each_list(a, &mut |v| spread(v, s));
     }
 }
 
@@ -612,13 +650,26 @@ fn filled(v: &mut Vec<A>, r: &super::render::Ren, s: &mut Sites) {
 }
 
 /// A result set in a RETURN, before it.
-fn stored(v: &mut Vec<A>, results: &std::collections::BTreeSet<u32>, s: &mut Sites) {
+fn stored(v: &mut Vec<A>, results: &std::collections::BTreeSet<u32>, r: &super::render::Ren, s: &mut Sites) {
     let mut i = v.len();
     while i > 0 {
         i -= 1;
-        each_list(&mut v[i], &mut |v| stored(v, results, s));
-        let A::Ret(pc, r) = &v[i] else { continue };
-        let (pc, [e]) = (*pc, &r[..]) else { continue };
+        each_list(&mut v[i], &mut |v| stored(v, results, r, s));
+        let A::Ret(pc, given) = &v[i] else { continue };
+        // `RETURN[a, b]` as `r ← a; q ← b; RETURN`
+        if given.len() > 1 && given.len() == results.len() && results.iter().all(|&f| !r.s.id(f).is_empty()) {
+            let own = |f: u32| x(E::Loc { lvl: 0, wd: crate::mesac::symops::BitAddress::from_unspec(r.s.st.id_value(f)).wd, n: r.s.words(r.s.st.id_type(f)), v: f });
+            let to: Vec<X> = results.iter().map(|&f| own(f)).collect();
+            // (none of them is wanted after it is set)
+            if given.iter().enumerate().any(|(k, e)| to[..k].iter().any(|d| e.any(&mut |e| *e == **d))) { continue; }
+            if s.here() {
+                let pc = *pc;
+                let new: Vec<A> = to.iter().zip(given).filter(|(d, e)| d != e).map(|(d, e)| A::S(pc, S::Set(d.clone(), e.clone()))).collect();
+                v.splice(i..i + 1, new.into_iter().chain([A::Ret(pc, vec![])]));
+            }
+            continue;
+        }
+        let (pc, [e]) = (*pc, &given[..]) else { continue };
         let E::Set(d, e) = &**e else { continue };
         if !matches!(&**d, E::Loc { lvl: 0, v, .. } if results.contains(v)) || results.len() != 1 { continue; }
         let new = A::S(pc, S::Set(d.clone(), e.clone()));
@@ -698,6 +749,25 @@ fn guard(v: &mut Vec<A>, s: &mut Sites) {
         each_list(&mut v[i], &mut |v| guard(v, s));
         i += 1;
     }
+}
+
+/// An IF that is the last there is: RETURN in the first arm, or before the only one.
+fn gone(v: &mut Vec<A>, end: Option<&A>, s: &mut Sites) {
+    let own = if matches!(v.last(), Some(A::Ret(..))) { v.pop() } else { None };
+    let end = own.as_ref().or(end);
+    match v.last_mut() {
+        Some(A::If(c, a, b)) => {
+            if a.is_empty() || !super::tree::falls(a) || !s.here() { gone(b, end, s); if !a.is_empty() { gone(a, end, s); } } else {
+                let ret = end.cloned().unwrap_or(A::Ret(0, vec![]));
+                let mut rest = if b.is_empty() { *c = not(c); std::mem::replace(a, vec![ret]) } else { a.push(ret); std::mem::take(b) };
+                gone(&mut rest, end, s);
+                v.extend(rest);
+            }
+        }
+        Some(A::Enable(_, b) | A::Scope(_, b)) => gone(b, end, s),
+        _ => {}
+    }
+    v.extend(own);
 }
 
 /// The statement after an IF or a SELECT, in each of the arms that go on to
@@ -891,6 +961,10 @@ fn temps(v: &mut Vec<A>, n: &BTreeMap<u32, u32>, s: &mut Sites) {
             let all = uses(&next, id);
             fn cased(e: &X, id: u32) -> X {
                 if let (E::Cond { .. }, true) = (&**e, e.uses_tmp(id) > 1) { if let Some(k) = super::tree::case(e) { return x(k); } }
+                // `t = 1 OR t = 2`
+                if let (E::OrIf(..), true) = (&**e, e.uses_tmp(id) > 1) {
+                    if let Some((on, ks)) = super::tree::picks(e) { return x(E::Case { on: Some(on), arms: vec![(ks, x(E::K(1)))], other: x(E::K(0)), n: 1 }); }
+                }
                 x(e.map(&mut |k| cased(k, id)))
             }
             next = match &next {
@@ -1678,6 +1752,10 @@ pub fn module(u: &Unit, original: &[u8], compile: &dyn Fn(Vec<u8>) -> Result<Vec
     } }
     if std::env::var_os("DECOMP_WAYS").is_some() {
         if let Some(s) = compile(source_bytes(&best.text)).ok().and_then(|b| side(&b)) {
+            let off = super::check::MENTIONS.with(|m| super::check::miscounted(&theirs, &s, &m.borrow()));
+            let (n, w, off) = off.unwrap_or((999, 999, vec![]));
+            eprintln!("MENTIONS {} {n} misplaced {w} left {} {off:?}", u.name, now.values().filter(|n| **n > 0).count());
+            eprintln!("FIRST {} {}\n  {:?}\n  {:?}", u.name, theirs.first == s.first, theirs.first, s.first);
             for (p, &at) in &theirs.procs {
                 let (Some(&us), Some(d)) = (s.procs.get(p), theirs.names.get(p).and_then(|e| now.get(e))) else { continue };
                 if *d == 0 || *d > 12 { continue; }

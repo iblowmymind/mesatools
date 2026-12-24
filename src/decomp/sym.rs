@@ -44,7 +44,11 @@ pub struct Others {
     tables: BTreeMap<MDIndex, Option<Rc<Other>>>,
     /// Included ids to what they are in their interface.
     ids: std::collections::HashMap<SEIndex, Option<SEIndex>>,
+    /// The constants whose names the module's text has, by type (its module
+    /// and name; none for numbers) and words.
+    consts: Option<Rc<Consts>>,
 }
+type Consts = std::collections::HashMap<(String, String, Vec<u16>), Vec<String>>;
 pub struct Other { st: SymTab, names: Names }
 impl Other { pub fn sym(&self) -> Sym<'_> { Sym::with(&self.st, self.names.clone()) } }
 /// What `Sym::new` finds out about a symbol table.
@@ -457,7 +461,7 @@ impl<'a> Sym<'a> {
         let (n, c) = (self.id(sei), self.st.id_ctx(sei));
         if !self.ctx_ok(c) { return n; }
         // (an interface's name in another's DIRECTORY)
-        if self.home.is_some() && !self.is_type_id(sei) && self.tag(self.st.id_type(sei)) == tc::DEFINITION { return n; }
+        if !self.is_type_id(sei) && self.tag(self.st.id_type(sei)) == tc::DEFINITION { if self.home.is_none() { self.used.borrow_mut().insert(n.clone()); } return n; }
         let q = match self.st.ctx_tag(c) {
             // a variable of an INLINE procedure that was expanded here
             ctx_tag::INCLUDED if !self.st.id_constant(sei) && !self.is_type_id(sei) && !self.st.id_link_space(sei) => return n,
@@ -490,6 +494,22 @@ impl<'a> Sym<'a> {
     /// The name here of the module really called `name`.
     pub fn module_alias(&self, name: &str) -> String {
         self.alias.iter().find(|(&m, _)| self.st.ht_name(self.st.md_module_id(m)).eq_ignore_ascii_case(name)).map_or(name.to_string(), |a| a.1.clone())
+    }
+    /// The file of the module that the DIRECTORY calls `n`, if it isn't its name.
+    pub fn file_of(&self, n: &str) -> Option<String> {
+        let (&m, _) = self.alias.iter().find(|a| a.1 == n)?;
+        let file = self.st.ht_name(self.st.md_file_id(m));
+        let file = file.split('.').next().unwrap_or("");
+        (!file.is_empty() && !file.eq_ignore_ascii_case(n)).then(|| file.to_string())
+    }
+    /// The imports in the order the compiler counts them in.
+    pub fn import_order(&self) -> Vec<String> {
+        let import = |c: CTXIndex| self.ids(c).into_iter().filter(|&s| !self.st.id_constant(s)).map(|s| self.st.mentioned(s).0).collect::<Vec<_>>();
+        self.ids(self.import_ctx()).into_iter().flat_map(|s| {
+            if !self.st.id_constant(s) { return vec![self.st.mentioned(s).0]; }
+            let u = self.under(self.st.id_type(s));
+            if u != 0 && self.st.cons_tag(u) == tc::DEFINITION { import(self.st.def_ctx(u)) } else { vec![] }
+        }).collect()
     }
     /// The import that has link `n`.
     pub fn link_id(&self, n: usize) -> Option<SEIndex> {
@@ -854,7 +874,9 @@ impl<'a> Sym<'a> {
     pub fn type_default_known(&self, s: SEIndex) -> String {
         if self.st.se_is_cons(s) { return String::new(); }
         let d = self.type_default_text(s);
-        if d.is_empty() { self.abroad(s, |t, i| t.type_default_text(i)).unwrap_or_default() } else { d }
+        let d = if d.is_empty() { self.abroad(s, |t, i| t.type_default_text(i)).unwrap_or_default() } else { d };
+        // (another name for a type has its default)
+        if d.is_empty() && self.se_ok(self.st.id_info(s)) && self.st.id_info(s) != s { self.type_default_known(self.st.id_info(s)) } else { d }
     }
     /// The words of a default that is a constant.
     pub fn default_words(&self, s: SEIndex) -> Option<Vec<u16>> {
@@ -891,6 +913,41 @@ impl<'a> Sym<'a> {
             if found.next().is_some() { return None; }
             Some(s.qualified(c))
         }).flatten()
+    }
+    /// The name of the only constant with this value that the module's text
+    /// can have named, its own or an interface's.
+    pub fn text_const(&self, t: Ty, w: &[u16]) -> Option<String> {
+        let table = self.others.borrow().consts.clone();
+        let table = table.unwrap_or_else(|| { let c = Rc::new(self.text_consts()); self.others.borrow_mut().consts = Some(c.clone()); c });
+        let (m, n) = if t == 0 || self.is_num(t) { Default::default() } else { self.type_name(t)? };
+        let [one] = &table.get(&(m, n, w.to_vec()))?[..] else { return None };
+        if let Some((m, _)) = one.split_once('.') { self.used.borrow_mut().insert(m.to_string()); }
+        Some(one.clone())
+    }
+    /// The module that declares a type, and its name there.
+    fn type_name(&self, t: Ty) -> Option<(String, String)> {
+        if t == 0 || self.st.se_is_cons(t) || !self.is_type_id(t) { return None; }
+        let c = self.st.id_ctx(t);
+        if !self.ctx_ok(c) { return None; }
+        let m = match self.st.ctx_tag(c) { ctx_tag::INCLUDED => self.st.ctx_module(c), _ if c == self.outer_ctx() => 0, _ => return None };
+        Some((self.st.ht_name(self.st.md_module_id(m)), self.id(t)))
+    }
+    fn text_consts(&self) -> Consts {
+        let mut all = Consts::new();
+        let text: std::collections::HashSet<String> = (1..self.st.ht_len).map(|h| self.st.ht_name(h)).collect();
+        let mut add = |s: &Sym, of: Option<&str>| for c in s.ids(s.outer_ctx()) {
+            let st = s.st;
+            let name = s.id(c);
+            if !st.id_constant(c) || s.is_type_id(c) || of.is_some() && !st.id_public(c) || name.is_empty() || !text.contains(&name) { continue; }
+            let t = st.id_type(c);
+            if matches!(s.tag(t), tc::TRANSFER | tc::DEFINITION | tc::REAL) { continue; }
+            let w = if st.id_extended(c) { let (k, x) = st.find_extension(c); if k != ext_type::VALUE { continue; } match s.tree_words(x, t, 0) { Some(w) => w, None => continue } } else { vec![st.id_value(c) as u16] };
+            let ty = if s.is_num(t) { if !telling(&w) { continue; } Default::default() } else { match s.type_name(t) { Some(n) => n, None => continue } };
+            all.entry((ty.0, ty.1, w)).or_default().push(match of { Some(m) => format!("{m}.{name}"), None => name });
+        };
+        add(self, None);
+        if !self.search.is_empty() { for (&m, alias) in self.alias.iter() { if let Some(o) = self.other(m) { add(&o.sym(), Some(alias)); } } }
+        all
     }
     /// The same for the default of a type.
     pub fn type_default_words(&self, s: SEIndex) -> Option<Vec<u16>> {
@@ -1035,6 +1092,12 @@ impl<'a> Sym<'a> {
                     nn::LENGTHEN => k(1, info).or_else(|| k(1, 0)).map(|t| if t == "NIL" && self.words(ty) == 2 && self.is_num(ty) { "LONG[NIL]".into() } else { t }),
                     nn::CAST | nn::PAD | nn::CHOP | nn::MWCONST => k(1, ty),
                     nn::LOOPHOLE => Some(format!("LOOPHOLE[{}]", k(1, 0)?)),
+                    nn::PLUS | nn::MINUS if self.words(info) == 2 && self.referent(info).is_some() => {
+                        // (what is added to a pointer is a number)
+                        let p = k(1, info)?;
+                        let p = if p.bytes().all(|c| c.is_ascii_digit()) { format!("LOOPHOLE[LONG[{p}], {}]", self.type_text(info)) } else { p };
+                        Some(format!("({p} {} {})", if st.tn_name(n) == nn::PLUS { "+" } else { "-" }, k(2, 0)?))
+                    }
                     nn::PLUS => bin("+"), nn::MINUS => bin("-"), nn::TIMES => bin("*"), nn::DIV => bin("/"), nn::MOD => bin("MOD"),
                     nn::UMINUS => Some(format!("-{}", k(1, ty)?)),
                     nn::CDOT | nn::DOLLAR | nn::DOT => match st.son(n, 2).kind() {
@@ -1162,4 +1225,10 @@ pub fn real_text(v: u32) -> String {
     let s = if s.len() > 14 || s.contains('e') { format!("{f:e}").replace('e', "E") } else { s };
     let s = if s.contains('.') { s } else if let Some((m, e)) = s.split_once('E') { format!("{m}.0E{e}") } else { format!("{s}.0") };
     s
+}
+
+/// Whether a number is hardly there twice by chance.
+fn telling(w: &[u16]) -> bool {
+    let v = match w { [a] => *a as u32, [a, b] => (*b as u32) << 16 | *a as u32, _ => return false };
+    v > 10 && !v.is_power_of_two() && !(v + (v < u32::MAX) as u32).is_power_of_two() && !matches!(v, 100 | 1000 | 10000)
 }
