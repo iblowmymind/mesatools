@@ -586,28 +586,28 @@ modules have code and all their interfaces.
 |---|---|---|
 | Modules | 1736 | 392 |
 | Procedures | 32913 | 6904 |
-| Procedures written | 32251 (98%) | 6708 (97%) |
-| Modules with every procedure written | 1378 (79%) | 284 (72%) |
+| Procedures written | 32376 (98%) | 6719 (97%) |
+| Modules with every procedure written | 1416 (82%) | 290 (74%) |
 | Modules whose decompiled source compiles without errors | 1728 (over 99%) | 391 (over 99%) |
-| Tokens the same as in the original source, on average | 82% | 81% |
+| Tokens the same as in the original source, on average | 83% | 82% |
 
 A module that compiles can still have procedures that weren't written. Those
 whose source has errors that no other way of writing them avoids count as not
-written: 100 in mesa-archive and 12 in fx_sources. The
+written: 102 in mesa-archive and 13 in fx_sources. The
 procedures that were compiled again, compared with the original code:
 
 | Compiled again | mesa-archive | fx_sources |
 |---|---|---|
-| Procedures | 31898 | 6659 |
-| to the same instructions | 16487 (52%) | 3267 (49%) |
-| to the same instructions with other operands (frame offsets, links, constants' places) | 9250 (29%) | 1898 (29%) |
-| to other instructions that decompile to the same statements | 3122 (10%) | 682 (10%) |
-| to something else | 3039 (10%) | 812 (12%) |
+| Procedures | 32025 | 6670 |
+| to the same instructions | 17773 (55%) | 3590 (54%) |
+| to the same instructions with other operands (frame offsets, links, constants' places) | 8564 (27%) | 1697 (25%) |
+| to other instructions that decompile to the same statements | 3042 (9%) | 657 (10%) |
+| to something else | 2646 (8%) | 726 (11%) |
 
 The last group isn't checked further: some of it is equivalent code, and some
 of it is the decompiler's mistakes. So read a decompiled procedure as a close
-account of the code, not as proven to be the same. 292 modules of mesa-archive
-and 60 of fx_sources compile back to the same code as a whole.
+account of the code, not as proven to be the same. 330 modules of mesa-archive
+and 64 of fx_sources compile back to the same code as a whole.
 
 What still differs mostly comes from what a BCD doesn't say:
 
