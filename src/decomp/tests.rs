@@ -247,3 +247,41 @@ fn small_parts() {
     assert_eq!((same, of), (7, 7), "{}", o.text);
     for t in ["bits[i] ← TRUE", "\"not said\"L", "green => NULL"] { assert!(o.text.contains(t), "no {t}:\n{}", o.text); }
 }
+
+/// SELECTs with `<` and `>` arms, a half open range, a loop that is left in
+/// two ways, and a record of several words stored through a pointer.
+#[test]
+fn tests_and_loops() {
+    const TEXT: &str = "Test: PROGRAM = BEGIN
+  Item: TYPE = RECORD [next: LONG POINTER TO Item, size: CARDINAL, key: INTEGER];
+  first: LONG POINTER TO Item ← NIL;
+  total: INTEGER ← 0;
+  Class: PROCEDURE [n: INTEGER] RETURNS [CARDINAL] = {
+    SELECT n FROM < 3 => RETURN[1]; > 9 => RETURN[2]; 5 => total ← 0; ENDCASE => RETURN[4];
+    RETURN[3];
+    };
+  Within: PROCEDURE [n, low, high: INTEGER] RETURNS [BOOLEAN] = {
+    RETURN[n IN (low..high]];
+    };
+  Find: PROCEDURE [key: INTEGER] RETURNS [LONG POINTER TO Item] = {
+    FOR i: LONG POINTER TO Item ← first, i.next UNTIL i = NIL DO
+      IF i.key = key THEN RETURN[i];
+      IF i.size = 0 THEN EXIT;
+      ENDLOOP;
+    total ← total + 1;
+    RETURN[NIL];
+    };
+  Make: PROCEDURE [key: INTEGER] RETURNS [Item] = {
+    RETURN[[first, 1, key]];
+    };
+  Set: PROCEDURE [i: LONG POINTER TO Item] = {i^ ← Make[7]};
+  IF Within[total, 1, 4] THEN Set[Find[Class[2]]];
+  END.
+";
+    let first = compile(TEXT);
+    let b = Bcd::parse(&to_words(&first)).unwrap();
+    let u = input::from_bcd(&b, "Test.bcd", &[], None).remove(0).1.unwrap();
+    let (o, same, of) = super::ways::checked(&u, &first).unwrap();
+    assert_eq!((same, of), (6, 6), "{}", o.text);
+    for t in ["< 3 =>", "> 9 =>", "n IN (low..high]", "i^ ← Make[7]"] { assert!(o.text.contains(t), "no {t}:\n{}", o.text); }
+}

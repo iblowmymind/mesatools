@@ -139,6 +139,23 @@ impl<'a> Sym<'a> {
         v
     }
 
+    /// The constant that is a pointer to an array at this place, with elements of
+    /// `n` words counted from 0, and their type.
+    pub fn table_at(&self, at: u16, n: u32) -> Option<(SEIndex, Ty)> {
+        let mut c = crate::mesac::symtab::SIZE_CTX_NIL;
+        while self.ctx_ok(c) {
+            for id in self.ids(c) {
+                if !self.st.id_constant(id) || self.is_type_id(id) || self.st.id_extended(id) || self.st.id_value(id) as u16 != at { continue; }
+                let Some((a, false)) = self.referent(self.st.id_type(id)) else { continue };
+                if self.tag(a) != tc::ARRAY || self.st.arr_packed(self.under(a)) || self.origin(self.st.arr_index_type(self.under(a))) != 0 { continue; }
+                let of = self.st.arr_component_type(self.under(a));
+                if self.words(of) == n { return Some((id, of)); }
+            }
+            c += self.st.ctx_size(c).max(1);
+        }
+        None
+    }
+
     pub fn ids(&self, ctx: CTXIndex) -> Vec<SEIndex> {
         let mut v = Vec::new();
         if !self.ctx_ok(ctx) { return v; }
@@ -339,6 +356,23 @@ impl<'a> Sym<'a> {
     pub fn is_nat(&self, t: Ty) -> bool {
         let u = self.under(t);
         u != 0 && self.st.cons_tag(u) == tc::SUBRANGE && (self.st.sub_origin(u) as u16 as i16) >= 0 && self.st.sub_origin(u) + self.st.sub_range(u) < 0x8000
+    }
+
+    /// For an ORDERED pointer or offset: whether it is always below 100000B.
+    pub fn ordered(&self, t: Ty) -> Option<bool> {
+        let mut u = self.under(t);
+        let mut low = false;
+        for _ in 0..6 {
+            if u == 0 { return None; }
+            match self.st.cons_tag(u) {
+                tc::RELATIVE => u = self.under(self.st.rel_offset_type(u)),
+                tc::SUBRANGE => { low |= self.is_nat(u); u = self.under(self.st.sub_range_type(u)); }
+                tc::LONG => u = self.under(self.st.long_range_type(u)),
+                tc::REF => return self.st.ref_ordered(u).then_some(low),
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// Whether a value of type `r` can stand where `l` is wanted, without a

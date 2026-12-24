@@ -39,6 +39,8 @@ pub enum Kind {
     Inside,
     /// `DO IF c THEN RETURN; a ENDLOOP` for `UNTIL c DO a ENDLOOP; RETURN`.
     Leaves,
+    /// Another way out of a loop as its EXIT, with what it does after the loop.
+    Outs,
     /// `f[b, (v ← a)]` for `v ← a; f[b, v]`, where v is anywhere in the next statement.
     Held,
     /// `v ← a; UNTIL c DO ...; v ← b` for `FOR v ← a, b UNTIL c`.
@@ -49,7 +51,7 @@ pub enum Kind {
     Turned,
     /// `b + a` for `a + b`.
     Swapped,
-    /// `IF NOT c THEN b ELSE a`.
+    /// `IF NOT c THEN b ELSE a`, also where one of them is what follows the IF.
     OtherArm,
     /// A result's first value is its type's, and not said.
     Given,
@@ -96,7 +98,7 @@ pub enum Kind {
     Loose,
     /// `v ← SELECT x FROM a => p, ...` for `SELECT x FROM a => v ← p; ...`.
     Chosen,
-    /// `RETURN[(r ← a)]` as `r ← a; RETURN`.
+    /// `RETURN[(r ← a)]` as `r ← a; RETURN`, and `RETURN[0]` as RETURN where r is 0 by itself.
     Stored,
     /// `IF p OR q THEN a ELSE b` as `IF p THEN a ELSE IF q THEN a ELSE b`, and AND likewise.
     Apart,
@@ -115,7 +117,7 @@ pub enum Kind {
 }
 use Kind::*;
 /// The order they are tried in.
-const ALL: [Kind; 42] = [Late, Args, Ranged, Exits, Last, Built, Filled, Loose, Chosen, Parted, United, Given, Stored, Length, Made, Temps, Extracts, Limit, Guard, First, Tails, Rest, Apart, Across, Shared, Inside, Held, Leaves, Before, Statements, Joined, Returns, NoSeq, Said, Named, Selects, Tests, Turned, Swapped, Between, Within, OtherArm];
+const ALL: [Kind; 43] = [Late, Args, Ranged, Exits, Last, Built, Filled, Loose, Chosen, Parted, United, Given, Stored, Length, Made, Temps, Extracts, Limit, Guard, First, Tails, Rest, Apart, Across, Shared, Inside, Held, Leaves, Outs, Before, Statements, Joined, Returns, NoSeq, Said, Named, Selects, Tests, Turned, Swapped, Between, Within, OtherArm];
 const COPIES: [Kind; 3] = [Both, Primed, Copied];
 /// Places tried one by one.
 const PLACES: u16 = 10;
@@ -160,17 +162,17 @@ pub fn apply(way: &Way, t: Vec<A>, results: &std::collections::BTreeSet<u32>, r:
             Length => length(&mut t, &mut s),
             Extracts => extracts(&mut t, &mut s),
             Tails => tails(&mut t, false, &mut s),
-            Stored => stored(&mut t, results, &mut s),
-            Built => built(&mut t, r, false, &mut s),
-            Loose => built(&mut t, r, true, &mut s),
+            Stored => { stored(&mut t, results, &mut s); unsaid(&mut t, results, r, &mut s); }
+            Built => { built(&mut t, r, false, &mut s); built_there(&mut t, r, false, &mut s); }
+            Loose => { built(&mut t, r, true, &mut s); built_there(&mut t, r, true, &mut s); }
             Chosen => chosen(&mut t, &mut s),
             Parted => parted(&mut t, &mut s),
             United => united(&mut t, &mut s),
             Filled => filled(&mut t, r, &mut s),
             Rest => tails(&mut t, true, &mut s),
-            Apart => split(&mut t, false, &mut s),
+            Apart => { split(&mut t, false, &mut s); parts(&mut t, true, &mut s); },
             Across => split(&mut t, true, &mut s),
-            Shared => shared(&mut t, &mut s),
+            Shared => { shared(&mut t, &mut s); after(&mut t, &mut s); }
             Made => made(&mut t, &mut s),
             Guard => guard(&mut t, &mut s),
             Temps => {
@@ -188,6 +190,7 @@ pub fn apply(way: &Way, t: Vec<A>, results: &std::collections::BTreeSet<u32>, r:
             Inside => inside(&mut t, &mut s),
             Held => held(&mut t, &mut s),
             Leaves => leaves(&mut t, &mut s),
+            Outs => outs(&mut t, true, &mut s),
             OtherArm => other_arm(&mut t, &mut s),
             Turned | Swapped => t = super::tree::map(&t, &mut |e| turned(e, k == Swapped, &mut s)),
             Within => t = super::tree::map(&t, &mut |e| within(e, &mut s)),
@@ -262,15 +265,18 @@ fn statements(v: &mut Vec<A>, s: &mut Sites) {
 
 /// Where the first thing that `v` needs is one of two values: what tells
 /// which, and `v` with either.
-fn either(v: &X) -> Option<(X, X, X)> {
-    if let E::Cond { c, a, b, .. } = &**v { return (!is_error(a) && !is_error(b)).then(|| (c.clone(), a.clone(), b.clone())); }
+/// The condition of the first IF in an expression, and the expression for each
+/// way; with an ERROR for a value only when `errors`.
+pub fn either(v: &X, errors: bool) -> Option<(X, X, X)> {
+    if let E::Cond { c, a, b, .. } = &**v { return (errors || !is_error(a) && !is_error(b)).then(|| (c.clone(), a.clone(), b.clone())); }
     if let E::Call(k) = &**v {
-        let (c, a, b) = either(k.args.first()?)?;
+        if k.catch.is_some() { return None; }
+        let (c, a, b) = either(k.args.first()?, false)?;
         let with = |y: X| { let mut k = (**k).clone(); k.args[0] = y; x(E::Call(k.into())) };
         return Some((c, with(a), with(b)));
     }
     let k = match &**v { E::Bin { a, .. } | E::Not(a) | E::Neg(a) | E::Lint(a) | E::Lp(a) | E::Sem(a) => a, _ => return None };
-    let (c, a, b) = either(k)?;
+    let (c, a, b) = either(k, false)?;
     let with = |y: X| { let mut first = true; x(v.map(&mut |e| if std::mem::take(&mut first) { y.clone() } else { e.clone() })) };
     Some((c, with(a), with(b)))
 }
@@ -280,9 +286,9 @@ fn parted(v: &mut Vec<A>, s: &mut Sites) {
     for a in v.iter_mut() {
         each_list(a, &mut |v| parted(v, s));
         let new = match &*a {
-            A::S(pc, S::Do(e)) => either(e).map(|(c, p, q)| A::If(c, vec![A::S(*pc, S::Do(p))], vec![A::S(*pc, S::Do(q))])),
-            A::S(pc, S::Set(d, e)) if matches!(&**d, E::Loc { .. } | E::Glo { .. }) && !matches!(&**e, E::Cond { .. }) => either(e).map(|(c, p, q)| A::If(c, vec![A::S(*pc, S::Set(d.clone(), p))], vec![A::S(*pc, S::Set(d.clone(), q))])),
-            A::Ret(pc, r) if r.len() == 1 && !matches!(&*r[0], E::Cond { .. }) => either(&r[0]).map(|(c, p, q)| A::If(c, vec![A::Ret(*pc, vec![p])], vec![A::Ret(*pc, vec![q])])),
+            A::S(pc, S::Do(e)) => either(e, false).map(|(c, p, q)| A::If(c, vec![A::S(*pc, S::Do(p))], vec![A::S(*pc, S::Do(q))])),
+            A::S(pc, S::Set(d, e)) if matches!(&**d, E::Loc { .. } | E::Glo { .. }) && !matches!(&**e, E::Cond { .. }) => either(e, false).map(|(c, p, q)| A::If(c, vec![A::S(*pc, S::Set(d.clone(), p))], vec![A::S(*pc, S::Set(d.clone(), q))])),
+            A::Ret(pc, r) if r.len() == 1 && !matches!(&*r[0], E::Cond { .. }) => either(&r[0], false).map(|(c, p, q)| A::If(c, vec![A::Ret(*pc, vec![p])], vec![A::Ret(*pc, vec![q])])),
             _ => None,
         };
         if let Some(n) = new.filter(|_| s.here()) { *a = n; }
@@ -386,8 +392,132 @@ fn copies(r: &super::render::Ren, a: &A) -> Option<(u32, u32, u32, u32)> {
     (v == w && n == m && from < to && to <= from + n && n % (to - from) == 0).then_some((v, from, to, n))
 }
 
+/// Stores with those of the words `from` to `to` said once more for the `m`
+/// words after them.
+fn repeated(st: &[(u32, u32, X)], from: u32, to: u32, m: u32) -> Option<Vec<(u32, u32, X)>> {
+    let (lo, hi) = (from * 16, to * 16);
+    let mut e: Vec<(u32, u32, X)> = vec![];
+    let mut rest = vec![];
+    for p in st {
+        if p.0 >= lo && p.0 + p.1 <= hi { e.push((p.0 - lo, p.1, p.2.clone())); continue; }
+        if p.0 + p.1 <= lo || p.0 >= hi { rest.push(p.clone()); continue; }
+        if p.0 % 16 != 0 || p.1 % 16 != 0 { rest.clear(); break; }
+        // one store has some of it
+        let (a, b) = (p.0.max(lo), (p.0 + p.1).min(hi));
+        for (a, b) in [(p.0, a), (a, b), (b, p.0 + p.1)] {
+            if a >= b { continue; }
+            let k = x(sub_e(p.2.clone(), (a - p.0) / 16, (b - a) / 16));
+            if a >= lo && b <= hi { e.push((a - lo, b - a, k)); } else { rest.push((a, b - a, k)); }
+        }
+    }
+    e.sort_by_key(|p| p.0);
+    let (step, times) = (to - from, m / (to - from) + 1);
+    let fill = match &e[..] {
+        [] => return None,
+        [(0, n, k)] if *n == 16 && step == 1 => E::All(k.clone(), times),
+        [(0, n, k)] if *n == step * 16 => E::Fill(k.clone(), times),
+        _ => E::Fill(x(E::Row { t: 0, st: e, n: step }), times),
+    };
+    rest.push((lo, step * times * 16, x(fill)));
+    Some(rest)
+}
+
+/// What a store through a pointer that is no address of a variable puts
+/// where: the pointer, the first bit and how many.
+fn through(a: &A) -> Option<(X, u32, u32, &X)> {
+    let A::S(_, S::Set(d, k)) = a else { return None };
+    let (m, bits) = match &**d { E::Bits { e, pos, size } => (e, Some((*pos, *size))), _ => (d, None) };
+    let (p, off, n) = spot(m)?;
+    let (pos, size) = bits.unwrap_or((0, n * 16));
+    Some((p, off * 16 + pos, size, k))
+}
+/// Words from a pointer: the pointer without what is added to it, the first and how many.
+fn spot(m: &X) -> Option<(X, u32, u32)> {
+    let E::Mem { p, off, n } = &**m else { return None };
+    let (p, k) = match &**p { E::Bin { op: Op::Add, a, b, .. } => match &**b { E::K(k) => (a, *k as u32), E::KK(k) => (a, *k), _ => (p, 0) }, _ => (p, 0) };
+    if p.acts() || matches!(&**p, E::LA { .. } | E::GA { .. } | E::MsgPtr) { return None; }
+    Some((p.clone(), off + k, *n))
+}
+/// `p^[1..n) ← p^[0..n-1)`: where from, where to and how many words.
+fn again(a: &A, p: &X) -> Option<(u32, u32, u32)> {
+    let A::S(_, S::Set(d, k)) = a else { return None };
+    let ((q, to, n), (o, from, m)) = (spot(d)?, spot(k)?);
+    (q == *p && o == *p && n == m && from < to && to <= from + n && n % (to - from) == 0).then_some((from, to, n))
+}
+
+/// The same as `built` for what a pointer points to, or a part of it.
+fn built_there(v: &mut Vec<A>, r: &super::render::Ren, loose: bool, s: &mut Sites) {
+    let mut i = 0;
+    while i < v.len() {
+        each_list(&mut v[i], &mut |v| built_there(v, r, loose, s));
+        i += 1;
+        // `t ← p; p.a ← x; t.b ← y`: the pointer is kept for the other stores
+        let copy = match &v[i - 1] { A::S(_, S::Set(t, p)) if matches!(&**t, E::Tmp { .. }) && !p.acts() && v.len() > i => Some((t.clone(), p.clone())), _ => None };
+        let from = i - 1 + copy.is_some() as usize;
+        fn plain(e: &X, c: &(X, X)) -> X { if *e == c.0 { c.1.clone() } else { x(e.map(&mut |k| plain(k, c))) } }
+        let same = |a: &A| -> A { match (a, &copy) { (A::S(pc, s), Some(c)) => A::S(*pc, s.map(&mut |e| plain(e, c))), _ => a.clone() } };
+        let Some((p, ..)) = through(&same(&v[from])).map(|t| (t.0, 0)) else { continue };
+        if copy.as_ref().is_some_and(|c| c.1 != p) { continue; }
+        let Some((to, _)) = r.s.referent(r.cx.ty(&p)) else { continue };
+        let mut runs: Vec<(usize, Vec<(u32, u32, X)>)> = vec![];
+        let mut st: Vec<(u32, u32, X)> = vec![];
+        for (n, a) in v[from..].iter().enumerate() {
+            let a = &same(a);
+            if let Some((from, to, m)) = again(a, &p) { let Some(k) = repeated(&st, from, to, m) else { break }; st = k; }
+            else {
+                let Some((q, at, size, k)) = through(a) else { break };
+                if q != p || k.acts() || k.any(&mut |e| matches!(e, E::Mem { .. }) && spot(&x(e.clone())).is_some_and(|m| m.0 == p)) || st.iter().any(|o| o.0 < at + size && at < o.0 + o.1) { break; }
+                st.push((at, size, k.clone()));
+            }
+            if n > 0 { runs.push((n + 1, st.clone())); }
+        }
+        let mut done = None;
+        for (n, st) in runs.iter().rev().take(24) {
+            let mut st = st.clone();
+            st.sort_by_key(|p| p.0);
+            let (lo, hi) = (st[0].0, st.iter().map(|p| p.0 + p.1).max().unwrap());
+            done = smallest(r, to, lo, hi, &|t, base| r.fits_value(t, &st.iter().map(|p| (p.0 - base, p.1, p.2.clone())).collect::<Vec<_>>(), loose)).map(|(t, base)| (*n, t, base, st));
+            if done.is_some() { break; }
+        }
+        let Some((n, t, base, st)) = done.filter(|_| s.here()) else { continue };
+        let size = r.s.words(t);
+        let st: Vec<(u32, u32, X)> = st.into_iter().map(|p| (p.0 - base, p.1, p.2)).collect();
+        let A::S(pc, _) = &v[from + n - 1] else { unreachable!() };
+        let k = match &st[..] { [(0, n, k)] if *n == size * 16 => k.clone(), _ => x(E::Row { t, st, n: size }) };
+        v[from] = A::S(*pc, S::Set(x(mem(p, base / 16, size)), k));
+        v.drain(from + 1..from + n);
+        if let Some((t, _)) = &copy {
+            let mut used = false;
+            super::tree::each(&v[from + 1..], &mut |e| used |= e.any(&mut |e| *e == **t));
+            if !used { v.remove(from - 1); }
+        }
+    }
+}
+/// The part of a `t`, or all of it, that has the bits `lo` to `hi` and that
+/// `fits`: its type and first bit.
+fn smallest(r: &super::render::Ren, t: u32, lo: u32, hi: u32, fits: &dyn Fn(u32, u32) -> bool) -> Option<(u32, u32)> {
+    let (mut t, mut base) = (t, 0);
+    for _ in 0..6 {
+        if base % 16 == 0 && fits(t, base) { return Some((t, base)); }
+        let u = r.s.under(t);
+        if u != 0 && r.s.st.cons_tag(u) == crate::mesac::symtab::tc::ARRAY {
+            let c = r.s.st.arr_component_type(u);
+            let bits = r.s.st.bits_per_element(c, r.s.st.arr_packed(u));
+            let k = (lo - base) / bits.max(1) * bits;
+            if bits == 0 || hi > base + k + bits { return None; }
+            base += k;
+            t = c;
+            continue;
+        }
+        if r.s.tag(t) != crate::mesac::symtab::tc::RECORD { return None; }
+        let f = r.s.fields(t).into_iter().find(|f| base + f.bit <= lo && hi <= base + f.bit + f.bits)?;
+        base += f.bit;
+        t = f.ty;
+    }
+    None
+}
+
 fn built(v: &mut Vec<A>, r: &super::render::Ren, loose: bool, s: &mut Sites) {
-    let array = |t: u32| { let u = r.s.under(t); (u != 0 && r.s.st.cons_tag(u) == crate::mesac::symtab::tc::ARRAY).then(|| (r.s.st.arr_component_type(u), r.s.st.bits_per_element(r.s.st.arr_component_type(u), r.s.st.arr_packed(u)))) };
     let mut i = 0;
     while i < v.len() {
         each_list(&mut v[i], &mut |v| built(v, r, loose, s));
@@ -403,31 +533,8 @@ fn built(v: &mut Vec<A>, r: &super::render::Ren, loose: bool, s: &mut Sites) {
             if let Some((k, from, to, m)) = copies(r, a) {
                 // an element repeated
                 if k != id || from < first { break; }
-                let (lo, hi) = ((from - first) * 16, (to - first) * 16);
-                let mut e: Vec<(u32, u32, X)> = vec![];
-                let mut rest = vec![];
-                for p in &st {
-                    if p.0 >= lo && p.0 + p.1 <= hi { e.push((p.0 - lo, p.1, p.2.clone())); continue; }
-                    if p.0 + p.1 <= lo || p.0 >= hi { rest.push(p.clone()); continue; }
-                    if p.0 % 16 != 0 || p.1 % 16 != 0 { rest.clear(); break; }
-                    // one store has some of it
-                    let (a, b) = (p.0.max(lo), (p.0 + p.1).min(hi));
-                    for (a, b) in [(p.0, a), (a, b), (b, p.0 + p.1)] {
-                        if a >= b { continue; }
-                        let k = x(sub_e(p.2.clone(), (a - p.0) / 16, (b - a) / 16));
-                        if a >= lo && b <= hi { e.push((a - lo, b - a, k)); } else { rest.push((a, b - a, k)); }
-                    }
-                }
-                e.sort_by_key(|p| p.0);
-                let (step, times) = (to - from, m / (to - from) + 1);
-                let fill = match &e[..] {
-                    [] => break,
-                    [(0, n, k)] if *n == 16 && step == 1 => E::All(k.clone(), times),
-                    [(0, n, k)] if *n == step * 16 => E::Fill(k.clone(), times),
-                    _ => E::Fill(x(E::Row { t: 0, st: e, n: step }), times),
-                };
-                rest.push((lo, step * times * 16, x(fill)));
-                st = rest;
+                let Some(k) = repeated(&st, from - first, to - first, m) else { break };
+                st = k;
             } else {
                 let Some((k, wd, pos, size, x)) = part(r, a) else { break };
                 if k != id || wd < first || named(x) { break; }
@@ -438,26 +545,11 @@ fn built(v: &mut Vec<A>, r: &super::render::Ren, loose: bool, s: &mut Sites) {
             if n > 0 { runs.push((n + 1, st.clone())); }
         }
         let mut done = None;
-        'len: for (n, st) in runs.iter().rev().take(24) {
+        for (n, st) in runs.iter().rev().take(24) {
             let (lo, hi) = (st.iter().map(|p| p.0).min().unwrap(), st.iter().map(|p| p.0 + p.1).max().unwrap());
             // of all of it, or of the smallest part that has them
-            let (mut t, mut base) = (r.s.st.id_type(id), 0);
-            for _ in 0..6 {
-                let mut q: Vec<(u32, u32, X)> = st.iter().map(|p| (p.0 - base, p.1, p.2.clone())).collect();
-                q.sort_by_key(|p| p.0);
-                if base % 16 == 0 && r.fits_value(t, &q, loose) { done = Some((*n, t, base / 16, q)); break 'len; }
-                if let Some((c, bits)) = array(t) {
-                    let k = (lo - base) / bits.max(1) * bits;
-                    if bits == 0 || hi > base + k + bits { break; }
-                    base += k;
-                    t = c;
-                    continue;
-                }
-                if r.s.tag(t) != crate::mesac::symtab::tc::RECORD { break; }
-                let Some(f) = r.s.fields(t).into_iter().find(|f| base + f.bit <= lo && hi <= base + f.bit + f.bits) else { break };
-                base += f.bit;
-                t = f.ty;
-            }
+            let of = |base: u32| { let mut q: Vec<(u32, u32, X)> = st.iter().map(|p| (p.0 - base, p.1, p.2.clone())).collect(); q.sort_by_key(|p| p.0); q };
+            if let Some((t, base)) = smallest(r, r.s.st.id_type(id), lo, hi, &|t, base| r.fits_value(t, &of(base), loose)) { done = Some((*n, t, base / 16, of(base))); break; }
         }
         if let Some((n, t, off, q)) = done { if s.here() {
             let size = r.s.words(t);
@@ -485,19 +577,28 @@ fn filled(v: &mut Vec<A>, r: &super::render::Ren, s: &mut Sites) {
         let new = match &v[i] {
             A::S(pc, S::Set(p, e)) => match &**e {
                 E::Call(c) if c.to == Callee::Sys(super::place::SYS_NEW) && c.args.len() == 2 => {
-                    let mut sets = vec![];
+                    // what the first statements after it store, each one more
+                    let mut runs: Vec<Vec<(u32, u32, X)>> = vec![];
+                    let mut st: Vec<(u32, u32, X)> = vec![];
                     for a in &v[i + 1..] {
-                        let A::S(_, S::Set(d, k)) = a else { break };
-                        let (m, bits) = match &**d { E::Bits { e, pos, size } => (e, Some((*pos, *size))), _ => (d, None) };
-                        let E::Mem { p: q, off, n } = &**m else { break };
-                        if q != p || k.any(&mut |e| *e == **p) { break; }
-                        let m = x(E::Mem { p: x(E::MsgPtr), off: *off, n: *n });
-                        sets.push(x(E::Set(match bits { Some((pos, size)) => x(E::Bits { e: m, pos, size }), None => m }, k.clone())));
+                        if let Some((from, to, m)) = again(a, p) { let Some(k) = repeated(&st, from, to, m) else { break }; st = k; }
+                        else {
+                            let Some((q, at, size, k)) = through(a) else { break };
+                            if q != *p || k.any(&mut |e| *e == **p) { break; }
+                            st.push((at, size, k.clone()));
+                        }
+                        runs.push(st.clone());
                     }
+                    let sets = |st: &[(u32, u32, X)]| -> Vec<X> {
+                        st.iter().map(|(at, size, k)| {
+                            let m = |n| x(E::Mem { p: x(E::MsgPtr), off: at / 16, n });
+                            x(E::Set(if size % 16 == 0 && at % 16 == 0 { m(size / 16) } else { x(E::Bits { e: m(1), pos: at % 16, size: *size }) }, k.clone()))
+                        }).collect()
+                    };
                     let t = r.s.referent(r.cx.ty(p)).map_or(0, |r| r.0);
-                    (t != 0).then(|| (1..=sets.len()).rev().take(24).find(|&n| r.fits_new(t, &sets[..n]))).flatten().map(|n| {
+                    (t != 0).then(|| (1..=runs.len()).rev().take(24).find(|&n| r.fits_new(t, &sets(&runs[n - 1])))).flatten().map(|n| {
                         let mut c = (**c).clone();
-                        c.args.extend(sets[..n].iter().cloned());
+                        c.args.extend(sets(&runs[n - 1]));
                         (n, A::S(*pc, S::Set(p.clone(), x(E::Call(c.into())))))
                     })
                 }
@@ -522,6 +623,20 @@ fn stored(v: &mut Vec<A>, results: &std::collections::BTreeSet<u32>, s: &mut Sit
         if !matches!(&**d, E::Loc { lvl: 0, v, .. } if results.contains(v)) || results.len() != 1 { continue; }
         let new = A::S(pc, S::Set(d.clone(), e.clone()));
         if s.here() { v[i] = A::Ret(pc, vec![]); v.insert(i, new); }
+    }
+}
+
+/// `RETURN[0]` as RETURN, where that is the result's first value.
+fn unsaid(v: &mut [A], results: &std::collections::BTreeSet<u32>, r: &super::render::Ren, s: &mut Sites) {
+    for a in v.iter_mut() {
+        each_list(a, &mut |v| unsaid(v, results, r, s));
+        let A::Ret(_, given) = a else { continue };
+        if given.is_empty() || given.len() != results.len() { continue; }
+        let own = given.iter().zip(results).all(|(e, &f)| {
+            let d = r.s.default_known(f);
+            !d.is_empty() && matches!(&**e, E::K(_) | E::KK(_)) && r.is_default(e, &r.expr(e, r.s.st.id_type(f)), f, &d)
+        });
+        if own && s.here() { given.clear(); }
     }
 }
 
@@ -595,6 +710,8 @@ fn tails(v: &mut Vec<A>, rest: bool, s: &mut Sites) {
         if matches!(v[i], A::If(..) | A::Select(..)) && if rest { more > 1 && size(&v[i + 1..]) < 12 } else { matches!(v.get(i + 1), Some(A::S(..) | A::Ret(..))) } && s.here() {
             let next: Vec<A> = v.drain(i + 1..if rest { v.len() } else { i + 2 }).collect();
             each_list(&mut v[i], &mut |b| if super::tree::falls(b) { b.extend(next.iter().cloned()); });
+            // (with no IF NOT where both have something)
+            if let A::If(c, a, b) = &mut v[i] { if matches!(&**c, E::Not(_) | E::Bin { op: Op::Ne, .. }) { *c = not(c); std::mem::swap(a, b); } }
         }
         each_list(&mut v[i], &mut |v| tails(v, rest, s));
     }
@@ -632,6 +749,15 @@ fn shared(v: &mut Vec<A>, s: &mut Sites) {
     while i > 0 {
         i -= 1;
         each_list(&mut v[i], &mut |v| shared(v, s));
+        // `IF p THEN RETURN[a]; IF q THEN RETURN[a]` as `IF p OR q THEN RETURN[a]`
+        if let (A::If(c, a, n), Some(A::If(d, b, m))) = (&v[i], v.get(i + 1)) {
+            let alike = |a: &A, b: &A| match (a, b) { (A::S(_, p), A::S(_, q)) => p == q, (A::Ret(_, p), A::Ret(_, q)) => p == q, (a, b) => a == b };
+            if n.is_empty() && m.is_empty() && !super::tree::falls(a) && a.len() == b.len() && a.iter().zip(b).all(|(a, b)| alike(a, b)) && s.here() {
+                v[i] = A::If(x(E::OrIf(c.clone(), d.clone())), a.clone(), vec![]);
+                v.remove(i + 1);
+                continue;
+            }
+        }
         if !matches!(v[i], A::If(..) | A::Select(..)) { continue; }
         // (wherever its code is)
         let same = |a: &A, b: &A| match (a, b) { (A::S(_, p), A::S(_, q)) => p == q, _ => false };
@@ -643,6 +769,21 @@ fn shared(v: &mut Vec<A>, s: &mut Sites) {
         each_list(&mut v[i], &mut |b| if super::tree::falls(b) { b.pop(); });
         v.insert(i + 1, a);
     }
+}
+
+/// The RETURN of an arm after the SELECT or IF, where the other arms have
+/// their own: its code is behind theirs.
+fn after(v: &mut Vec<A>, s: &mut Sites) {
+    for a in v.iter_mut() { each_list(a, &mut |v| after(v, s)); }
+    if super::tree::falls(v) { return; }
+    let Some(a @ (A::If(..) | A::Select(..))) = v.last_mut() else { return };
+    let mut ends = vec![];
+    each_list(a, &mut |b| ends.push(b.len() > 1 && matches!(b.last(), Some(A::Ret(..)))));
+    let Some(k) = (0..ends.len()).rev().skip(1).find(|&k| ends[k]) else { return };
+    if !s.here() { return; }
+    let (mut n, mut last) = (0, None);
+    each_list(a, &mut |b| { if n == k { last = b.pop(); } n += 1; });
+    v.extend(last);
 }
 
 /// `a + 1000B` as `1000B + a`.
@@ -733,6 +874,7 @@ fn length(v: &mut Vec<A>, s: &mut Sites) {
 /// `t ← h[]; f[g[], t]` as `f[g[], h[]]`, where `t` has no name; `n` is how often
 /// each is mentioned.
 fn temps(v: &mut Vec<A>, n: &BTreeMap<u32, u32>, s: &mut Sites) {
+    fn uses(a: &A, id: u32) -> u32 { let mut n = 0; super::tree::each(std::slice::from_ref(a), &mut |e| e.count(&mut |e| if matches!(e, E::Tmp { id: i, .. } if *i == id) { n += 1; })); n }
     fn put(e: &X, id: u32, y: &X) -> X { if matches!(&**e, E::Tmp { id: i, .. } if *i == id) { return y.clone(); } x(e.map(&mut |k| put(k, id, y))) }
     let mut i = v.len();
     while i > 0 {
@@ -741,9 +883,25 @@ fn temps(v: &mut Vec<A>, n: &BTreeMap<u32, u32>, s: &mut Sites) {
         if i + 1 == v.len() { continue; }
         let A::S(_, S::Set(t, y)) = &v[i] else { continue };
         let E::Tmp { id, n: words } = &**t else { continue };
-        if n.get(id) != Some(&2) || y.words() != *words { continue; }
+        if y.words() != *words { continue; }
         let (id, y) = (*id, y.clone());
-        let new = match &v[i + 1] {
+        let mut next = v[i + 1].clone();
+        if n.get(&id) != Some(&2) {
+            // the value that a SELECT is about
+            let all = uses(&next, id);
+            fn cased(e: &X, id: u32) -> X {
+                if let (E::Cond { .. }, true) = (&**e, e.uses_tmp(id) > 1) { if let Some(k) = super::tree::case(e) { return x(k); } }
+                x(e.map(&mut |k| cased(k, id)))
+            }
+            next = match &next {
+                A::S(pc, s) => A::S(*pc, s.map(&mut |e| cased(e, id))),
+                A::Ret(pc, r) => A::Ret(*pc, r.iter().map(|e| cased(e, id)).collect()),
+                A::If(c, a, b) => A::If(cased(c, id), a.clone(), b.clone()),
+                _ => continue,
+            };
+            if n.get(&id).copied() != Some(all + 1) || uses(&next, id) != 1 { continue; }
+        }
+        let new = match &next {
             A::S(pc, S::Set(d, e)) => A::S(*pc, S::Set(put(d, id, &y), put(e, id, &y))),
             A::S(pc, s) => A::S(*pc, s.map(&mut |e| put(e, id, &y))),
             A::Ret(pc, r) => A::Ret(*pc, r.iter().map(|e| put(e, id, &y)).collect()),
@@ -962,10 +1120,10 @@ fn no_seq(v: &mut Vec<A>, s: &mut Sites) {
                 let pc = super::tree::span(&v[i]).1;
                 body.push(A::S(pc, S::Set(d.clone(), b.clone())));
                 let head = match cond { Some(c) => super::tree::until(c.clone()), None => Head::Ever };
-                let first = A::S(super::tree::span(&v[i]).0, S::Set(d.clone(), a.clone()));
+                // (`FOR v ← v, b` has nothing to begin with)
+                let first = (a != d).then(|| A::S(super::tree::span(&v[i]).0, S::Set(d.clone(), a.clone())));
                 v[i] = A::Loop(*id, head, body);
-                v.insert(i, first);
-                i += 1;
+                if let Some(f) = first { v.insert(i, f); i += 1; }
             }
         }
         i += 1;
@@ -988,7 +1146,7 @@ fn inside(v: &mut Vec<A>, s: &mut Sites) {
         each_list(&mut v[i], &mut |v| inside(v, s));
         if i + 1 < v.len() {
             if let A::S(_, S::Set(d, e)) = &v[i] {
-                if matches!(&**d, E::Loc { v: 1.., .. } | E::Glo { .. }) && !matches!(&**e, E::Row { .. } | E::Cond { .. } | E::Case { .. }) {
+                if (matches!(&**d, E::Loc { v: 1.., .. } | E::Glo { .. }) || matches!(&**d, E::Mem { .. } | E::Bits { .. } | E::Byte { .. } | E::Elem { .. }) && !d.acts()) && !matches!(&**e, E::Row { .. } | E::Cond { .. } | E::Case { .. }) {
                     let new = match &v[i + 1] {
                         A::If(c, a, b) => super::opt::set_first(c, d, e).map(|c| A::If(c, a.clone(), b.clone())),
                         A::Select(c, arms, o) => super::opt::set_first(c, d, e).map(|c| A::Select(c, arms.clone(), o.clone())),
@@ -1031,15 +1189,109 @@ fn leaves(v: &mut Vec<A>, s: &mut Sites) {
     }
 }
 
+/// `UNTIL c DO ...; IF d THEN RETURN[a]; ENDLOOP; RETURN[b]` as `DO IF c THEN
+/// RETURN[b]; ...; IF d THEN EXIT; ENDLOOP; RETURN[a]`, or with no EXIT at all.
+/// `end` says that the procedure ends after these.
+fn outs(v: &mut Vec<A>, end: bool, s: &mut Sites) {
+    // the statements that end with a RETURN, for the `n`th an EXIT
+    fn take(v: &mut Vec<A>, id: usize, n: &mut usize) -> Option<Vec<A>> {
+        for a in v.iter_mut() {
+            if matches!(a, A::Loop(..) | A::Catch(..)) { continue; }
+            let mut r = None;
+            each_list(a, &mut |b| if r.is_none() {
+                if matches!(b.last(), Some(A::Ret(..))) && !b.iter().any(|a| super::tree::has(a, &|a| *a == A::Exit(id))) {
+                    if *n == 0 { r = Some(std::mem::replace(b, vec![A::Exit(id)])); return; }
+                    *n -= 1;
+                }
+                r = take(b, id, n);
+            });
+            if r.is_some() { return r; }
+        }
+        None
+    }
+    fn put(v: &mut Vec<A>, w: &A, to: &[A]) {
+        let mut i = 0;
+        while i < v.len() {
+            if v[i] == *w { v.splice(i..i + 1, to.iter().cloned()); i += to.len(); continue; }
+            each_list(&mut v[i], &mut |v| put(v, w, to));
+            i += 1;
+        }
+    }
+    for i in 0..v.len() {
+        let last = i + 1 == v.len();
+        each_list(&mut v[i], &mut |b| outs(b, end && last, s));
+        let A::Loop(id, head, body) = &v[i] else { continue };
+        let id = *id;
+        let mut rest = v[i + 1..].to_vec();
+        if super::tree::falls(&rest) { if !end { continue; } rest.push(A::Ret(0, vec![])); }
+        if size(&rest) > 8 { continue; }
+        let (c, head) = match head {
+            Head::Ever => (None, Head::Ever),
+            Head::Until(c) => (Some(c.clone()), Head::Ever),
+            Head::While(c) => (Some(not(c)), Head::Ever),
+            Head::Seq { v, a, b, cond } => (cond.clone(), Head::Seq { v: v.clone(), a: a.clone(), b: b.clone(), cond: None }),
+            _ => continue,
+        };
+        let exit = A::Exit(id);
+        let mut new = body.clone();
+        if c.is_some() as usize + super::tree::count(&new, &exit) > 2 { continue; }
+        put(&mut new, &exit, &rest);
+        if let Some(c) = c { new.insert(0, A::If(c, rest.clone(), vec![])); }
+        let mut one = None;
+        for n in 0.. {
+            let mut b = new.clone();
+            let mut head = head.clone();
+            let after = if n == 0 { vec![] } else { match take(&mut b, id, &mut (n - 1)) { Some(r) => r, None => break } };
+            // (that is as it was)
+            if n > 0 && after.iter().zip(&rest).all(|(a, b)| match (a, b) { (A::Ret(_, p), A::Ret(_, q)) => p == q, (A::S(_, p), A::S(_, q)) => p == q, _ => false }) && after.len() == rest.len() { continue; }
+            if !s.here() || one.is_some() { continue; }
+            if let (Some(A::If(c, a, o)), true) = (b.first(), super::tree::count(&b, &exit) == 1) { if a[..] == [exit.clone()] && o.is_empty() {
+                match &mut head { Head::Ever => head = super::tree::until(c.clone()), Head::Seq { cond, .. } => *cond = Some(c.clone()), _ => {} }
+                b.remove(0);
+            } }
+            one = Some((A::Loop(id, head, b), after));
+        }
+        if let Some((a, after)) = one {
+            v.truncate(i);
+            v.push(a);
+            v.extend(after);
+            if end && matches!(v.last(), Some(A::Ret(_, r)) if r.is_empty()) { v.pop(); }
+            return;
+        }
+    }
+}
+
+/// `IF c AND d THEN {a}; RETURN` as `IF NOT c THEN RETURN; IF d THEN {a}; RETURN`.
+fn parts(v: &mut Vec<A>, end: bool, s: &mut Sites) {
+    let mut i = 0;
+    while i < v.len() {
+        let last = i + 1 == v.len();
+        each_list(&mut v[i], &mut |b| parts(b, end && last, s));
+        let away = match &v[i + 1..] { [a @ A::Ret(..)] => Some(a.clone()), [] if end => Some(A::Ret(0, vec![])), _ => None };
+        if let (A::If(c, p, q), Some(r)) = (&v[i], away) {
+            let two = match &**c { E::AndIf(c, d) => Some((not(c), d.clone())), E::Not(k) => match &**k { E::OrIf(c, d) => Some((c.clone(), not(d))), _ => None }, _ => None };
+            if let (Some((c, d)), true) = (two, q.is_empty()) { if s.here() {
+                let p = p.clone();
+                v.splice(i..i + 1, [A::If(c, vec![r], vec![]), A::If(d, p, vec![])]);
+                i += 1;
+            } }
+        }
+        i += 1;
+    }
+}
+
 /// `v ← a; f[b, v]` as `f[b, (v ← a)]`.
 fn held(v: &mut Vec<A>, s: &mut Sites) {
     // the only mention of v, if it is always evaluated
-    fn put(e: &X, d: &X, y: &X, hit: &mut bool) -> X {
-        if e == d { *hit = true; return x(E::Set(d.clone(), y.clone())); }
+    fn put(e: &X, d: &X, y: &X, hit: &mut Option<bool>) -> X {
+        if e == d { *hit = Some(true); return x(E::Set(d.clone(), y.clone())); }
         let first = matches!(&**e, E::AndIf(..) | E::OrIf(..) | E::Cond { .. });
         if matches!(&**e, E::Case { .. }) { return e.clone(); }
         let mut n = 0;
-        x(e.map(&mut |k| { n += 1; if *hit || first && n > 1 { k.clone() } else { put(k, d, y, hit) } }))
+        let new = x(e.map(&mut |k| { n += 1; if hit.is_some() || first && n > 1 { k.clone() } else { put(k, d, y, hit) } }));
+        // (a call before it may read what is stored, or change it)
+        if hit.is_none() && !matches!(&**d, E::Loc { lvl: 0, .. }) && matches!(&**e, E::Call(_) | E::Set(..) | E::Inst { .. }) { *hit = Some(false); }
+        new
     }
     let mut i = 0;
     while i < v.len() {
@@ -1047,11 +1299,11 @@ fn held(v: &mut Vec<A>, s: &mut Sites) {
         i += 1;
         if i >= v.len() { break; }
         let A::S(_, S::Set(d, y)) = &v[i - 1] else { continue };
-        let E::Loc { v: id @ 1.., .. } = &**d else { continue };
+        let id = match &**d { E::Loc { v: id @ 1.., .. } => *id, E::Glo { .. } | E::Mem { .. } if !d.acts() => 0, _ => continue };
         if y.acts() || matches!(&**y, E::Row { .. } | E::Cond { .. } | E::Case { .. } | E::Cat(_) | E::All(..) | E::Fill(..)) { continue; }
-        let mine = |e: &X| { let mut n = 0; e.count(&mut |e| if matches!(e, E::Loc { v, .. } | E::LA { v, .. } if v == id) { n += 1; }); n };
-        let mut hit = false;
-        let f = &mut |e: &X| if hit { e.clone() } else { put(e, d, y, &mut hit) };
+        let mine = |e: &X| { let mut n = 0; e.count(&mut |e| if if id == 0 { *e == **d } else { matches!(e, E::Loc { v, .. } | E::LA { v, .. } if *v == id) } { n += 1; }); n };
+        let mut hit = None;
+        let f = &mut |e: &X| if hit.is_some() { e.clone() } else { put(e, d, y, &mut hit) };
         // (what is stored through a pointer comes before the pointer)
         let (new, n) = match &v[i] {
             A::S(pc, S::Set(q, e)) if q != d => {
@@ -1065,7 +1317,7 @@ fn held(v: &mut Vec<A>, s: &mut Sites) {
             A::Select(c, arms, o) => (A::Select(f(c), arms.clone(), o.clone()), mine(c)),
             _ => continue,
         };
-        if !hit || n != 1 || !s.here() { continue; }
+        if hit != Some(true) || n != 1 || !s.here() { continue; }
         v[i] = new;
         i -= 1;
         v.remove(i);
@@ -1074,6 +1326,18 @@ fn held(v: &mut Vec<A>, s: &mut Sites) {
 
 /// `IF c THEN a ELSE b` as `IF NOT c THEN b ELSE a`.
 fn other_arm(v: &mut Vec<A>, s: &mut Sites) {
+    // `IF c THEN {a; RETURN}; b` with b first, where b doesn't go on either
+    for i in 0..v.len() {
+        let on = super::tree::falls(v);
+        let more = v.len() - i - 1;
+        let A::If(c, p, q) = &mut v[i] else { continue };
+        if on || more == 0 || !q.is_empty() || p.is_empty() || super::tree::falls(p) || !s.here() { continue; }
+        *c = not(c);
+        let a = std::mem::take(p);
+        let rest = v.splice(i + 1.., a).collect();
+        if let A::If(_, p, _) = &mut v[i] { *p = rest; }
+        break;
+    }
     for a in v.iter_mut() {
         if let A::If(c, p, q) = a { if !q.is_empty() && s.here() { *c = not(c); std::mem::swap(p, q); } }
         each_list(a, &mut |v| other_arm(v, s));
@@ -1279,6 +1543,23 @@ pub fn module(u: &Unit, original: &[u8], compile: &dyn Fn(Vec<u8>) -> Result<Vec
         }
     };
     search(&ALL, None, &mut ways, &mut now, &mut best);
+    // (one change can be what another needs)
+    let mut was: BTreeMap<u32, usize> = BTreeMap::new();
+    let (first_now, first_ways) = (now.clone(), ways.clone());
+    for _ in 0..3 {
+        let some: BTreeSet<u32> = now.iter().filter(|(e, n)| **n > 0 && **n < usize::MAX && ways.contains_key(e) && was.get(e) != Some(n)).map(|n| *n.0).collect();
+        if some.is_empty() { break; }
+        was = now.clone();
+        search(&ALL, Some(&some), &mut ways, &mut now, &mut best);
+    }
+    // (what helped only a little says more than it is worth)
+    let little: Vec<u32> = now.iter().filter(|(e, n)| **n > 0 && first_now.get(e).is_some_and(|w| **n < *w && **n * 2 > *w)).map(|n| *n.0).collect();
+    if !little.is_empty() {
+        let mut trial = ways.clone();
+        for e in &little { match first_ways.get(e) { Some(w) => { trial.insert(*e, w.clone()); } None => { trial.remove(e); } } }
+        let o = with(&trial);
+        if let Some(n) = look(&o) { (now, best, ways) = (n, o, trial); }
+    }
     // from the start again, with copies of what several paths share first
     let mut before: HashMap<u32, Way> = HashMap::new();
     let again: BTreeSet<u32> = now.iter().filter(|n| *n.1 > 0 && *n.1 < usize::MAX).map(|n| *n.0).collect();

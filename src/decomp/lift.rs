@@ -1224,7 +1224,12 @@ impl<'c, 'a> Lifter<'c, 'a> {
                 let v = a as i8 as i16;
                 self.push(if v < 0 { x(E::Bin { op: Op::Sub, num: Num::Any, w: 1, a: l, b: x(E::K((-v) as u16)) }) } else { bin(Op::Add, Num::Any, 1, l, x(E::K(v as u16))) });
             }
-            "ADD" => self.bin(Op::Add, Num::Any, 1)?,
+            // (the compiler adds two constants itself, unless one is a pointer)
+            "ADD" => {
+                let b = self.pop(1)?;
+                let a = self.pop(1)?;
+                self.push(if matches!((&*a, &*b), (E::K(_), E::K(_))) { x(E::Bin { op: Op::Add, num: Num::Any, w: 1, a, b }) } else { bin(Op::Add, Num::Any, 1, a, b) });
+            }
             "SUB" => self.bin(Op::Sub, Num::Any, 1)?,
             "DADD" => self.bin(Op::Add, Num::Any, 2)?,
             "DSUB" => self.bin(Op::Sub, Num::Any, 2)?,

@@ -32,6 +32,7 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
         if first { again |= copies(p); }
         first = false;
         again |= packed(cx, p);
+        again |= pieces(cx, p);
         again |= steps(p);
         again |= inline(p);
         again |= copies(p);
@@ -150,6 +151,44 @@ fn resumes(cx: &Cx, p: &mut Proc) {
         b.s.pop();
         b.t = T::Resume(vec![x(E::Call(Rc::new(c)))]);
     }
+}
+
+/// A value of several words on the stack that is stored through a pointer from
+/// its end: `p.a ← f[]`.
+fn pieces(cx: &Cx, p: &mut Proc) -> bool {
+    let mut any = false;
+    // (several results of a call go to their places one by one)
+    let mut several = BTreeSet::new();
+    for (_, s) in p.b.iter().flat_map(|b| &b.s) {
+        let S::Set(d, v) = s else { continue };
+        if let (E::Tmp { id, .. }, E::Call(c)) = (&**d, &**v) { if xfer(cx, c).and_then(|t| cx.sym?.args(t, true)).is_some_and(|f| f.len() > 1) { several.insert(*id); } }
+    }
+    for b in p.b.iter_mut() {
+        let mut i = 0;
+        while i < b.s.len() {
+            // where from the pointer, which value, which word of it, how many
+            let part = |s: &(usize, S)| -> Option<(X, u32, X, u32, u32)> {
+                let S::Set(d, v) = &s.1 else { return None };
+                let (E::Mem { p, off, n }, E::Sub { e, off: at, n: m }) = (&**d, &**v) else { return None };
+                (n == m && matches!(&**e, E::Tmp { id, .. } if !several.contains(id))).then(|| (p.clone(), *off, e.clone(), *at, *n))
+            };
+            let Some((q, off, t, at, n)) = part(&b.s[i]) else { i += 1; continue };
+            i += 1;
+            if at == 0 || at + n != t.words() || off < at || q.uses_tmp(if let E::Tmp { id, .. } = &*t { *id } else { 0 }) > 0 || q.acts() { continue; }
+            let (to, mut left, mut k) = (off - at, at, i);
+            while left > 0 {
+                let Some((q2, off, t2, at, n)) = b.s.get(k).and_then(part) else { break };
+                if q2 != q || t2 != t || off != to + at || at + n != left { break; }
+                left = at;
+                k += 1;
+            }
+            if left > 0 { continue; }
+            let pc = b.s[k - 1].0;
+            b.s.splice(i - 1..k, [(pc, S::Set(x(mem(q, to, t.words())), t))]);
+            any = true;
+        }
+    }
+    any
 }
 
 /// Elements of packed arrays whose pointer and index have come together only
@@ -1520,7 +1559,7 @@ fn sets_tmp(b: &Block) -> Option<(X, X, usize)> {
 /// has its own order: a relation leaves FALSE first, AND and OR leave TRUE
 /// first.  The other orders come of IF c THEN TRUE ELSE FALSE and its like.
 pub fn cond(c: &X, a: X, b: X) -> X {
-    let range = |c: &X| match &**c { E::AndIf(p, q) | E::OrIf(p, q) => matches!((&**p, &**q), (E::Bin { op: Op::Ge | Op::Lt, a, .. }, E::Bin { op: Op::Le | Op::Lt | Op::Gt | Op::Ge, a: b, .. }) if a == b), _ => false };
+    let range = |c: &X| match &**c { E::AndIf(p, q) | E::OrIf(p, q) => matches!((&**p, &**q), (E::Bin { op: Op::Ge | Op::Lt | Op::Gt | Op::Le, a, .. }, E::Bin { op: Op::Le | Op::Lt | Op::Gt | Op::Ge, a: b, .. }) if a == b && (super::tree::kept(q) || matches!(**p, E::Bin { op: Op::Ge | Op::Lt, .. }))), _ => false };
     match (&*a, &*b) {
         (E::K(1), E::K(0)) if matches!(&**c, E::AndIf(..) | E::OrIf(..)) && !range(c) => return c.clone(),
         (E::K(0), E::K(1)) if matches!(&**c, E::Bin { op, .. } if op.is_rel()) || range(c) => return not(c),

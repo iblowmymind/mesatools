@@ -396,7 +396,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             }
             E::Case { on, arms, other, .. } => {
                 let t = if want != 0 { want } else { self.cx.ty(e) };
-                let (head, kt) = match on { Some(x) => self.head(x, arms.iter().flat_map(|a| &a.0)), None => ("TRUE".into(), T_BOOL) };
+                let (head, kt) = match on { Some(x) => self.numbered(x, arms).unwrap_or_else(|| self.head(x, arms.iter().flat_map(|a| &a.0))), None => ("TRUE".into(), T_BOOL) };
                 let mut o = format!("SELECT {head} FROM ");
                 for (ks, a) in arms { o += &format!("{} => {}, ", ks.iter().map(|k| if on.is_none() { self.expr(k, T_BOOL) } else { self.test(on.as_ref(), k, kt) }).collect::<Vec<_>>().join(", "), self.way(a, t)); }
                 o += &format!("ENDCASE => {}", self.way(other, t));
@@ -785,7 +785,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             }
             let r = l.get(i + 1).and_then(|b| if and { self.range(l[i], b) } else {
                 let x = self.range(&not(l[i]), &not(b))?;
-                Some(fit(x.s.replacen(" IN [", " NOT IN [", 1), REL, T_BOOL))
+                Some(fit(x.s.replacen(" IN [", " NOT IN [", 1).replacen(" IN (", " NOT IN (", 1), REL, T_BOOL))
             });
             i += if r.is_some() { 2 } else { 1 };
             let q = p + !parts.is_empty() as u8;
@@ -799,18 +799,20 @@ impl<'c, 'a> Ren<'c, 'a> {
     /// `x IN [a..b]`
     fn range(&self, p: &X, q: &X) -> Option<V> {
         let s = self.s;
-        let (E::Bin { op: Op::Ge, num, w: 1, a, b: lo }, E::Bin { op: o2, num: n2, w: 1, a: a2, b: hi }) = (&**p, &**q) else { return None };
-        let num = &num.plain();
+        let (E::Bin { op: o1 @ (Op::Ge | Op::Gt), num, w: 1, a, b: lo }, E::Bin { op: o2, num: n2, w: 1, a: a2, b: hi }) = (&**p, &**q) else { return None };
+        let (num, open) = (&num.plain(), if *o1 == Op::Gt { '(' } else { '[' });
         if a != a2 || *num != n2.plain() || a.acts() || !matches!(o2, Op::Le | Op::Lt) { return None; }
+        // (it would keep the value for the second test)
+        if !n2.again() && matches!(&**a, E::Loc { .. }) { return None; }
         let mut x = self.val(a, 0);
         if s.tag(x.ty) == tc::RECORD { x = self.as_int(a, false, ANY); }
         let t = x.ty;
         if t == 0 || s.is_unspec(t) || s.is_num(t) {
             let signed = *num == Num::Signed;
             let one = |e: &X| self.as_int(e, signed, ANY).s;
-            return Some(fit(format!("{} IN [{}..{}{}", self.as_int(a, signed, REL + 1).s, one(lo), one(hi), if *o2 == Op::Le { "]" } else { ")" }), REL, T_BOOL));
+            return Some(fit(format!("{} IN {open}{}..{}{}", self.as_int(a, signed, REL + 1).s, one(lo), one(hi), if *o2 == Op::Le { "]" } else { ")" }), REL, T_BOOL));
         }
-        Some(fit(format!("{} IN [{}..{}{}", paren(&x, REL + 1), self.expr(lo, t), self.expr(hi, t), if *o2 == Op::Le { "]" } else { ")" }), REL, T_BOOL))
+        Some(fit(format!("{} IN {open}{}..{}{}", paren(&x, REL + 1), self.expr(lo, t), self.expr(hi, t), if *o2 == Op::Le { "]" } else { ")" }), REL, T_BOOL))
     }
 
     /// Whether a two word number is only good as a LONG CARDINAL.
@@ -863,6 +865,9 @@ impl<'c, 'a> Ren<'c, 'a> {
                 }
                 return fit(format!("{x} {sign} {y}"), REL, T_BOOL);
             }
+        }
+        if let (Op::Lt | Op::Le | Op::Gt | Op::Ge, Some(p), Some(q)) = (op, s.ordered(ta), s.ordered(tb)) {
+            if s.words(ta) == w && s.words(tb) == w && if p && q { num == Num::Signed } else { num == Num::Unsigned } && s.same(ta, tb) { return fit(format!("{} {sign} {}", self.at(a, 0, REL + 1), self.at(b, ta, REL + 1)), REL, T_BOOL); }
         }
         if matches!(op, Op::Eq | Op::Ne) {
             if ta == 0 { ta = tb; }
@@ -1046,6 +1051,17 @@ impl<'c, 'a> Ren<'c, 'a> {
                 _ => {}
             }
         }
+        // a table at a fixed place, `PrincOps.ESCTrapTable[240B]`
+        if let (E::Mem { p, off, n }, None) = (inner, bits) {
+            let at = match &**p {
+                E::K(t) if *off > 0 => Some((*t, *off as u32)),
+                E::Bin { op: Op::Add, w: 1, a, b, .. } => match (&**a, &**b) { (E::K(t), E::K(i)) => Some((*t, *i as u32 + *off as u32)), _ => None },
+                _ => None,
+            };
+            if let Some((t, i)) = at.filter(|a| a.1 % n == 0) {
+                if let Some((c, of)) = self.s.table_at(t, *n) { return v(format!("{}[{}]", self.s.qualified(c), num((i / n) as u16)), PRIM, of); }
+            }
+        }
         if let E::Mem { p, off, n } = inner {
             if matches!(&**p, E::MsgPtr) {
                 let at = off * 16 + bits.map_or(0, |b| b.0);
@@ -1206,7 +1222,9 @@ impl<'c, 'a> Ren<'c, 'a> {
                         Some(e) if s.origin(it) != 0 || s.origin(self.cx.ty(e)) != 0 || self.cx.off(e) => {
                             let y = lin(Op::Add, Num::Any, 1, self.cx.un(e), x(E::K(*k as u16)));
                             let y = self.val(&y, 0);
-                            if y.ty == 0 || s.is_num(it) && s.is_num(y.ty) || s.assignable(s.range_root(it), y.ty) { y.s } else { format!("LOOPHOLE[{}, {}]", y.s, s.type_text(s.range_root(it))) }
+                            // (a record with one number in it is that number)
+                            let one = |t: Ty| s.tag(t) == tc::RECORD && matches!(&s.fields(t)[..], [f] if f.bits == 16 && s.is_num(f.ty));
+                            if y.ty == 0 || s.is_num(it) && (s.is_num(y.ty) || one(y.ty)) || s.assignable(s.range_root(it), y.ty) { y.s } else { format!("LOOPHOLE[{}, {}]", y.s, s.type_text(s.range_root(it))) }
                         }
                         Some(e) if *k == 0 => self.index(e, it),
                         Some(e) => { if s.tag(s.range_root(it)) == tc::ENUMERATED {
@@ -2147,7 +2165,22 @@ impl<'c, 'a> Ren<'c, 'a> {
     fn after(&self, on: &X, k: &X) -> String {
         let k = super::tree::with_value(k, on);
         let r = match &*k { E::AndIf(p, q) => self.range(p, q).map_or(String::new(), |v| v.s), _ => self.val(&k, T_BOOL).s };
-        r.strip_prefix(&self.val(on, 0).s).and_then(|r| r.strip_prefix(' ')).unwrap_or("").to_string()
+        let head = self.val(on, 0).s;
+        let plain = r.strip_prefix(&head).and_then(|r| r.strip_prefix(' '));
+        plain.or_else(|| [T_INT, T_CARD].iter().find_map(|&t| r.strip_prefix(&self.as_number(&head, t)).and_then(|r| r.strip_prefix(' ')))).unwrap_or("").to_string()
+    }
+    fn as_number(&self, x: &str, t: Ty) -> String { format!("LOOPHOLE[{x}, {}]", self.s.type_text(t)) }
+    /// The kind of number that the value of a SELECT has to be for its tests.
+    fn numbered<T>(&self, on: &X, arms: &[(Vec<X>, T)]) -> Option<(String, Ty)> {
+        let head = self.val(on, 0).s;
+        let mut to = None;
+        for k in arms.iter().flat_map(|a| &a.0) {
+            let k = match &**k { E::Bin { op, .. } if op.is_rel() && *op != Op::Eq => super::tree::with_value(k, on), E::AndIf(..) => super::tree::with_value(k, on), _ => continue };
+            let r = match &*k { E::AndIf(p, q) => self.range(p, q)?.s, _ => self.val(&k, T_BOOL).s };
+            let t = [T_INT, T_CARD].into_iter().find(|&t| r.starts_with(&self.as_number(&head, t)))?;
+            if *to.get_or_insert(t) != t { return None; }
+        }
+        to.map(|t| (self.as_number(&head, t), t))
     }
     /// The value of a SELECT and its type, which the tests say for a constant.
     fn head<'e>(&self, on: &X, ks: impl Iterator<Item = &'e X>) -> (String, Ty) {
@@ -2159,7 +2192,8 @@ impl<'c, 'a> Ren<'c, 'a> {
     /// How many of the arms can stand in a SELECT on `on`.
     fn arms_fit<T>(&self, on: &X, arms: &[(Vec<X>, T)]) -> usize {
         let record = self.s.tag(self.cx.ty(on)) == tc::RECORD;
-        let fits = |k: &X| match &**k { E::Cat(_) => !record, E::Bin { op: Op::Eq, .. } => true, E::Bin { op, .. } if !op.is_rel() => true, E::Bin { .. } | E::AndIf(..) => !self.after(on, k).is_empty(), _ => true };
+        let cast = self.numbered(on, arms);
+        let fits = |k: &X| match &**k { E::Cat(_) => !record, E::Bin { op: Op::Eq, .. } => true, E::Bin { op, .. } if !op.is_rel() => true, E::Bin { .. } | E::AndIf(..) => !self.after(on, k).is_empty() && cast.is_some() == self.numbered(on, &[(vec![k.clone()], ())]).is_some(), _ => true };
         arms.iter().take_while(|a| a.0.iter().all(fits)).count()
     }
 
@@ -2340,7 +2374,8 @@ impl<'c, 'a> Ren<'c, 'a> {
                     return if k == 0 { self.block(&rest, ind, last) } else { self.stmt(&A::Select(on.clone(), arms[..k].to_vec(), rest), ind, last) };
                 }
                 if let Some(v) = self.with(on, arms, other, ind, last) { return v; }
-                let x = self.val(on, 0);
+                let mut x = self.val(on, 0);
+                if let Some((c, t)) = self.numbered(on, arms) { (x.s, x.ty) = (c, t); }
                 let mut t = x.ty;
                 if t == 0 { t = arms.iter().flat_map(|a| &a.0).map(|k| self.cx.ty(k)).find(|&t| t != 0).unwrap_or(0); }
                 let mut v = vec![format!("{pad}SELECT {} FROM", x.s)];
@@ -3029,7 +3064,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 format!("IF {} THEN {} ELSE {}", self.expr(c, T_BOOL), arm(a), arm(b))
             }
             E::Case { on, arms, other, .. } => {
-                let (head, kt) = match on { Some(x) => self.head(x, arms.iter().flat_map(|a| &a.0)), None => ("TRUE".into(), T_BOOL) };
+                let (head, kt) = match on { Some(x) => self.numbered(x, arms).unwrap_or_else(|| self.head(x, arms.iter().flat_map(|a| &a.0))), None => ("TRUE".into(), T_BOOL) };
                 let mut o = format!("SELECT {head} FROM ");
                 for (ks, a) in arms { o += &format!("{} => {}, ", ks.iter().map(|k| if on.is_none() { self.expr(k, T_BOOL) } else { self.test(on.as_ref(), k, kt) }).collect::<Vec<_>>().join(", "), arm(a)); }
                 o + &format!("ENDCASE => {}", arm(other))

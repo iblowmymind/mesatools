@@ -664,7 +664,7 @@ pub fn count(v: &[A], w: &A) -> usize {
 
 /// Replace `w` by `to` where it ends the statements.
 fn tail(v: &mut Vec<A>, w: &A, to: &[A]) {
-    if v.last() == Some(w) { v.pop(); v.extend_from_slice(to); return; }
+    if v.last() == Some(w) { v.pop(); if to.is_empty() { tail(v, w, to); } else { v.extend_from_slice(to); } return; }
     // `IF c THEN {...; GO TO w}; rest`
     if let Some(i) = v.iter().position(|a| matches!(a, A::If(_, a, b) if b.is_empty() && a.last() == Some(w))) {
         if i + 1 < v.len() {
@@ -974,6 +974,8 @@ fn tidy(v: Vec<A>, fresh: &mut Seen) -> Vec<A> {
                 if !b.is_empty() && matches!(&*c, E::Bin { op: Op::Ne, .. }) && tests(&not(&c)).is_some() && b.len() == 1 && !matches!(a[0], A::If(..) | A::Select(..)) && false { out.push(A::If(not(&c), b, a)); continue; }
                 if a == b && !c.acts() { out.extend(a); continue; }
                 if let Some(s) = select(&c, &a, &b).or_else(|| select(&not(&c), &b, &a)) { out.push(s); continue; }
+                if let Some(s) = opened(&b).and_then(|b| select(&c, &a, &b)).or_else(|| opened(&a).and_then(|a| select(&not(&c), &b, &a))) { out.push(s); continue; }
+                if let Some(s) = select_in(&c, &a, &b).or_else(|| select_in(&not(&c), &b, &a)) { out.extend(s); continue; }
                 // several tests of one value on the stack
                 if let Some((v, ks)) = picks(&c) {
                     if falls(&a) || b.is_empty() || short(&b) { out.push(A::Select(v, vec![(ks, a)], b)); } else { out.push(A::Select(v, vec![(ks, a)], vec![])); out.extend(b); }
@@ -1197,7 +1199,11 @@ fn tidy(v: Vec<A>, fresh: &mut Seen) -> Vec<A> {
         let A::If(c, a, b) = &out[i] else { continue };
         if !b.is_empty() || falls(a) { continue; }
         let kept = matches!(&out[i + 1], A::If(c, ..) if kept(c));
-        if !kept { continue; }
+        if !kept {
+            if let Some(s) = opened(&out[i + 1..]).and_then(|b| select(c, a, &b)) { out.truncate(i); out.push(s); }
+            continue;
+        }
+        if let Some(s) = select_in(c, a, &out[i + 1..]) { out.truncate(i); out.extend(s); continue; }
         if let Some(s) = select(c, a, &out[i + 1..]) { out.truncate(i); out.push(s); } else if let Some(s) = select(c, a, &out[i + 1..i + 2]) { out.splice(i..i + 2, [s]); }
     }
     out
@@ -1207,7 +1213,7 @@ fn tidy(v: Vec<A>, fresh: &mut Seen) -> Vec<A> {
 pub fn outside(c: &X) -> bool {
     let E::OrIf(p, q) = &**c else { return false };
     let p = if let E::OrIf(_, p) = &**p { p } else { p };
-    matches!((&**p, &**q), (E::Bin { op: Op::Lt, w: 1, a, .. }, E::Bin { op: Op::Gt | Op::Ge, num, w: 1, a: b, .. }) if a == b && num.again())
+    matches!((&**p, &**q), (E::Bin { op: Op::Lt | Op::Le, w: 1, a, .. }, E::Bin { op: Op::Gt | Op::Ge, num, w: 1, a: b, .. }) if a == b && num.again())
 }
 /// `x = 1 OR x = 2` that tests one value on the stack.
 pub fn picks(c: &X) -> Option<(X, Vec<X>)> {
@@ -1231,9 +1237,10 @@ pub fn case(e: &E) -> Option<E> {
     let given = if matches!(e, E::Case { .. }) { arms.len() } else { 0 };
     loop {
         let mut l = List { on: Some(on.clone()), arms: arms.clone() };
-        let E::Cond { c, a, b, .. } = &*rest else { break };
-        if !kept(c) { break; }
-        let Some(r) = l.add(c, a, b, n) else { break };
+        // (also `f[IF x = 2 THEN a ELSE b]`)
+        let Some((c, a, b)) = super::ways::either(&rest, true) else { break };
+        if !kept(&c) || !matches!(&*rest, E::Cond { .. }) && (is_error(&a) || is_error(&b)) { break; }
+        let Some(r) = l.add(&c, &a, &b, n) else { break };
         (arms, rest) = (l.arms, r);
     }
     // (one arm for several values too)
@@ -1410,7 +1417,7 @@ pub fn tests(c: &X) -> Option<(X, Vec<X>)> {
         // a <= x AND x <= b
         E::AndIf(p, q) => {
             let (E::Bin { op: Op::Ge, num, w: 1, a, b: lo }, E::Bin { op: Op::Le, num: m, w: 1, a: a2, b: hi }) = (&**p, &**q) else {
-                let (E::Bin { op: Op::Ge, num, w: 1, a, b: lo }, E::Bin { op: Op::Lt, num: m, w: 1, a: a2, b: hi }) = (&**p, &**q) else { return None };
+                let (E::Bin { op: Op::Ge | Op::Gt, num, w: 1, a, b: lo }, E::Bin { op: Op::Lt | Op::Le, num: m, w: 1, a: a2, b: hi }) = (&**p, &**q) else { return None };
                 return (a == a2 && num.plain() == m.plain() && !a.acts() && !lo.acts() && !hi.acts()).then(|| (a.clone(), vec![bare(c)]));
             };
             if a != a2 || num.plain() != m.plain() || a.acts() || lo.acts() || hi.acts() { return None; }
@@ -1449,6 +1456,46 @@ fn again(c: &X) -> bool {
         E::Bin { op, num, w: 1, .. } if op.is_rel() => num.again(),
         E::AndIf(p, _) | E::OrIf(p, _) => again(p),
         _ => true,
+    }
+}
+
+/// `RETURN[IF c THEN x ELSE y]`, `f[IF c THEN x ELSE y]` as an IF, where `c`
+/// tests a value that is still on the stack.
+fn opened(v: &[A]) -> Option<Vec<A>> {
+    let [a] = v else { return None };
+    let split = |e: &X| super::ways::either(e, true).filter(|k| kept(&k.0));
+    let (c, p, q) = match a {
+        A::S(pc, S::Do(e)) => { let (c, p, q) = split(e)?; (c, A::S(*pc, S::Do(p)), A::S(*pc, S::Do(q))) }
+        A::S(pc, S::Set(d, e)) if !d.acts() => { let (c, p, q) = split(e)?; if is_error(&p) || is_error(&q) { return None; } (c, A::S(*pc, S::Set(d.clone(), p)), A::S(*pc, S::Set(d.clone(), q))) }
+        A::Ret(pc, r) if r.len() == 1 => {
+            let (c, p, q) = split(&r[0])?;
+            let way = |e: X| if is_error(&e) { A::S(*pc, S::Do(e)) } else { A::Ret(*pc, vec![e]) };
+            (c, way(p), way(q))
+        }
+        _ => return None,
+    };
+    Some(vec![A::If(c, vec![p], vec![q])])
+}
+
+/// A test with a condition in its arm: `1 => {...; RETURN}; 2 => IF c THEN
+/// {...; RETURN}; ENDCASE; rest`.
+fn select_in(c: &X, a: &[A], b: &[A]) -> Option<Vec<A>> {
+    let (v, ks) = tests(c)?;
+    let [A::If(c2, a2, b2), rest @ ..] = b else { return None };
+    if falls(a2) || !b2.is_empty() && !rest.is_empty() { return None; }
+    let other = if rest.is_empty() { &b2[..] } else { rest };
+    if other.is_empty() { return None; }
+    let same = |p: &X| tests(p).filter(|t| t.0 == v).map(|t| t.1);
+    match &**c2 {
+        // `x # 2 OR c THEN RETURN; rest`
+        E::OrIf(p, q) if kept(p) => Some(vec![A::Select(v.clone(), vec![(ks, a.to_vec()), (same(&not(p))?, vec![A::If(not(q), other.to_vec(), a2.clone())])], a2.clone())]),
+        // `x = 2 AND c THEN {...; RETURN}; rest`
+        E::AndIf(p, q) if kept(p) && !falls(a) => {
+            let mut w = vec![A::Select(v.clone(), vec![(ks, a.to_vec()), (same(p)?, vec![A::If(q.clone(), a2.clone(), vec![])])], vec![])];
+            w.extend(other.to_vec());
+            Some(w)
+        }
+        _ => None,
     }
 }
 
