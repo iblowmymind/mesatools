@@ -553,7 +553,7 @@ mesatools decompile Config.bcd -m Foo -s Foo.symbols
   tries other ways of writing the same thing (a RETURN or an ELSE, a statement
   after an IF or in its arms, a record as one value or part by part,
   `h.Get[x]` or `Interface.Get[h, x]`, statements that several paths share
-  written once or in each, `a < b` or `a IN [0..b)`, and about 35 more), and
+  written once or in each, `a < b` or `a IN [0..b)`, and about 40 more), and
   keeps one when the code gets closer to the original's. Then it tries
   some of them again to get the module's links and globals into the
   original's order, which depends on how often the source names each. At the end it says
@@ -586,10 +586,10 @@ modules have code and all their interfaces.
 |---|---|---|
 | Modules | 1736 | 392 |
 | Procedures | 32913 | 6904 |
-| Procedures written | 32387 (98%) | 6717 (97%) |
-| Modules with every procedure written | 1422 (82%) | 290 (74%) |
+| Procedures written | 32391 (98%) | 6717 (97%) |
+| Modules with every procedure written | 1423 (82%) | 290 (74%) |
 | Modules whose decompiled source compiles without errors | 1728 (over 99%) | 391 (over 99%) |
-| Tokens the same as in the original source, on average | 83% | 82% |
+| Tokens the same as in the original source, on average | 84% | 83% |
 
 A module that compiles can still have procedures that weren't written. Those
 whose source has errors that no other way of writing them avoids count as not
@@ -598,16 +598,16 @@ procedures that were compiled again, compared with the original code:
 
 | Compiled again | mesa-archive | fx_sources |
 |---|---|---|
-| Procedures | 32036 | 6668 |
-| to the same instructions | 17990 (56%) | 3607 (54%) |
-| to the same instructions with other operands (frame offsets, links, constants' places) | 8606 (27%) | 1698 (25%) |
-| to other instructions that decompile to the same statements | 2921 (9%) | 647 (10%) |
-| to something else | 2519 (8%) | 716 (11%) |
+| Procedures | 32040 | 6668 |
+| to the same instructions | 18517 (58%) | 3708 (56%) |
+| to the same instructions with other operands (frame offsets, links, constants' places) | 8450 (26%) | 1689 (25%) |
+| to other instructions that decompile to the same statements | 2661 (8%) | 602 (9%) |
+| to something else | 2412 (8%) | 669 (10%) |
 
 The last group isn't checked further: some of it is equivalent code, and some
 of it is the decompiler's mistakes. So read a decompiled procedure as a close
-account of the code, not as proven to be the same. 335 modules of mesa-archive
-and 64 of fx_sources compile back to the same code as a whole.
+account of the code, not as proven to be the same. 358 modules of mesa-archive
+and 65 of fx_sources compile back to the same code as a whole.
 
 What still differs mostly comes from what a BCD doesn't say:
 
