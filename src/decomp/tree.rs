@@ -164,7 +164,9 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
         // the phrase of a call to an INLINE procedure is one for all that it says
         let (mut at, mut inline) = (BTreeSet::new(), false);
         each(&v, &mut |e| { e.any(&mut |e| { if let E::Call(c) = e { if (lo..hi).contains(&(c.pc as usize)) { at.insert(c.pc); inline = matches!(c.to, Callee::Inline(_)) && c.catch.is_none(); } } false }); });
-        if at.len() == 1 && inline {
+        // (but not where the loop that it is in is all in the ENABLE)
+        let looped = loops.iter().any(|(&h, set)| lo <= b[h].pc && b[h].back < hi && set.iter().any(|&q| at.first().is_some_and(|&pc| b[q].pc <= pc as usize && pc as usize <= b[q].end)));
+        if at.len() == 1 && inline && !looped {
             let (mut to, mut n) = (v.clone(), 0);
             let ok = by_calls(&mut to, k, (lo, hi), &body, &mut n);
             if ok && n == 1 { v = to; single.push(k); continue; }
@@ -344,7 +346,7 @@ fn by_parts(v: &mut Vec<A>, k: u32, at: (usize, usize), body: &[A], n: &mut usiz
 /// Catch phrase `k` in each call at the pcs of its ENABLE, for one that can't
 /// be put around statements.  False if a call has one already, or is where
 /// none can be.
-fn by_calls(v: &mut Vec<A>, k: u32, at: (usize, usize), body: &[A], n: &mut usize) -> bool {
+pub fn by_calls(v: &mut Vec<A>, k: u32, at: (usize, usize), body: &[A], n: &mut usize) -> bool {
     let mine = |e: &E| matches!(e, E::Call(c) if (at.0..at.1).contains(&(c.pc as usize)));
     let mut out = vec![];
     for a in std::mem::take(v) {
@@ -460,7 +462,7 @@ fn with_set(e: &X, t: &X, d: &X, y: &X) -> Option<X> {
     Some(put(e, &from, &to))
 }
 /// The lists of statements in a statement.
-fn inside_mut(a: &mut A) -> Vec<&mut Vec<A>> {
+pub fn inside_mut(a: &mut A) -> Vec<&mut Vec<A>> {
     match a {
         A::If(_, a, b) | A::Block(_, a, b) => vec![a, b],
         A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => vec![b],

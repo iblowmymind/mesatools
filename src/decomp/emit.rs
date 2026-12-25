@@ -393,7 +393,7 @@ impl<'c, 'a> M<'c, 'a> {
                 _ => false,
             };
             // (what ends where it begins is the statement before it)
-            let within = |a: &A| { let (a, b) = tree::span(a); a <= b && a > lo && b < hi };
+            let within = |a: &A| { let (a, b) = tree::span(a); a <= b && a > lo && b <= hi };
             if tree::enclose(&mut t, &uses, &within, block != 0, &deep, &mut |b| A::Scope(k, b)) { scopes.push(fs); if block != 0 { self.placed.borrow_mut().insert(block, k); } }
         }
         drop(scopes);
@@ -729,6 +729,8 @@ impl<'c, 'a> M<'c, 'a> {
         out.extend(s.group(tmps(&outside(&t)).keys().filter(|id| !self.r.placed_tmp(**id)).map(|&id| (self.r.tmp(id), self.r.tmp_decl(id))).collect()).into_iter().map(|d| format!("{pad}{d};")));
         out.extend(nested);
         let mut enable = within.map(|w| w.0);
+        // (first values before an ENABLE aren't in it)
+        let before = enable.is_none() && rest.len() < t.len();
         let rest: Vec<A> = match &rest[..] { [A::Enable(k, b)] => { enable = Some(*k); b.to_vec() } [A::Enable(k, b), r @ A::Ret(..)] => { enable = Some(*k); let mut b = b.clone(); b.push(r.clone()); b } r => r.to_vec() };
         // (the RETURN at the end is asked for as the others are)
         let named = { let r = self.r.results.borrow(); !r.is_empty() && r.iter().all(|f| !f.name.is_empty()) };
@@ -754,7 +756,7 @@ impl<'c, 'a> M<'c, 'a> {
         // so are its EXITS
         let exits = body.iter().position(|l| l.strip_prefix(&pad).is_some_and(|l| l.starts_with("EXITS"))).map_or(String::new(), |k| body[k..].join("\n"));
         let c = enable.map(|k| self.r.enable_text(k, ind)).or(idle.then(|| "UNWIND => NULL".into()));
-        if uses(&out, c.as_deref().unwrap_or("")) || uses(&out, &exits) {
+        if before && enable.is_some() || uses(&out, c.as_deref().unwrap_or("")) || uses(&out, &exits) {
             out.push(match c { Some(c) => format!("{pad}BEGIN ENABLE {c};"), None => format!("{pad}BEGIN") });
             out.extend(body);
             out.push(format!("{pad}END;"));

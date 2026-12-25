@@ -125,10 +125,14 @@ pub enum Kind {
     Gone,
     /// `SELECT r.tag FROM` for a `WITH v: r SELECT FROM` whose arms don't use v.
     Tagged,
+    /// `v ← f[a ! X => ...]` for an ENABLE of only that statement.
+    Caught,
+    /// `r ← a` for `RETURN[(r ← a)]`, and `r ← a; EXIT` in a loop, where RETURN[r] follows.
+    Falling,
 }
 use Kind::*;
 /// The order they are tried in.
-const ALL: [Kind; 47] = [Late, Args, Ranged, Tagged, Exits, Last, Built, Filled, Loose, Chosen, Parted, United, Given, Stored, Length, Made, Temps, Kept, Extracts, Limit, Guard, Gone, First, Tails, Rest, Apart, Across, Shared, Inside, Held, Leaves, Outs, Before, Statements, Joined, Returns, NoSeq, Said, Named, Spread, Selects, Tests, Turned, Swapped, Between, Within, OtherArm];
+const ALL: [Kind; 49] = [Late, Args, Caught, Ranged, Tagged, Exits, Last, Built, Filled, Loose, Chosen, Parted, United, Given, Stored, Falling, Length, Made, Temps, Kept, Extracts, Limit, Guard, Gone, First, Tails, Rest, Apart, Across, Shared, Inside, Held, Leaves, Outs, Before, Statements, Joined, Returns, NoSeq, Said, Named, Spread, Selects, Tests, Turned, Swapped, Between, Within, OtherArm];
 const COPIES: [Kind; 3] = [Both, Primed, Copied];
 /// Places tried one by one.
 const PLACES: u16 = 10;
@@ -172,6 +176,8 @@ pub fn apply(way: &Way, t: Vec<A>, results: &std::collections::BTreeSet<u32>, r:
             Last => last(&mut t, &mut s),
             Length => length(&mut t, &mut s),
             Extracts => extracts(&mut t, &mut s),
+            Caught => caught(&mut t, &mut s),
+            Falling => falling(&mut t, Some(&A::Ret(0, vec![])), None, results, &mut s),
             Tails => tails(&mut t, false, &mut s),
             Stored => { stored(&mut t, results, r, &mut s); unsaid(&mut t, results, r, &mut s); }
             Built => { built(&mut t, r, false, &mut s); built_there(&mut t, r, false, &mut s); }
@@ -673,6 +679,33 @@ fn filled(v: &mut Vec<A>, r: &super::render::Ren, s: &mut Sites) {
     }
 }
 
+/// `r ← a` for `RETURN[(r ← a)]` where what follows, `next`, is RETURN[r], or
+/// `r ← a; EXIT` in the loop `out` that it follows.
+fn falling(v: &mut Vec<A>, next: Option<&A>, out: Option<usize>, results: &std::collections::BTreeSet<u32>, s: &mut Sites) {
+    for i in (0..v.len()).rev() {
+        let last = i + 1 == v.len();
+        let then = match &v[i + 1..] { [] => next.cloned(), [a @ A::Ret(..)] => Some(a.clone()), _ => None };
+        // (an EXIT is good anywhere in its loop)
+        let after = if out.is_some() { next } else { then.as_ref() };
+        match &mut v[i] {
+            A::If(_, a, b) | A::Block(_, a, b) if out.is_some() || then.is_some() => { falling(b, after, out, results, s); falling(a, after, out, results, s); }
+            A::Select(_, arms, d) => { falling(d, after, out, results, s); for a in arms.iter_mut().rev() { falling(&mut a.1, after, out, results, s); } }
+            A::Loop(h, _, b) if out.is_none() => { let h = *h; if then.is_some() { falling(b, then.as_ref(), Some(h), results, s); } }
+            A::Enable(_, b) | A::Scope(_, b) => falling(b, after, out, results, s),
+            A::Ret(pc, given) if last => {
+                let (pc, [e], Some(A::Ret(_, to))) = (*pc, &given[..], after) else { continue };
+                let E::Set(d, e) = &**e else { continue };
+                let E::Loc { lvl: 0, v: id, .. } = &**d else { continue };
+                let own = match &to[..] { [] => results.len() == 1 && results.contains(id), [q] => q == d, _ => false };
+                if !own || !s.here() { continue; }
+                let new = A::S(pc, S::Set(d.clone(), e.clone()));
+                match out { Some(h) => { v[i] = A::Exit(h); v.insert(i, new); } None => v[i] = new }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// A result set in a RETURN, before it.
 fn stored(v: &mut Vec<A>, results: &std::collections::BTreeSet<u32>, r: &super::render::Ren, s: &mut Sites) {
     let mut i = v.len();
@@ -910,6 +943,18 @@ fn first(e: &X, s: &mut Sites) -> X {
     let E::Bin { op: Op::Add, num, w: 2, a, b } = &*e else { return e };
     if !matches!(&**b, E::KK(_)) || !s.here() { return e; }
     x(E::Bin { op: Op::Add, num: *num, w: 2, a: b.clone(), b: a.clone() })
+}
+
+/// `v ← f[a ! X => ...]` for an ENABLE of only that statement.
+fn caught(v: &mut Vec<A>, s: &mut Sites) {
+    for i in (0..v.len()).rev() {
+        for b in super::tree::inside_mut(&mut v[i]) { caught(b, s); }
+        let A::Enable(k, b) = &v[i] else { continue };
+        let [A::Catch(_, c), a @ (A::S(..) | A::Ret(..) | A::If(..))] = &b[..] else { continue };
+        let (mut to, mut n) = (vec![a.clone()], 0);
+        if !super::tree::by_calls(&mut to, *k, (0, usize::MAX), c, &mut n) || n != 1 || !matches!(to[..], [A::Catch(..), _]) || !s.here() { continue; }
+        v.splice(i..=i, to);
+    }
 }
 
 /// `a IN [0..b)` for `a < b`, whose code works out a first.
@@ -1683,7 +1728,14 @@ pub fn module(u: &Unit, original: &[u8], compile: &dyn Fn(Vec<u8>) -> Result<Vec
         search(&ALL, Some(&some), &mut ways, &mut now, &mut best);
     }
     // (what helped only a little says more than it is worth)
-    let little: Vec<u32> = now.iter().filter(|(e, n)| **n > 0 && first_now.get(e).is_some_and(|w| **n < *w && **n * 2 > *w)).map(|n| *n.0).collect();
+    let mut little: Vec<u32> = now.iter().filter(|(e, n)| **n > 0 && first_now.get(e).is_some_and(|w| **n < *w && **n * 2 > *w)).map(|n| *n.0).collect();
+    if !little.is_empty() {
+        // (but not where all that is left is where the variables are)
+        if let Some(s) = compile(source_bytes(&best.text)).ok().and_then(|b| side(&b)) {
+            let same: BTreeSet<u32> = theirs.procs.iter().filter_map(|(p, &at)| Some((*theirs.names.get(p)?, meaning(&theirs, at, true) == meaning(&s, *s.procs.get(p)?, true)))).filter(|k| k.1).map(|k| k.0).collect();
+            little.retain(|e| !same.contains(e));
+        }
+    }
     if !little.is_empty() {
         let mut trial = ways.clone();
         for e in &little { match first_ways.get(e) { Some(w) => { trial.insert(*e, w.clone()); } None => { trial.remove(e); } } }

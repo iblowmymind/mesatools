@@ -596,3 +596,40 @@ fn places_and_results() {
     for t in ["n.hh ← Next[]", "table.value[c]", "(left ← x), (right ← y)", "NEW[StringBody[n] ← [", "RESUME"] { assert!(o.text.contains(t), "{t}\n{}", o.text); }
     assert_eq!(same, of, "{}", o.text);
 }
+
+/// A result set before an EXIT, first values before an ENABLE, a catch phrase
+/// of one call, large values from both ways of an IF, and blocks one after the
+/// other that share the frame.
+#[test]
+fn ends_and_blocks() {
+    const TEXT: &str = "Test: PROGRAM = BEGIN
+  Body: TYPE = RECORD [a, b, c, d, e: CARDINAL];
+  Failed: SIGNAL = CODE;
+  Get: PROCEDURE [n: CARDINAL] RETURNS [Body] = {RETURN[[n, n, n, n, n]]};
+  Use: PROCEDURE [b: LONG POINTER TO Body, n: CARDINAL] = {IF b.a > n THEN SIGNAL Failed};
+  Find: PROCEDURE [n: CARDINAL] RETURNS [ok: BOOLEAN ← FALSE] = {
+    FOR i: CARDINAL IN [0..n) DO
+      b: Body ← Get[i];
+      Use[@b, i];
+      IF b.c = 4 THEN {ok ← TRUE; EXIT};
+      ENDLOOP};
+  Either: PROCEDURE [n: CARDINAL] = {
+    p, q: Body;
+    IF n > 3 THEN {p ← Get[1]; q ← Get[2]} ELSE {p ← Get[3]; q ← Get[4]};
+    Use[@p, 1]; Use[@q, 2]};
+  Guarded: PROCEDURE [n: CARDINAL] = {
+    k: CARDINAL ← 7;
+    {ENABLE Failed => {k ← 0; CONTINUE}; Use[NIL, n]; Use[NIL, k]};
+    Use[NIL, k]};
+  Value: PROCEDURE [u: UNSPECIFIED] RETURNS [CARDINAL] = {
+    RETURN[IF LOOPHOLE[u, CARDINAL] < 1000 THEN 1 ELSE 2]};
+  Either[Value[3]]; IF Find[9] THEN Guarded[1];
+  END.
+";
+    let first = compile(TEXT);
+    let b = Bcd::parse(&to_words(&first)).unwrap();
+    let u = input::from_bcd(&b, "Test.bcd", &[], None).remove(0).1.unwrap();
+    let (o, same, of) = super::ways::checked(&u, &first).unwrap();
+    for t in ["ok ← TRUE;", "k: CARDINAL ← 7", "CARDINAL] < 1000"] { assert!(o.text.contains(t), "{t}\n{}", o.text); }
+    assert_eq!(same, of, "{}", o.text);
+}

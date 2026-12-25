@@ -966,6 +966,10 @@ impl<'c, 'a> Ren<'c, 'a> {
                     }
                 } else if *o == Op::Sub { if let E::Bin { op: Op::Sub, a: h, b: l2, .. } = &**b { if l2 == lo { return isin(x0, lo.clone(), h.clone()); } } }
             }
+            // (a range up to a constant compares with its last value)
+            if ta != 0 && matches!(op, Op::Lt | Op::Ge) && matches!(&**b, E::K(1..)) && (s.is_unspec(ta) || s.is_num(ta) && s.is_signed(ta) || !s.is_num(ta) && matches!(s.tag(s.range_root(ta)), tc::BASIC | tc::ENUMERATED)) {
+                return fit(format!("LOOPHOLE[{}, CARDINAL] {sign} {}", self.expr(a, 0), self.as_int(b, false, REL + 1).s), REL, T_BOOL);
+            }
             if ta != 0 && (s.is_num(ta) && s.is_signed(ta)) { return isin(a, x(E::K(0)), b.clone()); }
             // two natural numbers compare as signed ones
             if ta != 0 && s.is_nat(ta) && match &**b { E::K(k) => *k < 0x8000, _ => tb != 0 && s.is_nat(tb) } { return isin(a, x(E::K(0)), b.clone()); }
