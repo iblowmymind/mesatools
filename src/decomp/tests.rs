@@ -673,3 +673,116 @@ fn own_inline_procedures() {
     for t in ["Remove[Find[key]]", "Remove[Find[other]]", "Remove: ENTRY PROCEDURE", "INLINE {", "UNTIL Enter[@item.lock] DO"] { assert!(o.text.contains(t), "{t}\n{}", o.text); }
     assert_eq!(same, of, "{}", o.text);
 }
+
+/// The listing of a module, as it is without symbols.
+fn listing(text: &str) -> String {
+    let b = Bcd::parse(&to_words(&compile(text))).unwrap();
+    crate::disasm::disassemble(&b, &[], &crate::disasm::Options { octal: false, module: None }).unwrap()
+}
+fn from_listing(listing: &str) -> String {
+    let (_, u) = input::from_listing(listing, "Test.dis", &[], None, false).unwrap().remove(0);
+    let o = emit::module(&u.unwrap());
+    assert!(o.failed.is_empty(), "{}", o.text);
+    o.text
+}
+const INNER: &str = "Test: PROGRAM = BEGIN
+  Failed: SIGNAL [n: CARDINAL] = CODE;
+  Consts: TYPE = ARRAY [0..5) OF CARDINAL;
+  g, h: CARDINAL;
+  f: RECORD [a, b: CARDINAL];
+  Each: PROCEDURE [p: PROCEDURE [CARDINAL] RETURNS [BOOLEAN]] = {
+    FOR i: CARDINAL IN [0..5) DO IF p[i] THEN EXIT ENDLOOP};
+  Say: PROCEDURE [s: LONG STRING] = {g ← s.length};
+  Fill: PROCEDURE [p: LONG POINTER TO Consts] = {p[1] ← 3};
+  Outer: PROCEDURE [k: CARDINAL] RETURNS [CARDINAL] = {
+    found: BOOLEAN ← FALSE;
+    where: CARDINAL ← 0;
+    Look: PROCEDURE [i: CARDINAL] RETURNS [BOOLEAN] = {
+      IF i = k THEN {found ← TRUE; where ← i}; RETURN[found]};
+    Each[Look];
+    IF ~found THEN Say[\"Desktop not found\"L];
+    RETURN[where]};
+  Caught: PROCEDURE = {
+    bad: BOOLEAN ← FALSE;
+    Each[NIL ! Failed => {bad ← TRUE; CONTINUE}];
+    IF bad THEN Say[\"bad\"L]};
+  Local: PROCEDURE [k: CARDINAL] RETURNS [CARDINAL] = {
+    c: Consts ← [11, 12, 13, 14, 15];
+    z: Consts ← ALL[0];
+    Fill[@z];
+    IF z[1] = 0 THEN Say[\"nothing\"L];
+    RETURN[c[k]]};
+  g ← Outer[1] + Local[3]; Caught[];
+  f ← [0, 7];
+  END.
+";
+
+#[test]
+fn variables_that_others_change_are_no_constants() {
+    let t = from_listing(&listing(INNER));
+    for s in [
+        "Each[Look];", "IF v0[0] # 0 THEN RETURN[v0[1]];", "Say[\"Desktop not found\"L]", // a nested procedure
+        "-- (outer0 and so on are the variables v0 and so on of Outer)", "outer1 ← arg0;",
+        "IF v0 # 0 THEN Say[\"bad\"L];", // a catch phrase
+        "= 0 THEN Say[\"nothing\"L];", "allWords50: Words5 = ALL[0];", // a record whose address is given away, of zeros
+        "Words5[11, 12, 13, 14, 15]", "g1 ← 1600000B;", // two constants stored at once
+    ] { assert!(t.contains(s), "no {s}:\n{t}"); }
+}
+
+#[test]
+fn what_a_listing_leaves_out_is_marked() {
+    let l = listing(INNER);
+    let line = l.lines().find(|l| l.contains(" 00 0b 00 0c")).unwrap_or_else(|| panic!("{l}"));
+    let t = from_listing(&l.replace(line, ""));
+    assert!(t.contains("-- not in the listing --"), "{t}");
+}
+
+#[test]
+fn procedures_that_only_descriptors_name() {
+    let b = Bcd::parse(&to_words(&compile(INNER))).unwrap();
+    let m = b.modules().remove(0);
+    let code = crate::disasm::module_code(&b, &m).unwrap();
+    let bytes = crate::words::bytes_from(code.seg, code.base * 2, code.length);
+    let l = listing(INNER);
+    let look = l.lines().find(|l| l.contains(": Look ")).unwrap();
+    let pc = usize::from_str_radix(look.rsplit_once("(pc 0x").unwrap().1.trim_end_matches(')'), 16).unwrap();
+    let all: Vec<usize> = b.entries(m.entries).iter().map(|&e| e as usize).collect();
+    assert_eq!(crate::disasm::undeclared(&bytes, &all, false), Vec::<usize>::new());
+    let without: Vec<usize> = all.iter().copied().filter(|&e| e != pc).collect();
+    assert_eq!(crate::disasm::undeclared(&bytes, &without, false), vec![pc]);
+    // main and what it calls lead to all that is called
+    let found = crate::disasm::undeclared(&bytes, &all[..1], true);
+    assert!(all[1..].iter().all(|e| found.contains(e)), "{found:?} of {all:?}");
+    // and such a procedure is decompiled
+    let t = from_listing(&l.replace(look, &format!("procedure {pc:#x}   (fsi 1)   (pc {pc:#x})")));
+    assert!(t.contains(&format!("ProcAt{pc:x}: PROCEDURE")) && t.contains(&format!("Each[ProcAt{pc:x}]")), "{t}");
+}
+
+#[test]
+fn catch_phrases_that_go_on_with_a_loop() {
+    let t = from_listing(&listing("Test: PROGRAM = BEGIN
+  Failed, Done: SIGNAL = CODE;
+  g: CARDINAL;
+  Get: PROCEDURE [k: CARDINAL] RETURNS [CARDINAL] = {IF k = 3 THEN SIGNAL Failed; RETURN[k]};
+  Skip: PROCEDURE = {
+    DO
+      ENABLE Failed => LOOP;
+      [] ← Get[1];
+      IF Get[2] = 7 THEN EXIT;
+      g ← Get[g ! Done => EXIT];
+      ENDLOOP;
+    g ← 0};
+  Both: PROCEDURE [a: CARDINAL] = {
+    ENABLE Done => GO TO out;
+    [] ← Get[IF a = 0 THEN Get[4] ELSE Get[5] ! Failed => GO TO out];
+    IF g = 0 THEN [] ← Get[6];
+    EXITS out => g ← 9};
+  Skip[]; Both[1];
+  END.
+"));
+    for s in ["LOOP", "EXIT", "Get[1]", "Get[2]", "Get[4]", "Get[5]", "Get[6]", "g0 ← 9"] { assert!(t.contains(s), "no {s}:\n{t}"); }
+    for l in t.lines().filter_map(|l| l.split_once("GO TO ")) {
+        let l = l.1.trim_end_matches([';', ']', ' ']);
+        assert!(t.contains(&format!("{l} =>")), "no {l}:\n{t}");
+    }
+}

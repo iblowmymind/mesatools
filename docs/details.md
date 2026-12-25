@@ -310,6 +310,15 @@ record is rewritten to point at it.
 Symbol segments are not in boot files. They stay references to their
 `.symbols` files.
 
+A boot file can leave a loaded BCD out, as AMesa/14.0's VMTest.boot does.
+Then `unboot` writes `bcdN.dis`, a listing of the code of that BCD's modules,
+which `decompile` reads. It finds the modules through the load state and calls
+them `M` and their handle (`M0114`). A module's procedures are the main body,
+those that other modules' links name, and those that its code calls or makes a
+descriptor of. A procedure that nothing in the boot file uses is not found.
+On three boot files that do have their BCDs, this found 58% to 78% of the
+procedures: 9,389, and 15 more that no entry vector has.
+
 `unboot` also writes `BOOT.bootmesa`, MakeBoot's parameters as far as the
 image records them, and puts a `makeboot` command line that uses it at the end
 of `unboot.txt`:
@@ -402,7 +411,8 @@ LINKS option, component order and nesting.
 In a packaged bound BCD a module's code has no length. The Packager may move
 its procedures anywhere after its 4-word prefix in a shared segment, so a
 split module carries the whole segment. The disassembler then shows only the
-code reachable from the module's entries.
+code reachable from the module's entries, and the constants that this code
+copies into a frame.
 
 ## disassemble
 
@@ -410,7 +420,10 @@ code reachable from the module's entries.
   and `ESCAlpha.mesa`.
 - Flow analysis starts from the entry vector and the catch entry vector,
   follows jumps and `JIB`/`JIW` jump tables, and prints whatever it doesn't
-  reach as data: the prefix, catch tables, jump tables and strings.
+  reach as data: the prefix, catch tables, jump tables and strings. A
+  procedure that isn't in the entry vector, and that only a descriptor made in
+  the code leads to (`DESC`, or `GA1` and `LIW pc`), is listed as
+  `procedure 0x746`.
 - External calls (`EFCn`, `EFCB`, `LLKB`, and so on) are labeled with their
   link: `Interface[item]` or `Module.entry`.
 - Procedure names come from symbol segments (STHeader 8140/8100).
@@ -522,7 +535,14 @@ mesatools decompile Config.bcd -m Foo -s Foo.symbols
 - Without symbols, procedures and variables get made-up names (`Proc3`,
   `arg0`, `g2`, `Module.item4`) and everything is UNSPECIFIED, so reaching
   into memory shows as LOOPHOLEs. That source is for reading. It isn't meant
-  to compile.
+  to compile. Some things are written only there:
+  - `outer0` in a nested procedure is `v0` of the procedure around it, and
+    `outerouter0` is one level further out. A comment names the procedure.
+  - `At6Bits8To11` is a record whose field `f` is bits 8 to 11 of word 6.
+  - `ProcAt746` is a procedure at pc 746H that the entry vector doesn't have.
+  - `-- not in the listing --` follows a constant whose bytes the listing
+    leaves out, so its value isn't known.
+  - A comment says so when an ENABLE covers more statements than in the code.
 - Comments, the layout, the names of temporaries (`t1`) and of labels
   (`L5`), and OPENs are not in a BCD.
 - Calls of other modules' INLINE procedures are expanded in the code. The
@@ -596,8 +616,8 @@ modules have code and all their interfaces.
 |---|---|---|
 | Modules | 1736 | 392 |
 | Procedures | 32913 | 6904 |
-| Procedures written | 32434 (99%) | 6773 (98%) |
-| Modules with every procedure written | 1447 (83%) | 320 (82%) |
+| Procedures written | 32434 (99%) | 6797 (98%) |
+| Modules with every procedure written | 1447 (83%) | 326 (83%) |
 | Modules whose decompiled source compiles without errors | 1735 | 392 (all) |
 | Tokens the same as in the original source, on average | 84% | 84% |
 
@@ -612,11 +632,11 @@ other procedures.
 
 | Compiled again | mesa-archive | fx_sources |
 |---|---|---|
-| Procedures | 32365 | 6770 |
-| to the same instructions | 21405 (66%) | 4619 (68%) |
-| to the same instructions with other operands (frame offsets, links, constants' places) | 6111 (19%) | 1100 (16%) |
-| to other instructions that decompile to the same statements | 2367 (7%) | 500 (7%) |
-| to something else | 2482 (8%) | 551 (8%) |
+| Procedures | 32365 | 6794 |
+| to the same instructions | 21405 (66%) | 4703 (69%) |
+| to the same instructions with other operands (frame offsets, links, constants' places) | 6111 (19%) | 1063 (16%) |
+| to other instructions that decompile to the same statements | 2367 (7%) | 486 (7%) |
+| to something else | 2482 (8%) | 542 (8%) |
 
 The last group isn't checked further: some of it is equivalent code, and some
 of it is the decompiler's mistakes. So read a decompiled procedure as a close

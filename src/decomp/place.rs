@@ -55,6 +55,18 @@ pub struct Cx<'a> {
     pub procs: BTreeMap<u32, SEIndex>,
     /// Argument and result words of procedures without symbols.
     pub shapes: RefCell<HashMap<u32, (u32, u32)>>,
+    /// Which procedures name each one.
+    pub namers: RefCell<HashMap<u32, std::collections::BTreeSet<u32>>>,
+    /// Those that keep the frame of the procedure that they are in.
+    pub linked: RefCell<std::collections::BTreeSet<u32>>,
+    /// An ENABLE of the text covers statements that it doesn't in the code
+    /// (modules without symbols).
+    pub wide: Cell<bool>,
+    /// How many levels out the procedure is from the catch phrase at hand.
+    pub depth: Cell<u32>,
+    /// Words of the frames around it that a body uses (levels out, word), with
+    /// those of its catch phrases and the procedures that it names.
+    pub outer: RefCell<HashMap<super::lift::Kind, std::collections::BTreeSet<(u32, u32)>>>,
     /// Entry point number to the signal it is.
     pub signals: BTreeMap<u32, SEIndex>,
     /// Global variables.
@@ -122,7 +134,19 @@ impl<'a> Cx<'a> {
                 for o in [false, true] { if let Some(a) = s.args(t, o) { for f in a { let r = s.vars(s.st.id_ctx(f.sei)); for v in r { if !globals.iter().any(|g: &Field| g.sei == v.sei) { globals.push(v); } } } } }
             }
         }
-        Cx { u, sym, tmps: Default::default(), next_tmp: Cell::new(1), tmp_at: Default::default(), edges: Default::default(), procs, shapes: Default::default(), nested: Default::default(), signals, globals, variants: Default::default(), byte: Default::default(), ops: Default::default(), frame: Default::default(), chained: Default::default(), rows: Default::default(), apart: Cell::new(false), way: Default::default(), asked: Default::default(), entry: Cell::new(0), msg: Cell::new(0), inlines: vec![], casts: vec![] }
+        Cx { u, sym, tmps: Default::default(), next_tmp: Cell::new(1), tmp_at: Default::default(), edges: Default::default(), procs, shapes: Default::default(), outer: Default::default(), namers: Default::default(), linked: Default::default(), wide: Cell::new(false), depth: Default::default(), nested: Default::default(), signals, globals, variants: Default::default(), byte: Default::default(), ops: Default::default(), frame: Default::default(), chained: Default::default(), rows: Default::default(), apart: Cell::new(false), way: Default::default(), asked: Default::default(), entry: Cell::new(0), msg: Cell::new(0), inlines: vec![], casts: vec![] }
+    }
+    /// The procedure that nested procedure `e` is in, without symbols: the
+    /// one that makes its descriptor.
+    pub fn parent(&self, e: u32) -> Option<u32> {
+        if !self.linked.borrow().contains(&e) { return None; }
+        self.namers.borrow().get(&e)?.iter().copied().find(|&p| p != e)
+    }
+    /// How many frames there are around the body at hand, without symbols.
+    pub fn around(&self) -> u32 {
+        let (mut n, mut e) = (self.depth.get(), self.entry.get());
+        while let Some(p) = self.parent(e) { n += 1; e = p; if n > 20 { break; } }
+        n
     }
     pub fn new_tmp(&self, n: u32, ty: Ty) -> X {
         let id = self.next_tmp.get();

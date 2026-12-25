@@ -222,8 +222,95 @@ fn pushed_constant(ins: &Inst) -> Option<u16> {
     }
 }
 
+/// Whether a procedure can start at `at`: the index of its frame's size, then
+/// instructions that all lead to more of them or to the procedure's end.
+pub fn sound(bytes: &[u8], at: usize) -> bool {
+    if at < 8 || at + 1 >= bytes.len() || bytes[at] >= 32 { return false; }
+    let (mut work, mut seen, mut tables) = (vec![at + 1], std::collections::HashSet::new(), Vec::new());
+    while let Some(start) = work.pop() {
+        let (mut pc, mut last) = (start, None);
+        while seen.len() < 4000 && seen.insert(pc) {
+            if pc >= bytes.len() { return false; }
+            let ins = decode(bytes, pc);
+            // (an instruction that there isn't has a number for a name, and
+            // tables have zeros)
+            if ins.len == 0 || bytes[pc] == 0 || pc + full_len(bytes, pc) > bytes.len() || ins.name.starts_with(|c: char| c.is_ascii_digit()) { return false; }
+            let (targets, falls) = successors(&ins, bytes, last, &mut tables);
+            work.extend(targets);
+            last = pushed_constant(&ins);
+            if !falls { break; }
+            pc += ins.len;
+        }
+    }
+    true
+}
+
+/// The procedures that the entry vector doesn't have, but the code leads to:
+/// by descriptors made in it (`DESC`, or `GA1` and the pc), and with `calls`
+/// also by its local calls.  `bytes` is the module's code.
+pub fn undeclared(bytes: &[u8], entries: &[usize], calls: bool) -> Vec<usize> {
+    let word = |at: usize| if at + 1 < bytes.len() { (bytes[at] as usize) << 8 | bytes[at + 1] as usize } else { 0 };
+    let mut work: Vec<usize> = entries.iter().map(|e| e + 1).collect();
+    let catch = word(6) & !1;
+    if catch != 0 { work.extend((1..=word(catch).min(1024)).map(|k| word(catch + 2 * k))); }
+    let (mut seen, mut found, mut tables) = (vec![false; bytes.len()], Vec::new(), Vec::new());
+    while let Some(start) = work.pop() {
+        let (mut pc, mut last, mut frame) = (start, None, false);
+        while pc < bytes.len() && !seen[pc] {
+            let ins = decode(bytes, pc);
+            if ins.len == 0 || pc + full_len(bytes, pc) > bytes.len() { break; }
+            seen[pc] = true;
+            let (targets, falls) = successors(&ins, bytes, last, &mut tables);
+            work.extend(targets);
+            last = pushed_constant(&ins);
+            let there = match (ins.name.as_str(), ins.operands.as_slice()) {
+                ("DESC", [h, l]) => Some((*h as usize) << 8 | *l as usize),
+                // (a call says enough)
+                ("LFC", [h, l]) if calls => {
+                    let to = (*h as usize) << 8 | *l as usize;
+                    if to >= 8 && to + 1 < bytes.len() && bytes[to] < 32 && !entries.contains(&to) && !found.contains(&to) { found.push(to); work.push(to + 1); }
+                    None
+                }
+                _ => last.map(usize::from).filter(|_| frame),
+            };
+            if let Some(to) = there { if !entries.contains(&to) && !found.contains(&to) && sound(bytes, to) { found.push(to); work.push(to + 1); } }
+            frame = ins.name == "GA1";
+            if !falls { break; }
+            pc += ins.len;
+        }
+    }
+    // (a number after the address of a global, not a pc: code runs through it)
+    found.retain(|&pc| !seen[pc]);
+    found.sort_unstable();
+    found
+}
+
+/// What a module's listing is made of.
+pub struct Source<'a> {
+    pub name: String,
+    /// Where the names of the procedures are from.
+    pub names_from: &'a str,
+    pub names: &'a BTreeMap<u16, String>,
+    pub code: &'a ModuleCode<'a>,
+    /// Which segment the code is in.
+    pub segment: String,
+    pub framesize: Option<u16>,
+    /// The pcs of its procedures; the first is the main body.
+    pub entries: Vec<u16>,
+    /// What each link is, by the number that instructions use.
+    pub links: Vec<String>,
+}
+
 pub fn disassemble_module(out: &mut String, b: &Bcd, m: &Module, code: &ModuleCode, names: &BTreeMap<u16, String>, src: &str, opts: &Options) {
-    let name = b.name(m.name);
+    let links = b.links(m.links).iter().rev().map(|l| link_name(b, *l)).collect();
+    write_listing(out, &Source {
+        name: b.name(m.name), names_from: src, names, code, segment: format!("segment {}", m.sgi),
+        framesize: Some(m.framesize), entries: b.entries(m.entries).to_vec(), links,
+    }, opts);
+}
+
+pub fn write_listing(out: &mut String, m: &Source, opts: &Options) {
+    let Source { name, names_from, names, code, segment, entries, links, .. } = m;
     let nbytes = (code.seg.len() - code.base.min(code.seg.len())) * 2;
     // Bound, packaged code has no length: the Packager may have moved the
     // module's procedures anywhere after its prefix in the segment, and
@@ -231,20 +318,17 @@ pub fn disassemble_module(out: &mut String, b: &Bcd, m: &Module, code: &ModuleCo
     let packed = code.length == 0 || code.length > nbytes;
     let length = if packed { nbytes } else { code.length };
     let bytes = bytes_from(code.seg, code.base * 2, length);
-    let links = b.links(m.links);
-    let entries = b.entries(m.entries);
     let w = |i: usize| -> u16 { code.seg.get(code.base + i).copied().unwrap_or(0) };
     let (w0, w1, main_pc, catch_pc) = (w(0), w(1), w(2), w(3));
-    let _ = writeln!(out, "-- {name}  ({src})");
-    let _ = writeln!(out, "-- code: {} at word {:#x} of segment {}; global fsi {}, {} code links, main body pc {:#x}, catch code pc {:#x}{}",
-        if packed { "packaged (length not recorded)".to_string() } else { format!("{length} bytes") }, code.base, m.sgi, w0 >> 8, w0 & 0xFF, main_pc, catch_pc, if w1 & 0x8000 != 0 { ", stops" } else { "" });
-    let _ = writeln!(out, "-- frame size {} words; {} entries; {} links", m.framesize, entries.len(), links.len());
+    let _ = writeln!(out, "-- {name}  ({names_from})");
+    let _ = writeln!(out, "-- code: {} at word {:#x} of {segment}; global fsi {}, {} code links, main body pc {:#x}, catch code pc {:#x}{}",
+        if packed { "packaged (length not recorded)".to_string() } else { format!("{length} bytes") }, code.base, w0 >> 8, w0 & 0xFF, main_pc, catch_pc, if w1 & 0x8000 != 0 { ", stops" } else { "" });
+    let size = m.framesize.map_or(String::new(), |n| format!("frame size {n} words; "));
+    let _ = writeln!(out, "-- {size}{} entries; {} links", entries.len(), links.len());
     if opts.octal { let _ = writeln!(out, "-- operands in octal"); }
     if !links.is_empty() {
         let _ = writeln!(out, "-- links (as used by EFCn/EFCB/LLKB/RKIB):");
-        for k in 0..links.len() {
-            let _ = writeln!(out, "--   {k:3}: {}", link_name(b, links[links.len() - 1 - k]));
-        }
+        for (k, l) in links.iter().enumerate() { let _ = writeln!(out, "--   {k:3}: {l}"); }
     }
 
     let mut kind = vec![ByteKind::Unknown; length];
@@ -261,6 +345,11 @@ pub fn disassemble_module(out: &mut String, b: &Bcd, m: &Module, code: &ModuleCo
             kind[pc] = ByteKind::Table;
             work.push(pc + 1);
         }
+    }
+    for pc in undeclared(&bytes, &entries.iter().map(|&e| e as usize).collect::<Vec<_>>(), false) {
+        labels.entry(pc).or_insert(format!("procedure {pc:#x}   (fsi {})", bytes[pc]));
+        kind[pc] = ByteKind::Table;
+        work.push(pc + 1);
     }
     // catch entry vector and enable tables
     if catch_pc != 0 && (catch_pc as usize) + 2 <= length {
@@ -293,9 +382,12 @@ pub fn disassemble_module(out: &mut String, b: &Bcd, m: &Module, code: &ModuleCo
     }
     // flow analysis
     let mut tables: Vec<(usize, usize, bool)> = Vec::new();
+    let mut blocks: Vec<(usize, usize)> = Vec::new();
     while let Some(start) = work.pop() {
         let mut pc = start;
         let mut last_const: Option<u16> = None;
+        // (the constants that the last instructions push)
+        let mut pushed = [None; 10];
         while pc < length && kind[pc] == ByteKind::Unknown {
             let ins = decode(&bytes, pc);
             // an instruction cut off by the end of the code is data
@@ -307,7 +399,17 @@ pub fn disassemble_module(out: &mut String, b: &Bcd, m: &Module, code: &ModuleCo
             for t in targets {
                 if t < length && kind[t] == ByteKind::Unknown { work.push(t); }
             }
+            // constants of the code that are copied (where, how many words, and
+            // what it takes to say where to), or read out of a table, whose
+            // size nothing says
+            match ins.name.as_str() {
+                "BLTC" | "BLTCL" => for p in pushed.windows(2) { if let [Some(wd), Some(n)] = p { blocks.push((*wd as usize * 2, *n as usize * 2)); } },
+                "RC" | "RC/L" => for wd in pushed.iter().flatten() { blocks.push(((*wd as usize + ins.operands.first().map_or(0, |&o| o as usize)) * 2, 32)); },
+                _ => {}
+            }
             last_const = pushed_constant(&ins);
+            pushed.rotate_left(1);
+            pushed[9] = last_const;
             if !falls { break; }
             pc += ins.len;
         }
@@ -316,6 +418,8 @@ pub fn disassemble_module(out: &mut String, b: &Bcd, m: &Module, code: &ModuleCo
             data_notes.insert(base, (len, format!("{} jump table, {} entries", if wide { "JIW" } else { "JIB" }, if wide { len / 2 } else { len })));
         }
     }
+
+    for (from, n) in blocks { for k in from.max(8)..(from + n).min(length) { if kind[k] == ByteKind::Unknown { kind[k] = ByteKind::Table; } } }
 
     // render
     let mut pc = 0;
@@ -327,9 +431,7 @@ pub fn disassemble_module(out: &mut String, b: &Bcd, m: &Module, code: &ModuleCo
             let ins = decode(&bytes, pc);
             let mut note = ins.note.clone();
             if let Some(k) = link_operand(&ins) {
-                if k < links.len() {
-                    note = link_name(b, links[links.len() - 1 - k]);
-                }
+                if let Some(l) = links.get(k) { note = l.clone(); }
             }
             let raw: Vec<String> = bytes[pc..pc + ins.len].iter().map(|x| format!("{x:02x}")).collect();
             let ops: Vec<String> = ins.operands.iter().map(|x| if opts.octal { format!("{x:o}") } else { format!("{x}") }).collect();
@@ -344,6 +446,7 @@ pub fn disassemble_module(out: &mut String, b: &Bcd, m: &Module, code: &ModuleCo
         if let Some(&(n, _)) = data_notes.get(&pc) {
             if n > 0 && kind[pc] == ByteKind::Table && pc + n < end && (pc + n..end).all(|k| kind[k] != ByteKind::Table) { end = pc + n; }
         }
+        if packed { while let Some(at) = (pc + 1..end).find(|&k| (kind[k] == ByteKind::Table) != (kind[pc] == ByteKind::Table)) { end = at; } }
         if packed && end - pc > 64 && kind[pc] == ByteKind::Unknown && !data_notes.contains_key(&pc) {
             if end < length { let _ = writeln!(out, "  ... {:#x} bytes not reached from this module's entries (other modules' code, or data)", end - pc); }
             pc = end;

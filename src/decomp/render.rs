@@ -296,6 +296,10 @@ impl<'c, 'a> Ren<'c, 'a> {
             }
             E::Row { t, st, .. } if st.is_empty() => v("NULL", PRIM, *t),
             E::Row { t, st, .. } => match self.fields_value(*t, st, 0).or_else(|| self.split_constants(*t, st.clone()).and_then(|st| self.fields_value(*t, &st, 0))) { Some(r) => v(r, PRIM, *t), None => { self.bad("a record's fields"); v("[]", PRIM, *t) } },
+            E::Fill(a, n) if self.cx.sym.is_none() => {
+                let t = self.type_op(&format!("Array{n}x{}", a.words()), format!("ARRAY [0..{n}) OF {}", raw_type(a.words())));
+                v(self.all(&t, &format!("ALL[{}]", self.loose(a, a.words()))), PRIM, 0)
+            }
             E::Fill(a, n) => {
                 let u = s.under(want);
                 if u == 0 || s.st.cons_tag(u) != tc::ARRAY || s.st.cardinality(s.st.arr_index_type(u)) != *n || s.st.bits_per_element(s.st.arr_component_type(u), s.st.arr_packed(u)) != a.words() * 16 { self.bad("a value repeated"); return v("NULL", PRIM, 0); }
@@ -311,7 +315,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 }
                 let t = self.type_op(&format!("Words{n}"), format!("ARRAY [0..{n}) OF UNSPECIFIED"));
                 let y = self.expr(a, T_UNSPEC);
-                let t = if matches!(&**a, E::K(_)) { self.all(&t, &format!("ALL[{y}]")) } else { if a.acts() || *n > 40 { self.bad("a value repeated"); } format!("{t}[{}]", vec![y; *n as usize].join(", ")) };
+                let t = if matches!(&**a, E::K(_)) || self.cx.sym.is_none() && (a.acts() || *n > 40) { self.all(&t, &format!("ALL[{y}]")) } else { if a.acts() || *n > 40 { self.bad("a value repeated"); } format!("{t}[{}]", vec![y; *n as usize].join(", ")) };
                 if want != 0 && s.words(want) == *n { fit(format!("LOOPHOLE[{t}, {}]", s.type_text(want)), PRIM, want) } else if *n == 2 { v(format!("LOOPHOLE[{t}, LONG UNSPECIFIED]"), PRIM, 0) } else { v(t, PRIM, 0) }
             }
             E::Sem(a) => { let y = self.val(a, 0); V { ty: self.cx.ty(e), ..y } }
@@ -345,7 +349,10 @@ impl<'c, 'a> Ren<'c, 'a> {
                 self.bad(format!("{n} words at {off} of a value of {w}"));
                 v(format!("LOOPHOLE[{}]", self.expr(x, 0)), PRIM, 0)
             }
-            E::Code { wd, i, n } => self.code(*wd, i, *n, want),
+            E::Code { wd, i, n } => {
+                let t = self.code(*wd, i, *n, want);
+                if self.cx.u.hole(*wd, *n) { V { s: format!("{} -- not in the listing --", t.s), ..t } } else { t }
+            }
             E::Str { wd, local } => {
                 let t = self.cx.u.string(*wd as usize).unwrap_or_default();
                 let t = format!("{}{}", string_text(&t), if *local { "L" } else { "" });
@@ -580,6 +587,10 @@ impl<'c, 'a> Ren<'c, 'a> {
             let w: Option<Vec<u16>> = (0..n).map(|k| word(u, (wd + k) as usize)).collect();
             if let (Some(w), true) = (w, want != 0) { if self.s.words(want) == n { if let Some(t) = self.const_words(want, &w) { return fit(t, PRIM, want); } } }
         }
+        if let (Some(i), 2.., None) = (i, n, self.cx.sym) {
+            let one = |k: u32| x(E::Code { wd, i: Some(if k == 0 { i.clone() } else { x(E::Bin { op: Op::Add, num: Num::Any, w: 1, a: i.clone(), b: x(E::K(k as u16)) }) }), n: 1 });
+            return self.val(&x(E::Cat((0..n).map(one).collect())), want);
+        }
         if i.is_none() {
             if let Some(w) = (0..n).map(|k| word(u, (wd + k) as usize)).collect::<Option<Vec<u16>>>() {
                 let t = self.type_op(&format!("Words{n}"), format!("ARRAY [0..{n}) OF UNSPECIFIED"));
@@ -596,6 +607,13 @@ impl<'c, 'a> Ren<'c, 'a> {
                 self.cx.ops.borrow_mut().insert(t.clone(), format!("ARRAY [0..{}) OF UNSPECIFIED = [{}]", w.len(), w.iter().map(|&w| num(w)).collect::<Vec<_>>().join(", ")));
                 return v(format!("{t}[{}]", self.as_int(i, false, ANY).s), PRIM, T_UNSPEC);
             }
+        }
+        // (the code of several modules is one segment, and the listing or the
+        // BCD can have only this one's part of it)
+        if self.cx.sym.is_none() {
+            let t = self.type_op(&format!("Words{n}"), format!("ARRAY [0..{n}) OF UNSPECIFIED"));
+            let at = i.as_ref().map_or(String::new(), |i| format!(" + {}", self.as_int(i, false, ADD).s));
+            return v(format!("{t}[ALL[NULL] -- word {wd:#x}{at} of the code, past the end of what there is --]"), PRIM, 0);
         }
         self.bad(format!("the constant at word {wd:#x} of the code"));
         v("NULL", PRIM, 0)
@@ -1030,7 +1048,7 @@ impl<'c, 'a> Ren<'c, 'a> {
         let (pre, set) = match lvl {
             None => ("g".to_string(), self.globs.borrow()),
             Some(l) if l == self.depth.get() => ("v".into(), self.frame.borrow()),
-            Some(l) => { let p = if l < self.depth.get() { "caught" } else { "outer" }; return (format!("{p}{wd}"), 0, 0, true) }
+            Some(l) => { let p = if l < self.depth.get() { "caught".to_string() } else { "outer".repeat((l - self.depth.get()) as usize) }; return (format!("{p}{wd}"), 0, 0, true) }
         };
         match set.iter().find(|w| w.0 <= wd && wd < w.0 + w.1) { Some(&(a, k, one)) => (format!("{pre}{a}"), wd - a, k, one), None => (format!("{pre}{wd}"), 0, 1, true) }
     }
@@ -1505,6 +1523,10 @@ impl<'c, 'a> Ren<'c, 'a> {
             return v(format!("{t}[{}]", ks.join(", ")), PRIM, 0);
         }
         let names: Vec<String> = parts.iter().map(|p| raw_type(p.words())).collect();
+        if n > 12 && self.cx.sym.is_none() {
+            let t = self.type_op(&format!("Record{}", parts.iter().map(|p| p.words().to_string()).collect::<Vec<_>>().join("")), format!("RECORD [{}]", names.join(", ")));
+            return v(format!("{t}[{}]", parts.iter().map(|p| self.loose(p, p.words())).collect::<Vec<_>>().join(", ")), PRIM, 0);
+        }
         let f = self.op(&format!("Pack{}", parts.iter().map(|p| p.words().to_string()).collect::<Vec<_>>().join("")), &names.join(", "), &raw_type(n), &[]);
         let args: Vec<String> = parts.iter().map(|p| { let x = self.val(p, 0); if p.words() == 1 && (x.ty == 0 || s.assignable(T_UNSPEC, x.ty)) { x.s } else { format!("LOOPHOLE[{}, {}]", x.s, raw_type(p.words())) } }).collect();
         if n > 12 { self.bad("a value of more than 12 words"); }
@@ -1874,7 +1896,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             E::KK(k) => vec![*k as u16, (*k >> 16) as u16],
             E::All(x, n) => { let w = self.words(x)?; w.iter().copied().cycle().take(w.len() * *n as usize).collect() }
             E::Cat(v) => { let v: Option<Vec<Vec<u16>>> = v.iter().map(|x| self.words(x)).collect(); v?.concat() }
-            E::Code { wd, i: None, n } => (0..*n).map(|k| super::lift::word(&self.cx.u.code, (wd + k) as usize)).collect::<Option<Vec<u16>>>()?,
+            E::Code { wd, i: None, n } if !self.cx.u.hole(*wd, *n) => (0..*n).map(|k| super::lift::word(&self.cx.u.code, (wd + k) as usize)).collect::<Option<Vec<u16>>>()?,
             _ => return None,
         })
     }
@@ -2004,7 +2026,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                         }
                     }
                     if self.cx.sym.is_none() && !sets.is_empty() {
-                        let t: Option<Vec<String>> = sets.iter().map(|x| match &**x { E::Set(d, y) => match &**d { E::Mem { off, .. } => Some(format!("{off}: {}", self.expr(y, 0))), _ => None }, _ => None }).collect();
+                        let t: Option<Vec<String>> = sets.iter().map(|x| match &**x { E::Set(d, y) => match &**d { E::Mem { off, .. } => Some(format!("{off}: {}", self.expr(y, 0))), E::Bits { e, pos, size } if matches!(&**e, E::Mem { .. }) => { let E::Mem { off, .. } = &**e else { unreachable!() }; Some(format!("{off} -- bits {pos} to {} --: {}", pos + size - 1, self.expr(y, 0))) } _ => None }, _ => None }).collect();
                         if let Some(t) = t { return v(format!("{z}.NEW[{} ← [{}]{}]", words.map_or_else(|| format!("ARRAY [0..{}) OF UNSPECIFIED", self.expr(&c.args[1], 0)), raw_type), t.join(", "), catch), PRIM, 0); }
                     }
                     if let (Some(n @ 1..=8), Some(vs)) = (words, sets.iter().enumerate().map(|(i, x)| match &**x { E::Set(d, y) if matches!(&**d, E::Mem { off, n: 1, .. } if *off == i as u32) => Some(self.loose(y, 1)), _ => None }).collect::<Option<Vec<String>>>()) {
@@ -2025,7 +2047,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 }
                 SYS_NARROW => {
                     let e = self.expr(&c.args[0], 0);
-                    let Some((r, t)) = self.cx.narrowed(c) else { self.bad("a NARROW of unknown type"); return v(format!("NARROW[{e}{catch}]"), PRIM, 0) };
+                    let Some((r, t)) = self.cx.narrowed(c) else { if self.cx.sym.is_some() { self.bad("a NARROW of unknown type"); } return v(format!("NARROW[{e}{catch}]"), PRIM, 0) };
                     let text = if t != 0 { s.type_text(t) } else { format!("{}POINTER TO {}", if c.n == 2 { "LONG " } else { "" }, s.type_text(r)) };
                     v(format!("NARROW[{e}, {text}{catch}]"), PRIM, if t != 0 { t } else { self.cx.ty(&c.args[0]) })
                 }
@@ -2061,7 +2083,12 @@ impl<'c, 'a> Ren<'c, 'a> {
                 }, if catch.is_empty() { String::new() } else { close(String::new()) }), UNARY, 0),
                 0o56 => { let (d, a) = c.args.split_last().unwrap(); let t = self.cx.ty(d); let a = self.args(t, a); let p = self.at(d, 0, PRIM); v(format!("START {}{}", if self.s.mode(t) == xm::PROGRAM || p.starts_with("(@") || matches!(&**d, E::Link(n) if s.link_id(*n as usize).is_some_and(|i| s.st.id_ctx(i) == s.import_ctx())) || t == 0 && !self.s.referent(self.cx.ty(d)).is_some() { p } else { format!("LOOPHOLE[{p}, PROGRAM]") }, if a.is_empty() && catch.is_empty() { String::new() } else { close(a) }), UNARY, 0) }
                 0o57 => { let (d, _) = c.args.split_last().unwrap(); v(format!("RESTART {}", self.at(d, 0, PRIM)), UNARY, 0) }
-                k => { self.bad(format!("system call {k:o}B")); v("NULL", PRIM, 0) }
+                k => {
+                    let ws: Vec<String> = c.args.iter().map(|a| raw_type(a.words())).collect();
+                    let f = self.op(&format!("zKFCBx{k:o}"), &ws.join(", "), &if c.n == 0 { String::new() } else { raw_type(c.n) }, &[&[0o360, k as u8]]);
+                    let a: Vec<String> = c.args.iter().map(|a| self.loose(a, a.words())).collect();
+                    v(format!("{f}{}", close(a.join(", "))), PRIM, 0)
+                }
             },
             Callee::Value(p) if matches!(&**p, E::Call(j) if j.to == Callee::Sys(0o53)) => {
                 let E::Call(j) = &**p else { unreachable!() };
@@ -2177,6 +2204,8 @@ impl<'c, 'a> Ren<'c, 'a> {
             let f = self.op("LowWord", "LONG UNSPECIFIED", "UNSPECIFIED", &[code]);
             return v(format!("{f}[{}]", self.loose(a, 2)), PRIM, T_UNSPEC);
         }
+        // (a constant of the code whose place shows only now)
+        if let ([0o371, 0o33, k], [p], true) = (code, args, self.cx.sym.is_none()) { if let Some(e) = super::lift::code_at(p, *k as u32) { return self.val(&e, want); } }
         let i = inst_name(code);
         let types: Vec<String> = args.iter().map(|a| raw_type(a.words())).collect();
         let f = self.op(&i, &types.join(", "), &if n == 0 { String::new() } else { raw_type(n) }, &[code]);
@@ -2200,6 +2229,10 @@ impl<'c, 'a> Ren<'c, 'a> {
                     break;
                 }
             }
+        }
+        if self.cx.sym.is_none() {
+            let t = self.type_op("StateVector", "RECORD [ARRAY [0..14) OF UNSPECIFIED, UNSPECIFIED, UNSPECIFIED, UNSPECIFIED, UNSPECIFIED]".into());
+            return format!("LOOPHOLE[{}, POINTER TO {t}]^", self.address(&E::LA { lvl, wd, v: 0 }, 0, false).s);
         }
         self.bad("STATE of an unknown variable");
         "NULL".into()
@@ -2461,8 +2494,22 @@ impl<'c, 'a> Ren<'c, 'a> {
                         if t.contains(|c: char| matches!(c, '.' | '^' | '[') && !t.contains(": ")) || has_word(&step, "EXIT") || has_word(&step, "LOOP") {
                             // (it can only be a variable)
                             fn next(b: &[A]) -> bool { b.iter().any(|a| match a { A::Next(_) => true, A::If(_, a, b) | A::Block(_, a, b) => next(a) || next(b), A::Catch(_, a) | A::Enable(_, a) | A::Scope(_, a) => next(a), A::Select(_, v, o) => v.iter().any(|x| next(&x.1)) || next(o), _ => false }) }
-                            if next(whole) { self.bad("a FOR over a part of a variable"); }
+                            // (what goes on with the next one takes the step itself)
+                            fn step(b: &mut Vec<A>, k: &S) {
+                                let mut i = 0;
+                                while i < b.len() {
+                                    match &mut b[i] {
+                                        A::Next(_) => { b.insert(i, A::S(0, k.clone())); i += 1; }
+                                        A::If(_, a, b) | A::Block(_, a, b) => { step(a, k); step(b, k); }
+                                        A::Catch(_, a) | A::Enable(_, a) | A::Scope(_, a) => step(a, k),
+                                        A::Select(_, arms, d) => { for (_, a) in arms { step(a, k); } step(d, k); }
+                                        _ => {}
+                                    }
+                                    i += 1;
+                                }
+                            }
                             let mut body = whole.to_vec();
+                            if next(whole) { step(&mut body, &S::Set(x.clone(), b.clone())); }
                             body.push(A::S(0, S::Set(x.clone(), b.clone())));
                             let mut v = self.stmt(&A::S(0, S::Set(x.clone(), a.clone())), ind, false);
                             v.extend(self.stmt(&A::Loop(*id, match cond { Some(c) => Head::While(match until(c) { (true, c) => not(&c), (false, c) => c }), None => Head::Ever }, body), ind, false));
@@ -3174,7 +3221,7 @@ impl<'c, 'a> Ren<'c, 'a> {
     }
     fn acts(&self, e: &E, out: &mut Vec<String>) {
         if matches!(e, E::Call(_) | E::Inst { .. } | E::Set(..)) { out.extend(self.simple(&S::Do(Rc::new(e.clone())))); return; }
-        if matches!(e, E::Cond { .. } | E::Case { .. } | E::AndIf(..) | E::OrIf(..)) { if e.acts() { self.bad("a value that isn't used"); } return; }
+        if matches!(e, E::Cond { .. } | E::Case { .. } | E::AndIf(..) | E::OrIf(..)) { if e.acts() { if self.cx.sym.is_some() { self.bad("a value that isn't used"); } else { out.push(format!("[] ← {}", self.expr(e, 0))); } } return; }
         e.map(&mut |k| { if k.acts() { self.acts(k, out); } k.clone() });
     }
     /// Types of which neither can be given to the other.
@@ -3246,7 +3293,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             v.drain(i..i + k);
         }
     }
-    fn words_at(&self, wd: u32, n: u32) -> Option<Vec<u16>> { (wd..wd + n).map(|w| super::lift::word(&self.cx.u.code, w as usize)).collect() }
+    fn words_at(&self, wd: u32, n: u32) -> Option<Vec<u16>> { if self.cx.u.hole(wd, n) { return None; } (wd..wd + n).map(|w| super::lift::word(&self.cx.u.code, w as usize)).collect() }
     /// `IF c THEN f[] ELSE [a, b]`, where f has the results `fs`.
     fn several(&self, e: &X, fs: &[Field]) -> String {
         let arm = |a: &X| if matches!(&**a, E::Cond { .. }) { format!("({})", self.several(a, fs)) } else { self.several(a, fs) };
@@ -3318,6 +3365,13 @@ impl<'c, 'a> Ren<'c, 'a> {
 
     /// `Signal => statement; ...`
     fn phrase(&self, k: u32, ind: usize) -> Vec<String> {
+        // (the variables around it are a level further out there)
+        self.depth.set(self.depth.get() + 1);
+        let v = self.phrase_text(k, ind);
+        self.depth.set(self.depth.get() - 1);
+        v
+    }
+    fn phrase_text(&self, k: u32, ind: usize) -> Vec<String> {
         let Some(t) = self.catches.borrow().get(&k).cloned() else { self.bad(format!("catch phrase {k}")); return vec!["ANY => NULL".into()] };
         let save = (self.msg.take(), self.results.take());
         let mut out: Vec<String> = vec![];
@@ -3350,7 +3404,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             // its own temporaries
             let ts: Vec<(String, String)> = super::emit::tmps(&super::emit::outside(b)).keys().filter(|id| !self.placed_tmp(**id) && !own.contains(id)).map(|&id| (self.tmp(id), self.tmp_decl(id))).collect();
             // and procedures
-            let mut inside = self.inside.borrow().get(&k).cloned().unwrap_or_default();
+            let mut inside = self.inside.borrow().get(&(k & 0xFFFF)).cloned().unwrap_or_default();
             let text = if inside.is_empty() { vec![] } else { self.block(b, ind + 1, true) };
             inside.retain(|p| text.iter().any(|l| has_word(l, &p.0)));
             if !ts.is_empty() || !inside.is_empty() {

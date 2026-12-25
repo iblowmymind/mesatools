@@ -329,15 +329,21 @@ pub fn vars(cx: &Cx, p: &mut Proc) {
 /// `(IF c THEN f[] ELSE [a, b]).b`: a record that several ways leave in words
 /// of the frame, of which the code keeps the address, as one value.
 pub fn values(cx: &Cx, p: &mut Proc) {
-    let mut defs: Vec<(u32, Vec<(usize, usize)>)> = vec![];
-    for (i, b) in p.b.iter().enumerate() {
-        for (k, (_, s)) in b.s.iter().enumerate() {
-            let S::Set(d, _) = s else { continue };
-            let E::Tmp { id, n: 1 } = &**d else { continue };
-            match defs.iter_mut().find(|a| a.0 == *id) { Some(a) => a.1.push((i, k)), None => defs.push((*id, vec![(i, k)])) }
+    let places = |p: &Proc| {
+        let mut defs: Vec<(u32, Vec<(usize, usize)>)> = vec![];
+        for (i, b) in p.b.iter().enumerate() {
+            for (k, (_, s)) in b.s.iter().enumerate() {
+                let S::Set(d, _) = s else { continue };
+                let E::Tmp { id, n: 1 } = &**d else { continue };
+                match defs.iter_mut().find(|a| a.0 == *id) { Some(a) => a.1.push((i, k)), None => defs.push((*id, vec![(i, k)])) }
+            }
         }
-    }
-    for (id, at) in defs {
+        defs
+    };
+    let ids: Vec<u32> = places(p).into_iter().filter(|d| d.1.len() > 1).map(|d| d.0).collect();
+    for id in ids {
+        // (where they are now: the one before may have moved them)
+        let Some((_, mut at)) = places(p).into_iter().find(|d| d.0 == id) else { continue };
         let value = |p: &Proc, (i, k): (usize, usize)| if let S::Set(_, v) = &p.b[i].s[k].1 { v.clone() } else { unreachable!() };
         let frame = |e: &X| if let E::LA { lvl: 0, wd, v: 0 } = &**e { Some(*wd) } else { None };
         if at.len() < 2 || !at.iter().any(|&a| frame(&value(p, a)).is_some()) || at.iter().any(|&a| value(p, a).acts()) { continue; }
@@ -403,7 +409,12 @@ pub fn values(cx: &Cx, p: &mut Proc) {
                 if let [(_, _, v)] = &cat[..] { ty = if ty == 0 { cx.ty(v) } else { ty }; }
                 p.b[i].s[k].1 = S::Set(t.clone(), whole.clone());
                 cat.sort_by_key(|c| std::cmp::Reverse(c.0));
-                for (j, q, v) in cat { let pc = p.b[i].s[j].0; p.b[i].s.insert(j, (pc, S::Set(q, v))); }
+                for (j, q, v) in cat { let pc = p.b[i].s[j].0;
+                    p.b[i].s.insert(j, (pc, S::Set(q, v)));
+                    // the others of the block move on
+                    for (b, k) in at.iter_mut() { if *b == i && *k >= j { *k += 1; } }
+                    for (st, q) in found.iter_mut().zip(&at) { if q.0 == i { for f in st.iter_mut() { if f.0 >= j { f.0 += 1; } } } }
+                }
                 continue;
             } else if let E::LA { lvl: 0, wd, v } = &*v { E::Loc { lvl: 0, wd: *wd, n: size, v: *v } }
             else { E::Mem { p: v, off: 0, n: size } };

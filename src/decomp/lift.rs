@@ -13,7 +13,7 @@ use crate::mesac::symtab::*;
 use anyhow::{anyhow, bail, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Kind { Proc(u32), Catch(u32) }
 
 /// The variables a pc can see.
@@ -45,6 +45,11 @@ pub struct Proc {
     pub given: Vec<(usize, u32, usize, X)>,
     /// Temporaries that stay, though their value could stand where they are used.
     pub keep: Vec<u32>,
+    /// Words of the frame that a nested procedure or a catch phrase uses, where
+    /// no symbols say whose they are.
+    pub reached: BTreeSet<u32>,
+    /// How many levels out the procedure is that a catch phrase is in.
+    pub deep: u32,
     pub start: usize,
     pub end: usize,
 }
@@ -294,7 +299,7 @@ fn flow(code: &[u8], start: usize, extra: &[usize]) -> Result<Flow> {
             if pc >= code.len() { bail!("the code runs off its end") }
             let i = decode(code, pc);
             let len = full_len(code, pc);
-            if pc + len > code.len() || i.name.starts_with('?') || i.name.starts_with("ESC") && !(code[pc] == 0o370 && esc_shape(code[pc + 1]).is_some()) { bail!("undefined instruction at {pc:#x}") }
+            if pc + len > code.len() || i.name.starts_with('?') && code[pc] != VMFIND || i.name.starts_with("ESC") && !(code[pc] == 0o370 && esc_shape(code[pc + 1]).is_some()) { bail!("undefined instruction at {pc:#x}") }
             let next = pc + len;
             let mut stop = is_goto(&i.name) || i.name == "RET" || i.name == "JS";
             if let Some(t) = jump_target(&i) {
@@ -340,7 +345,7 @@ fn esc_shape(a: u8) -> Option<(&'static [u32], u32)> {
         0o52 => (&[1, 1, 2], 1), 0o53 => (&[1], 0), 0o54 => (&[1, 1, 2, 1, 1, 1, 1], 1), 0o55 | 0o56 => (&[2, 1, 1, 2, 1], 0), 0o57 => (&[], 2),
         0o100..=0o103 | 0o112 => (&[2, 2], 2), 0o104 => (&[2, 2], 1), 0o105 | 0o106 | 0o113 | 0o116 => (&[2], 2), 0o107 | 0o110 | 0o114 | 0o115 => (&[2], 1), 0o111 => (&[1], 1), 0o117 => (&[2, 1], 2),
         0o165 => (&[2], 0), 0o175 => (&[], 2), 0o160..=0o163 | 0o167 => (&[1], 0), 0o164 => (&[1], 0), 0o166 => (&[1], 0), 0o170..=0o173 | 0o177 => (&[], 1), 0o174 | 0o176 => (&[], 1),
-        0o200 => (&[1], 1), 0o201 => (&[1, 1], 0), 0o207 => (&[1], 1), 0o210 => (&[1, 1, 1, 1], 1), 0o211 => (&[1], 0), 0o212 => (&[1, 2, 1, 1], 0), 0o206 => (&[2], 0),
+        0o200 => (&[1], 1), 0o201 => (&[1, 1], 0), 0o202 => (&[2, 1], 0), 0o203 => (&[1], 2), 0o207 => (&[1], 1), 0o210 => (&[1, 1, 1, 1], 1), 0o211 => (&[1], 0), 0o212 => (&[1, 2, 1, 1], 0), 0o206 => (&[2], 0),
         0o240 | 0o241 | 0o243 | 0o244 | 0o257 => (&[2], 0), 0o242 => (&[2], 2), 0o245 | 0o246 => (&[3, 1, 1], 4), 0o247 => (&[3, 1, 1, 1], 0),
         0o250 => (&[3, 3, 1, 3, 1], 0), 0o251 => (&[3, 1, 1], 0), 0o252 => (&[3, 1], 3), 0o253 | 0o254 => (&[2, 1], 0), 0o255 => (&[2, 1, 2, 1], 0),
         0o260 => (&[2, 2, 1], 2), 0o261 => (&[2, 1], 1), 0o262 => (&[2, 2, 1], 0), 0o263 => (&[2, 1, 1], 0), 0o300 => (&[2], 0), 0o213 => (&[], 0),
@@ -593,7 +598,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
         let _ = pos;
         let end = f.insts.iter().next_back().map_or(first, |(p, i)| p + i.len);
         let E::Tmp { id, .. } = &*self.param else { unreachable!() };
-        Ok(Proc { kind: self.kind, b, body, scope: self.scope.clone(), params: self.nparams, param_tmp: *id, results: self.results.unwrap_or(0), entry_lock: None, unwinds: self.unwinds, strings: vec![], given: vec![], keep: vec![], start, end })
+        Ok(Proc { kind: self.kind, b, body, scope: self.scope.clone(), params: self.nparams, param_tmp: *id, results: self.results.unwrap_or(0), entry_lock: None, unwinds: self.unwinds, strings: vec![], given: vec![], keep: vec![], reached: BTreeSet::new(), deep: 0, start, end })
     }
 
     // ------------------------------------------------------ the stack
@@ -727,7 +732,8 @@ impl<'c, 'a> Lifter<'c, 'a> {
     fn deref(&self, p: X, off: u32, n: u32) -> E {
         // a frame's word 0 is the link to the frame around it
         if let E::LA { lvl, wd: 0, .. } = &*p {
-            if *lvl > 0 && off == 0 && n == 1 && self.scope.levels.len() > *lvl as usize + 1 { return self.name(E::LA { lvl: lvl + 1, wd: 0, v: 0 }); }
+            let around = if self.cx.sym.is_some() { self.scope.levels.len() as u32 } else { self.cx.around() + 1 };
+            if *lvl > 0 && off == 0 && n == 1 && around > lvl + 1 { return self.name(E::LA { lvl: lvl + 1, wd: 0, v: 0 }); }
         }
         match mem(p, off, n) { E::Loc { lvl, wd, n, .. } => self.name(E::Loc { lvl, wd, n, v: 0 }), e => e }
     }
@@ -1102,6 +1108,13 @@ impl<'c, 'a> Lifter<'c, 'a> {
         };
         match fam {
             "NOOP" | "CATCH" => {}
+            _ if self.cx.u.code[i.pc] == VMFIND => {
+                let (top, base, page) = (self.pop(1)?, self.pop(2)?, self.pop(2)?);
+                self.flush_live();
+                let t = self.cx.new_tmp(2, 0);
+                self.emit(S::Set(t.clone(), x(E::Inst { code: vec![VMFIND], args: vec![page, base, top], n: 2 })));
+                self.push(t);
+            }
             "LL" => { let e = self.loc(n, 1); self.push(x(e)); }
             "LLD" => { let e = self.loc(n, 2); self.push(x(e)); }
             "SL" => { let v = self.pop(1)?; let d = self.loc(n, 1); self.store_at(d, v); }
@@ -1125,6 +1138,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
             // the caller's frame, recovered from above the parameters
             "LK" => {
                 self.has_link = true;
+                if let Kind::Proc(e) = self.kind { self.cx.linked.borrow_mut().insert(e); }
                 // a frame so large that what it takes to get to its start is subtracted in two steps
                 if n == 255 {
                     let next: Vec<(usize, &str)> = f.insts.range(i.pc + 1..).take(4).map(|(p, i)| (*p, &i.name[..])).collect();
@@ -1188,10 +1202,15 @@ impl<'c, 'a> Lifter<'c, 'a> {
                         if read { self.push(x(e)); } else { let v = self.pop(1)?; self.store(e, v); }
                         return Ok(());
                     }
+                    // (the value stored, which the next instruction takes again)
+                    let again = !read && f.insts.range(i.pc + 1..).next().is_some_and(|n| n.1.name == "REC");
                     let mut args = vec![p, d];
                     if !read { args.insert(0, self.pop(1)?); }
+                    if again && !matches!(&*args[0], E::K(_) | E::Tmp { .. }) { let t = self.cx.new_tmp(1, 0); self.emit(S::Set(t.clone(), args[0].clone())); args[0] = t; }
+                    let kept = args[0].clone();
                     let e = x(E::Inst { code: vec![if read { 0o151 } else { 0o164 }], args, n: read as u32 });
                     self.flush_live();
+                    if again { self.push(kept); self.sp -= 1; }
                     if read { let t = self.cx.new_tmp(1, 0); self.emit(S::Set(t.clone(), e)); self.push(t); } else { self.emit(S::Do(e)); }
                     return Ok(());
                 };
@@ -1378,7 +1397,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
                 // read a word of the code
                 let p = self.pop(1)?;
                 let p = self.table(&p);
-                self.push(x(code_at(&p, op as u32).ok_or_else(|| anyhow!("a computed code address at {:#x}", i.pc))?));
+                self.push(x(code_at(&p, op as u32).unwrap_or(E::Inst { code: vec![0o371, 0o33, op], args: vec![p], n: 1 })));
             }
             0o32 => {
                 let d = self.pop(1)?; let p = self.pop(1)?;
@@ -1391,7 +1410,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
                     return Ok(());
                 };
                 let p = self.table(&p);
-                let w = code_at(&p, (d >> 8) as u32).ok_or_else(|| anyhow!("a computed code address at {:#x}", i.pc))?;
+                let w = code_at(&p, (d >> 8) as u32).unwrap_or(E::Inst { code: vec![0o371, 0o33, (d >> 8) as u8], args: vec![p], n: 1 });
                 self.push(x(self.field(w, *d as u8)));
             }
             0o34 | 0o61 => {
@@ -1466,12 +1485,18 @@ fn large(w: Vec<u32>, max: u32) -> Vec<u32> { if w.iter().sum::<u32>() > max { v
 /// The width that marks a comparison's -1, 0, 1 before it meets the 0.
 pub const CMP: u32 = 3;
 
+/// `Find[page, rBase, pRunTop] RETURNS [found, pRun]`: an instruction of the
+/// Daybreak's Pilot (MopcodesExtras2) that the opcode tables don't have.
+const VMFIND: u8 = 0o277;
+
 enum BltFrom { Ptr(X), Code(X) }
 
-fn code_at(p: &X, off: u32) -> Option<E> {
+/// The constant `off` words on from an address in the code.
+pub fn code_at(p: &X, off: u32) -> Option<E> {
     if let E::K(w) = &**p { return Some(E::Code { wd: *w as u32 + off, i: None, n: 1 }); }
     // the table's address is the constant in the sum; the rest is the index
     fn without(p: &X) -> Option<(u16, Option<X>)> {
+        if let E::Bin { op: Op::Sub, num, w: 1, a, b } = &**p { if let E::K(k) = &**b { return without(a).map(|(w, i)| (w, Some(x(E::Bin { op: Op::Sub, num: *num, w: 1, a: i.unwrap_or(x(E::K(0))), b: x(E::K(*k)) })))); } }
         let E::Bin { op: Op::Add, num, w: 1, a, b } = &**p else { return if let E::K(w) = &**p { Some((*w, None)) } else { None } };
         let both = |k: Option<X>, o: &X| match k { None => o.clone(), Some(k) => x(E::Bin { op: Op::Add, num: *num, w: 1, a: k, b: o.clone() }) };
         match (without(a), without(b)) {

@@ -77,11 +77,35 @@ pub struct Extra {
     pub results: BTreeSet<crate::mesac::symtab::SEIndex>,
     /// Statements that could not be told apart by an ENABLE's range.
     pub spill: std::cell::Cell<bool>,
+    /// The module has no symbols: its text only has to say what the code does.
+    pub bare: bool,
     /// How to write it (ways.rs).
     pub way: super::ways::Way,
 }
 
-pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
+pub fn build(b: &[Block], extra: &Extra) -> Vec<A> { build_with(b, extra, 40) }
+
+/// The blocks with one more of an entry of a loop that has several.
+fn split(b: &[Block], order: &[usize], dom: &dyn Fn(usize, usize) -> bool) -> Option<Vec<Block>> {
+    // the blocks that go around without the jumps back to a loop's one start
+    let on = |k: usize| b[k].t.succs().into_iter().filter(move |&t| !dom(t, k));
+    let from = |k: usize| { let mut set = BTreeSet::new(); let mut st: Vec<usize> = on(k).collect(); while let Some(q) = st.pop() { if set.insert(q) { st.extend(on(q)); } } set };
+    let pos = |k: usize| order.iter().position(|&q| q == k);
+    let &k = order.iter().find(|&&k| on(k).any(|t| pos(t) <= pos(k)) && from(k).contains(&k))?;
+    let around: BTreeSet<usize> = from(k).into_iter().filter(|&q| from(q).contains(&k)).collect();
+    let entries: BTreeSet<usize> = order.iter().filter(|q| !around.contains(q)).flat_map(|&q| on(q)).filter(|t| around.contains(t)).collect();
+    if entries.len() < 2 { return None; }
+    let left = |e: usize| { let mut s = entries.clone(); s.remove(&e); s.extend(on(e).filter(|t| around.contains(t))); s.len() };
+    let &e = entries.iter().min_by_key(|&&e| (left(e), b[e].s.len(), e))?;
+    let mut to = b.to_vec();
+    let n = to.len();
+    to.push(b[e].clone());
+    for &q in order { if !around.contains(&q) { to[q].t.retarget(&mut |t| if t == e { n } else { t }); } }
+    Some(to)
+}
+
+/// `copies` is how many blocks may still be written twice.
+fn build_with(b: &[Block], extra: &Extra, copies: u32) -> Vec<A> {
     let n = b.len();
     let succ: Vec<Vec<usize>> = b.iter().map(|k| { let mut v = k.t.succs(); v.extend(&k.x); v }).collect();
     let order = rpo(&succ, &[0]);
@@ -105,6 +129,9 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
     }
     // loops: the blocks that reach a jump back
     let dom = |a: usize, mut c: usize| { loop { if a == c { return true; } if c == 0 || c == usize::MAX { return false; } c = idom[c]; } };
+    // (one entered in more than one place, where the compiler has made one of
+    // like ends: an entry is written twice)
+    if copies > 0 { if let Some(b) = split(b, &order, &dom) { return build_with(&b, extra, copies - 1); } }
     let mut loops: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
     for &k in &order {
         for &t in &succ[k] {
@@ -130,7 +157,7 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
         let mut out = None;
         // (what stands in the code among that of the loop is of the loop,
         // unless something after the loop goes there too)
-        for (&h, set) in &loops { if (set.contains(&at) || stands_in(b, h, at)) && !set.contains(&k) && (!stands_in(b, h, k) || pr[k].iter().any(|&q| !set.contains(&q) && !stands_in(b, h, q))) && out.map_or(true, |o: usize| loops[&o].len() < set.len()) { out = Some(h); } }
+        for (&h, set) in &loops { if (set.contains(&at) || stands_in(b, h, at) && !dom(at, h)) && !set.contains(&k) && (!stands_in(b, h, k) || pr[k].iter().any(|&q| !set.contains(&q) && !stands_in(b, h, q))) && out.map_or(true, |o: usize| loops[&o].len() < set.len()) { out = Some(h); } }
         if let Some(h) = out {
             // a lone RETURN can stay where it is
             let short = b[k].t.succs().is_empty() && forward == 1 && !(b[at].jumps && !b[at].s.is_empty() && !b[k].s.is_empty() && stands_in(b, h, at)) && b[k].s.len() <= 1 && !label[k]
@@ -142,6 +169,14 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
     for f in follow.iter_mut() { f.sort_by_key(|&k| pos[k]); }
     let c = Ctx { extra, b, follow, label, header, after, pos, early: Default::default(), tests: Default::default() };
     let mut v = c.node(0);
+    same_exits(&mut v);
+    // what a catch phrase goes to from code that was written twice: once more,
+    // around everything
+    for _ in 0..8 {
+        let Some(l) = unplaced(&v, &mut vec![]).filter(|&l| l < n) else { break };
+        let there = c.node(l);
+        v = vec![A::Block(l, v, there)];
+    }
     let rets = Ends { rets: b.iter().filter(|b| matches!(b.t, T::Ret(_))).map(|b| (b.pc, b.end)).collect(), tests: &c.tests };
     // where catch phrases still to be put in go, and from what pcs on
     let aims = |label: usize, a: &A| extra.enables.iter().any(|&(k, lo, hi)| {
@@ -194,6 +229,18 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
             while matches!(b.last(), Some(A::Block(l, ..)) if to.contains(l)) {
                 if let Some(A::Block(l, more, x)) = b.pop() { b.extend(more); around.push((l, x)); }
             }
+            // (also when that is in an inner ENABLE, which its end has no need of)
+            fn inner(v: &mut Vec<A>, to: &dyn Fn(usize) -> bool) -> Option<(usize, Vec<A>)> {
+                let Some(A::Enable(_, b)) = v.last_mut() else { return None };
+                let quiet = |x: &[A]| { let mut y = true; each(x, &mut |e| y &= !e.any(&mut |e| matches!(e, E::Call(_)))); y };
+                if matches!(b.last(), Some(A::Block(l, _, x)) if to(*l) && quiet(x)) {
+                    let Some(A::Block(l, more, x)) = b.pop() else { unreachable!() };
+                    b.extend(more);
+                    return Some((l, x));
+                }
+                inner(b, to)
+            }
+            while let Some(x) = inner(&mut b, &|l| to.contains(&l)) { around.push(x); }
             let e = A::Enable(k, vec![A::Catch(k, body.clone())].into_iter().chain(b).collect());
             around.into_iter().rev().fold(e, |e, (l, x)| A::Block(l, vec![e], x))
         });
@@ -205,9 +252,11 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
         }
         if wide {
             // the phrase goes to each part, or each call, that it is for
-            v = was;
+            v = was.clone();
             let mut n = 0;
-            if !by_parts(&mut v, k, (lo, hi), &body, &mut n) || n > 8 { extra.spill.set(true); }
+            let done = by_parts(&mut v, k, (lo, hi), &body, &mut n);
+            if !done && extra.bare { v = was; around(&mut v, k, (lo, hi), &body); }
+            if !done || n > 8 && !extra.bare { extra.spill.set(true); }
             single.push(k);
         }
     }
@@ -239,9 +288,49 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
     // one phrase is written the same everywhere
     for k in single {
         let mut first: Option<Vec<A>> = None;
-        phrases(&v, k, &mut |b| match &first { None => first = Some(b.to_vec()), Some(f) => if f != b { extra.spill.set(true); } });
+        phrases(&v, k, &mut |b| match &first { None => first = Some(b.to_vec()), Some(f) => if f != b && !extra.bare { extra.spill.set(true); } });
     }
     v
+}
+/// A label that a GO TO names and no block around it has.
+pub fn unplaced(v: &[A], within: &mut Vec<usize>) -> Option<usize> {
+    v.iter().find_map(|a| match a {
+        A::Goto(l) => Some(*l).filter(|l| !within.contains(l)),
+        A::Block(l, b, e) => {
+            within.push(*l);
+            let r = unplaced(b, within);
+            within.pop();
+            r.or_else(|| unplaced(e, within))
+        }
+        // (a phrase in a loop goes on with it so)
+        A::Loop(l, _, b) => { within.push(*l); let r = unplaced(b, within); within.pop(); r }
+        A::If(_, a, b) => unplaced(a, within).or_else(|| unplaced(b, within)),
+        A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => unplaced(b, within),
+        A::Select(_, arms, d) => arms.iter().find_map(|a| unplaced(&a.1, within)).or_else(|| unplaced(d, within)),
+        _ => None,
+    })
+}
+/// `BEGIN ... EXITS a => BEGIN GO TO b; EXITS b => ... END END`: one block,
+/// since catch phrases in it can go to `b` too.
+fn same_exits(v: &mut Vec<A>) {
+    for a in v.iter_mut() {
+        if let A::Block(l, b, e) = a {
+            while let [A::Block(k, inner, _)] = &e[..] {
+                if !matches!(&inner[..], [A::Goto(g)] if g == k) { break; }
+                let k = *k;
+                swap(b, &A::Goto(*l), &A::Goto(k), true);
+                *l = k;
+                let Some(A::Block(_, _, after)) = e.pop() else { break };
+                *e = after;
+            }
+        }
+        match a {
+            A::If(_, a, b) | A::Block(_, a, b) => { same_exits(a); same_exits(b); }
+            A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => same_exits(b),
+            A::Select(_, arms, d) => { for a in arms { same_exits(&mut a.1); } same_exits(d); }
+            _ => {}
+        }
+    }
 }
 /// A block's EXITS that lie in the code behind what follows the block: the
 /// block has all of that in it.
@@ -303,6 +392,26 @@ fn phrases(v: &[A], k: u32, f: &mut dyn FnMut(&[A])) {
     } }
 }
 
+/// Catch phrase `k` around all that has the calls at the pcs of its ENABLE,
+/// also where other calls are between them.
+fn around(v: &mut Vec<A>, k: u32, at: (usize, usize), body: &[A]) {
+    let hit = |a: &A| { let mut y = false; each(std::slice::from_ref(a), &mut |e| y |= e.any(&mut |e| matches!(e, E::Call(c) if (at.0..at.1).contains(&(c.pc as usize))))); y };
+    let hits: Vec<usize> = (0..v.len()).filter(|&i| hit(&v[i])).collect();
+    let (Some(&lo), Some(&hi)) = (hits.first(), hits.last()) else { return };
+    // (it leaves a block, or goes on with a loop, from the inside)
+    let out = |a: &A| matches!(a, A::Block(l, ..) | A::Loop(l, ..) if count(body, &A::Goto(*l)) > 0);
+    if lo == hi && has(&v[lo], &out) {
+        match &mut v[lo] {
+            A::Block(_, b, e) if b.iter().any(hit) && !e.iter().any(hit) => return around(b, k, at, body),
+            A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) if b.iter().any(hit) => return around(b, k, at, body),
+            _ => {}
+        }
+    }
+    let lo = (0..lo).rev().take_while(|&i| matches!(v[i], A::Catch(..))).last().unwrap_or(lo);
+    let part: Vec<A> = v.drain(lo..=hi).collect();
+    v.insert(lo, A::Enable(k, vec![A::Catch(k, body.to_vec())].into_iter().chain(part).collect()));
+}
+
 /// Several ENABLEs of the same catch phrase, around the statements of which
 /// all calls are at its pcs, and the phrase in calls that share a statement
 /// with others.
@@ -312,8 +421,9 @@ fn by_parts(v: &mut Vec<A>, k: u32, at: (usize, usize), body: &[A], n: &mut usiz
         each(std::slice::from_ref(a), &mut |e| e.count(&mut |e| if let E::Call(c) = e { if c.pc != 0 { if (at.0..at.1).contains(&(c.pc as usize)) { i += 1; } else { o += 1; } } }));
         (i, o)
     };
-    // the way out of a block that the phrase takes has to be around it
-    let own_exit = |a: &A| has(a, &|a| matches!(a, A::Block(k, ..) if count(body, &A::Goto(*k)) > 0));
+    // the way out of a block that the phrase takes has to be around it, and a
+    // loop that it goes on with
+    let own_exit = |a: &A| has(a, &|a| matches!(a, A::Block(k, ..) | A::Loop(k, ..) if count(body, &A::Goto(*k)) > 0));
     // (a statement goes with its own catch phrases)
     let mut units: Vec<Vec<A>> = vec![];
     let mut open = false;

@@ -24,6 +24,8 @@ pub struct LinkRef {
 }
 
 impl Unit {
+    /// Whether the listing leaves out some of the `n` words of code from word `wd` on.
+    pub fn hole(&self, wd: u32, n: u32) -> bool { let (a, b) = (wd as usize * 2, (wd + n) as usize * 2); self.holes.iter().any(|h| h.0 < b && a < h.1) }
     /// A procedure's name from a listing, or one made from its entry number.
     pub fn proc_name(&self, e: u32) -> String {
         match self.names.get(&(e as usize)) { Some(n) if !n.is_empty() && !n.starts_with('(') => n.clone(), _ => format!("Proc{e}") }
@@ -43,6 +45,8 @@ pub struct Unit {
     pub name: String,
     /// The module's code from its code base on.
     pub code: Vec<u8>,
+    /// The bytes of it that a listing leaves out, each stretch's start and end.
+    pub holes: Vec<(usize, usize)>,
     /// Byte pcs of the procedures, by entry index.
     pub entries: Vec<usize>,
     /// Procedure names by entry index, where they are known without symbols.
@@ -186,6 +190,11 @@ pub fn from_bcd(b: &Bcd, file: &str, syms: &[SymSource], want: Option<&str>) -> 
     v
 }
 
+/// Procedures that the entry vector doesn't have come after those it has.
+fn undeclared(entries: &mut Vec<usize>, names: &mut BTreeMap<usize, String>, more: Vec<usize>) {
+    for pc in more { names.insert(entries.len(), format!("ProcAt{pc:x}")); entries.push(pc); }
+}
+
 fn module_unit(b: &Bcd, m: &Module, file: &str, syms: &[SymSource]) -> Result<Unit> {
     let name = b.name(m.name);
     let (syms, sym_source) = match symbols_for(b, m, syms) { Some((s, n)) => (Some(s), n), None => (None, "no symbols".into()) };
@@ -203,10 +212,12 @@ fn module_unit(b: &Bcd, m: &Module, file: &str, syms: &[SymSource]) -> Result<Un
         exports.push(ExportRef { name: b.name(e.name) });
     }
     let source_file = b.file(b.source_file()).map(|f| b.name(f.name)).unwrap_or_default();
+    let (mut entries, mut names) = (b.entries(m.entries).iter().map(|&p| p as usize).collect::<Vec<_>>(), BTreeMap::new());
+    if syms.is_none() { let more = crate::disasm::undeclared(&code, &entries, false); undeclared(&mut entries, &mut names, more); }
     Ok(Unit {
-        name, code, links, syms, sym_source, exports,
-        entries: b.entries(m.entries).iter().map(|&p| p as usize).collect(),
-        names: BTreeMap::new(),
+        name, code, holes: vec![], links, syms, sym_source, exports,
+        entries,
+        names,
         imports: b.imports().iter().map(|i| b.name(i.name)).collect(),
         source: base_name(file),
         source_file,
@@ -234,8 +245,13 @@ pub fn from_listing(text: &str, file: &str, syms: &[SymSource], want: Option<&st
             if code.len() < l.pc + l.bytes.len() { code.resize(l.pc + l.bytes.len(), 0); }
             code[l.pc..l.pc + l.bytes.len()].copy_from_slice(&l.bytes);
         }
+        let mut told: Vec<(usize, usize)> = m.lines.iter().map(|l| (l.pc, l.pc + l.bytes.len())).collect();
+        told.sort_unstable();
+        told.push((code.len(), code.len()));
+        let (mut holes, mut to) = (vec![], 0);
+        for (a, b) in told { if a > to { holes.push((to, a)); } to = to.max(b); }
         let (mut entries, mut names, mut links) = (BTreeMap::new(), BTreeMap::new(), Vec::new());
-        let mut in_links = false;
+        let (mut in_links, mut more) = (false, Vec::new());
         for l in &lines[m.lineno.min(lines.len())..end.max(m.lineno).min(lines.len())] {
             let t = l.trim();
             if t.starts_with("-- links") { in_links = true; continue; }
@@ -244,6 +260,8 @@ pub fn from_listing(text: &str, file: &str, syms: &[SymSource], want: Option<&st
                 match link { Some((_, n)) => { links.push(parse_link(n)); continue }, None => in_links = false }
             }
             // entry 2: Insert   (fsi 1)   (pc 0xe)
+            // procedure 0x746   (fsi 3)   (pc 0x746): one that the entry vector doesn't have
+            if let Some(pc) = t.strip_prefix("procedure 0x").and_then(|r| usize::from_str_radix(r.split(' ').next()?, 16).ok()) { more.push(pc); continue; }
             let Some((k, rest)) = t.strip_prefix("entry ").and_then(|r| r.split_once(": ")) else { continue };
             let Ok(k) = k.parse::<usize>() else { continue };
             let name = rest.split_whitespace().next().unwrap_or("").to_string();
@@ -254,9 +272,11 @@ pub fn from_listing(text: &str, file: &str, syms: &[SymSource], want: Option<&st
         let mut imports: Vec<String> = Vec::new();
         for l in &links { if l.item.is_some() && !imports.contains(&l.module) { imports.push(l.module.clone()); } }
         let (st, sym_source) = match symbols_by_name(&m.name, syms) { Some((s, n)) => (Some(s), n), None => (None, "no symbols".into()) };
+        let mut entries: Vec<usize> = (0..n).map(|k| entries.get(&k).copied().unwrap_or(0)).collect();
+        if st.is_none() { undeclared(&mut entries, &mut names, more); }
         v.push((m.name.clone(), Ok(Unit {
-            name: m.name.clone(), code, links, imports, syms: st, sym_source,
-            entries: (0..n).map(|k| entries.get(&k).copied().unwrap_or(0)).collect(),
+            name: m.name.clone(), code, holes, links, imports, syms: st, sym_source,
+            entries,
             names,
             exports: Vec::new(),
             source: base_name(file),

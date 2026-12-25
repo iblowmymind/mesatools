@@ -40,6 +40,7 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
         again |= copies(p);
         again |= pairs(cx, p) | whole(p);
         again |= zones(cx, p);
+        if cx.sym.is_none() { again |= decided(p); }
         again |= thread(p);
         again |= shorts(cx, p);
         again |= diamonds(p, false);
@@ -434,6 +435,7 @@ fn reachable(cx: &Cx, p: &Proc) {
         for (_, _, f) in p.scope.levels.first().into_iter().flatten() { if f.sei == *v { t.extend(f.bit / 16..(f.bit + f.bits.max(1)).div_ceil(16)); } }
     });
     for b in &p.b { for (_, s) in &b.s { for e in s.exprs() { add(e); } if let S::Set(d, _) = s { add(d); } } for e in b.t.exprs() { add(e); } }
+    t.extend(p.reached.iter().copied());
     set_shared(Some(t));
 }
 
@@ -797,12 +799,19 @@ pub fn places(p: &mut Proc) {
 /// Unnamed frame words, which the compiler reuses, as one temporary for each
 /// set of assignments and uses that belong together.
 fn webs(cx: &Cx, p: &mut Proc) -> Result<()> {
+    let mut taken = p.reached.clone();
+    while webs_but(cx, p, &mut taken)? {}
+    Ok(())
+}
+/// All but the words `taken`.  True when more of them must be: nothing is
+/// done then.
+fn webs_but(cx: &Cx, p: &mut Proc, taken: &mut BTreeSet<u32>) -> Result<bool> {
     // words whose address is taken stay as they are
-    let mut taken = BTreeSet::new();
     // a catch phrase finds its signal there
     if matches!(p.kind, Kind::Catch(_)) { taken.extend([1, 2]); }
     for b in &p.b { visit(b, &mut |e| e.count(&mut |e| if let E::LA { lvl: 0, wd, v: 0 } = e { taken.insert(*wd); })); for (_, s) in &b.s { if let S::Set(d, _) = s { d.count(&mut |e| if let E::LA { lvl: 0, wd, v: 0 } = e { taken.insert(*wd); }); } } }
-    let is = |e: &E| -> Option<(u32, u32)> { match e { E::Loc { lvl: 0, wd, n, v: 0 } if !(*wd..wd + n).any(|w| taken.contains(&w)) => Some((*wd, *n)), _ => None } };
+    let known = taken.clone();
+    let is = |e: &E| -> Option<(u32, u32)> { match e { E::Loc { lvl: 0, wd, n, v: 0 } if !(*wd..wd + n).any(|w| known.contains(&w)) => Some((*wd, *n)), _ => None } };
     let dest = |d: &E| -> Option<(u32, u32, bool)> { match d { E::Bits { e, .. } => is(e).map(|(a, b)| (a, b, false)), d => is(d).map(|(a, b)| (a, b, true)) } };
     // definitions, numbered
     let mut defs: Vec<(u32, u32)> = vec![];
@@ -822,7 +831,7 @@ fn webs(cx: &Cx, p: &mut Proc) -> Result<()> {
     }
     let mut any = !defs.is_empty();
     if !any { for b in &p.b { visit(b, &mut |e| e.count(&mut |e| any |= is(e).is_some())); } }
-    if !any { return Ok(()); }
+    if !any { return Ok(false); }
     let pr = preds(&p.b);
     let mut inn: Vec<Map> = vec![Map::new(); n];
     loop {
@@ -868,6 +877,23 @@ fn webs(cx: &Cx, p: &mut Proc) -> Result<()> {
             if k < m { if let Some(&id) = ids.get(&(i, k)) { let (w, c) = defs[id]; let whole = matches!(&p.b[i].s[k].1, S::Set(d, _) if dest(d).is_some_and(|d| d.2)); for q in w..w + c { let e = now.entry(q).or_default(); if whole { e.clear(); } e.insert(id); } } }
         }
     }
+    // a word that is read though nothing sets it, or set though nothing reads it,
+    // is of the array or record before it whose address is given to something
+    if cx.sym.is_none() {
+        let mut bases = BTreeSet::new();
+        for b in &p.b { visit(b, &mut |e| e.count(&mut |e| if let E::LA { lvl: 0, wd, v: 0 } = e { bases.insert(*wd); })); for (_, s) in &b.s { if let S::Set(d, _) = s { d.count(&mut |e| if let E::LA { lvl: 0, wd, v: 0 } = e { bases.insert(*wd); }); } } }
+        let read: HashSet<usize> = uses.iter().map(|u| u.2).collect::<Vec<_>>().into_iter().map(|d| find(&mut up, d)).collect();
+        let mut odd: BTreeSet<u32> = none.keys().copied().collect();
+        for i in 0..defs.len() { if !read.contains(&find(&mut up, i)) { odd.extend(defs[i].0..defs[i].0 + defs[i].1); } }
+        let mut more = false;
+        // (what follows it at once may be of it too, set by whoever has the address)
+        let mut used: BTreeSet<u32> = BTreeSet::new();
+        let mut see = |e: &X| e.count(&mut |e| if let E::Loc { lvl: 0, wd, n, v: 0 } = e { used.extend(*wd..wd + n); });
+        for b in &p.b { for (_, s) in &b.s { for e in s.exprs() { see(e); } if let S::Set(d, _) = s { see(d); } } for e in b.t.exprs() { see(e); } }
+        for &b in &bases { let mut w = b + 1; while used.contains(&w) || taken.contains(&w) { more |= taken.insert(w); w += 1; } }
+        for w in odd { if let Some(&b) = bases.range(..w).next_back() { for q in b..=w { more |= taken.insert(q); } } }
+        if more { return Ok(true); }
+    }
     let mut span: HashMap<usize, (u32, u32)> = HashMap::new();
     for i in 0..defs.len() { let r = find(&mut up, i); let (w, c) = defs[i]; let e = span.entry(r).or_insert((w, w + c)); *e = (e.0.min(w), e.1.max(w + c)); }
     for (w, c, d) in &uses { let r = find(&mut up, *d); let e = span.entry(r).or_insert((*w, w + c)); *e = (e.0.min(*w), e.1.max(w + c)); }
@@ -904,7 +930,7 @@ fn webs(cx: &Cx, p: &mut Proc) -> Result<()> {
         for b in &p.b { for (_, s) in &b.s { if let S::Set(d, v) = s { if let E::Tmp { id, .. } = &**d { if cx.tmp_ty(*id) == 0 { let t = cx.ty(v); if t != 0 { if let Some(q) = cx.tmps.borrow_mut().get_mut(id) { q.ty = t; } } } } } } }
     }
     if p.b.len() > 5000 { bail!("too many blocks") }
-    Ok(())
+    Ok(false)
 }
 
 /// Drop the stores that put parameters in their variables.
@@ -1391,9 +1417,9 @@ fn zones(cx: &Cx, p: &mut Proc) -> bool {
                         let mut j = k + 1;
                         let mut sets = vec![];
                         while let Some((_, S::Set(q, v))) = b.s.get(j) {
-                            let E::Mem { p, off, n } = &**q else { break };
-                            let bit = ((1u32 << n) - 1) << off;
-                            if p != t || v.acts() || v.any(&mut |e| *e == **t || matches!(e, E::Mem { .. })) || *n != 1 || seen & bit != 0 || bit < seen { break; }
+                            let E::Mem { p, off: off @ 0..=15, n: n @ 1 } = &**q else { break };
+                            let bit = 1u32 << off;
+                            if p != t || v.acts() || v.any(&mut |e| *e == **t || matches!(e, E::Mem { .. })) || seen & bit != 0 || bit < seen { break; }
                             seen |= bit;
                             sets.push(x(E::Set(x(E::Mem { p: x(E::MsgPtr), off: *off, n: *n }), v.clone())));
                             j += 1;
@@ -1643,6 +1669,51 @@ fn narrows(p: &mut Proc) -> bool {
     }
     ch
 }
+/// What a test of constants says.
+fn truth(c: &E) -> Option<bool> {
+    let k = |e: &X| match &**e { E::K(k) => Some(*k as u32), E::KK(k) => Some(*k), _ => None };
+    match c {
+        E::Bin { op, num, w, a, b } => {
+            let (a, b) = (k(a)?, k(b)?);
+            let long = |k: u32| if *w == 1 { k as u16 as i16 as i64 } else { k as i32 as i64 };
+            let (a, b) = match (op, num) {
+                (Op::Eq | Op::Ne, n) if *n != Num::Real => (a as i64, b as i64),
+                (_, Num::Unsigned) => (a as i64, b as i64),
+                (_, Num::Signed) => (long(a), long(b)),
+                _ => return None,
+            };
+            Some(match op { Op::Eq => a == b, Op::Ne => a != b, Op::Lt => a < b, Op::Ge => a >= b, Op::Gt => a > b, Op::Le => a <= b, _ => return None })
+        }
+        E::Not(c) => truth(c).map(|t| !t),
+        E::AndIf(a, b) => match (truth(a), truth(b)) { (Some(false), _) => Some(false), (Some(true), t) => t, _ => None },
+        E::OrIf(a, b) => match (truth(a), truth(b)) { (Some(true), _) => Some(true), (Some(false), t) => t, _ => None },
+        _ => None,
+    }
+}
+
+/// Tests of constants, which come of a value that several ways leave on the
+/// stack for one test: `IF 0 # 0` is no statement of the source.  (With
+/// symbols the text has to give the same code again, and they stay.)
+fn decided(p: &mut Proc) -> bool {
+    fn known(e: &E) -> Option<X> {
+        match e {
+            E::Cond { c, a, b, .. } => truth(c).map(|t| if t { a.clone() } else { b.clone() }),
+            E::AndIf(a, b) => if truth(a) == Some(true) { Some(b.clone()) } else if truth(b) == Some(true) { Some(a.clone()) } else { None },
+            E::OrIf(a, b) => if truth(a) == Some(false) { Some(b.clone()) } else if truth(b) == Some(false) { Some(a.clone()) } else { None },
+            _ => None,
+        }
+    }
+    fn less(e: &X) -> X { match known(e) { Some(e) => less(&e), None => x(e.map(&mut less)) } }
+    let has = |e: &X| e.any(&mut |e| known(e).is_some());
+    let mut ch = false;
+    for b in p.b.iter_mut() {
+        for (_, s) in b.s.iter_mut() { if s.exprs().into_iter().any(has) { *s = s.map(&mut less); ch = true; } }
+        if b.t.exprs().into_iter().any(has) { b.t = b.t.map(&mut less); ch = true; }
+        if let T::If(c, a, d) = &b.t { if let Some(t) = truth(c) { b.t = T::Jump(if t { *a } else { *d }); ch = true; } }
+    }
+    ch
+}
+
 /// Jumps to jumps, and blocks with one way in and one way out.
 fn thread(p: &mut Proc) -> bool {
     let mut ch = false;

@@ -11,7 +11,7 @@
 
 use crate::bcd::*;
 use crate::words::*;
-use crate::{bootparm, config, unbind};
+use crate::{bootparm, config, disasm, unbind};
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -257,6 +257,77 @@ fn extract(img: &BootImage, ls: &LoadState, lb: &LoadedBcd, notes: &mut Vec<Stri
     Ok(out)
 }
 
+/// Listings of modules whose BCD isn't in the boot file, from what the load
+/// state has of them: their global frames and code.  The names are made up
+/// (M and the module's handle), and a procedure is there if the module's
+/// main body, another module's link, or a call or descriptor in the code
+/// leads to it.
+fn listings(img: &BootImage, ls: &LoadState, bcd: u16) -> (String, usize) {
+    // handle -> code base, of every module
+    let code_of: BTreeMap<u16, u32> = ls.gft.values().filter(|&&g| g != 0)
+        .filter_map(|&g| Some((g, ls.code_base(img, g)? & !1))).filter(|c| img.read(c.1).is_some()).collect();
+    // modules that are copies of one another have the same code; the first is listed
+    let mut first: BTreeMap<u32, u16> = BTreeMap::new();
+    let mine: std::collections::BTreeSet<u16> = ls.gft.iter().filter(|g| g.0.0 == bcd).map(|g| *g.1).collect();
+    for (&g, &cb) in &code_of { if mine.contains(&g) { first.entry(cb).or_insert(g); } }
+    let segment = |cb: u32| -> Vec<u16> { (0..0x8000).map_while(|k| img.read(cb + k)).collect() };
+    let code: BTreeMap<u32, (Vec<u16>, Vec<u8>)> = first.keys().map(|&cb| { let w = segment(cb); let b = to_bytes(&w); (cb, (w, b)) }).collect();
+    let frames: BTreeMap<u32, u16> = code_of.keys().filter_map(|&g| Some((ls.global_frame(img, g)?, g))).collect();
+    // a module's links are below its code, or below its global frame
+    let (overhead, word) = match ls.model { FrameModel::Gft => (2, 1), FrameModel::Mds => (4, 3) };
+    let links_of = |g: u16| -> Vec<(u16, u16)> {
+        let (Some(&cb), Some(gf)) = (code_of.get(&g), ls.global_frame(img, g)) else { return vec![] };
+        let n = img.read(cb).unwrap_or(0) & 0xFF;
+        let top = if img.read(gf - word).unwrap_or(0) & 1 != 0 { cb } else { gf - overhead };
+        (1..=n as u32).map_while(|k| Some((img.read(top - 2 * k)?, img.read(top - 2 * k + 1)?))).collect()
+    };
+    let to_module = |w: u16| code_of.keys().copied().find(|&g| ls.is_procedure_of(g, w) || ls.model == FrameModel::Mds && w == g + 1);
+    let mut entries: BTreeMap<u32, Vec<usize>> = code.iter().map(|(&cb, (w, _))| (cb, vec![w.get(2).copied().unwrap_or(0) as usize])).collect();
+    for &g in code_of.keys() {
+        for (w0, pc) in links_of(g) {
+            let Some(cb) = to_module(w0).map(|to| code_of[&to]) else { continue };
+            let (Some(e), Some((_, bytes))) = (entries.get_mut(&cb), code.get(&cb)) else { continue };
+            if !e.contains(&(pc as usize)) && disasm::sound(bytes, pc as usize) { e.push(pc as usize); }
+        }
+    }
+    for (cb, e) in entries.iter_mut() {
+        let more = disasm::undeclared(&code[cb].1, e, true);
+        e.extend(more);
+        e[1..].sort_unstable();
+    }
+    let name = |g: u16| format!("M{:04X}", code_of.get(&g).and_then(|cb| first.get(cb)).copied().unwrap_or(g));
+    let link = |(w0, w1): (u16, u16)| -> String {
+        if let Some(g) = to_module(w0) {
+            let known = entries.get(&code_of[&g]).and_then(|e| e.iter().position(|&pc| pc == w1 as usize));
+            return match known {
+                Some(k) => format!("{}.{k} (proc)", name(g)),
+                None if code.contains_key(&code_of[&g]) => format!("{}.{w1} (signal)", name(g)),
+                None => format!("{}At{w1:x} (proc)", name(g)),
+            };
+        }
+        let at = long(w0, w1);
+        if at < 4 || w1 == 0 { return "(unbound)".into(); }
+        match frames.range(..=at).next_back() {
+            Some((gf, &g)) if at - gf < 0x1000 => format!("{}g{} (variable)", name(g), at - gf),
+            _ => format!("V{at:X} (variable)"),
+        }
+    };
+    let mut out = String::new();
+    for (&cb, &g) in &first {
+        let (seg, _) = &code[&cb];
+        let others: Vec<String> = code_of.iter().filter(|(o, c)| **c == cb && **o != g).map(|(o, _)| format!("M{o:04X}")).collect();
+        if !others.is_empty() { let _ = writeln!(out, "-- the code is also that of {}", others.join(", ")); }
+        disasm::write_listing(&mut out, &disasm::Source {
+            name: name(g), names_from: "no BCD", names: &BTreeMap::new(),
+            code: &disasm::ModuleCode { seg, base: 0, length: 0 },
+            segment: format!("virtual memory at {cb:#x}"), framesize: None,
+            entries: entries[&cb].iter().map(|&e| e as u16).collect(),
+            links: links_of(g).into_iter().map(link).collect(),
+        }, &disasm::Options { octal: false, module: None });
+    }
+    (out, first.len())
+}
+
 fn bcd_title(b: &Bcd) -> String {
     let top = b.configs().into_iter().find(|c| c.parent == NULL_INDEX);
     match top {
@@ -276,12 +347,17 @@ pub fn unboot(boot: &Path, dir: &Path, split: bool) -> Result<String> {
     let _ = writeln!(summary, "-- {} data pages, {} self-backed pages, MDS {:#x}, start list {:#x}, load state {:#x}",
         img.count_data, img.backed_pages, img.mds, img.start_list, ls.va);
     let mut used = std::collections::HashSet::new();
+    let mut left_out: std::collections::BTreeSet<u16> = ls.gft.keys().map(|g| g.0).filter(|b| ls.bcds.iter().all(|lb| lb.index as u16 != *b)).collect();
     let mut loaded: Vec<Option<(Bcd, String)>> = (0..ls.bcds.len()).map(|_| None).collect();
     for lb in &ls.bcds {
         let mut notes = Vec::new();
         let words = match extract(&img, &ls, lb, &mut notes) {
             Ok(w) => w,
-            Err(e) => { let _ = writeln!(report, "bcd {} at {:#x}: {e:#}", lb.index, lb.base); continue; }
+            Err(e) => {
+                let _ = writeln!(report, "bcd {} at {:#x}: {e:#}", lb.index, lb.base);
+                left_out.insert(lb.index as u16);
+                continue;
+            }
         };
         let b = Bcd::parse(&words)?;
         let title = bcd_title(&b);
@@ -304,6 +380,15 @@ pub fn unboot(boot: &Path, dir: &Path, split: bool) -> Result<String> {
                 let _ = writeln!(report, "  unbound into {}/ ({} files)", sub.display(), r.lines().count());
             }
         }
+    }
+    // modules without a BCD: listings of their code
+    for bcd in left_out {
+        let (text, n) = listings(&img, &ls, bcd);
+        if n == 0 { continue; }
+        let path = dir.join(format!("bcd{bcd}.dis"));
+        std::fs::write(&path, text)?;
+        let _ = writeln!(report, "{}  ({n} modules, found through the load state)", path.display());
+        let _ = writeln!(summary, "-- bcd {bcd}: not in the boot file; bcd{bcd}.dis has the code of its {n} modules");
     }
     // The MakeBoot parameter file, and how to rebuild the boot file with it.
     let boot_stem = boot.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "boot".into());
@@ -391,5 +476,18 @@ mod tests {
     fn no_evidence_means_pilot_14() {
         let img = image(2, &[]);
         assert_eq!(state(&img, &[0x1a04]).model, FrameModel::Gft);
+    }
+
+    #[test]
+    fn modules_without_a_bcd_are_listed_from_their_code() {
+        // main (pc 10B) calls the procedure at 20B, which makes a descriptor of that at 30B
+        let code = [(2, 8), (4, 0x00ed), (5, 0x0010), (6, 0xef00), (8, 0x01db), (9, 0xce00), (10, 0x18a2), (11, 0xef00), (12, 0x01c1), (13, 0xef00)];
+        let img = image(3, &[(GFT_BASE >> 8, &[(0x04, 0x0040), (0x05, 0x0003), (0x06, 0x0000), (0x07, 0x0004)]), (0x300, &[]), (0x400, &code)]);
+        let (text, n) = listings(&img, &state(&img, &[4]), 0);
+        assert_eq!(n, 1);
+        for t in ["-- M0004  (no BCD)", "entry 0: MAIN   (fsi 0)   (pc 0x8)", "entry 1: entry1   (fsi 1)   (pc 0x10)", "entry 2: entry2   (fsi 1)   (pc 0x18)"] {
+            assert!(text.contains(t), "no {t}:\n{text}");
+        }
+        assert!(!text.contains("entry 3"), "{text}");
     }
 }
