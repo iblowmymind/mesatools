@@ -215,8 +215,8 @@ impl<'c, 'a> Ren<'c, 'a> {
     fn cast(&self, x: &V, want: Ty) -> Option<V> {
         if want == 0 || x.ty == 0 && x.addr.is_none() { return None; }
         let c = self.cx.casts.iter().find(|c| c.fits(self.s, x.ty, x.addr.map(|a| a.0), want))?;
-        if c.private { self.s.shares.borrow_mut().insert(c.module.clone()); }
-        self.s.used.borrow_mut().insert(c.module.clone());
+        if c.private { self.s.shares.borrow_mut().insert(self.s.in_directory(&c.module)); }
+        self.s.used.borrow_mut().insert(self.s.in_directory(&c.module));
         Some(fit(format!("{}.{}[{}]", c.module, c.name, x.s), PRIM, want))
     }
     fn loophole(&self, x: V, want: Ty) -> V {
@@ -481,7 +481,7 @@ impl<'c, 'a> Ren<'c, 'a> {
 
     /// The name of a number, if a constant that the text names has it.
     fn number(&self, w: &[u16]) -> Option<V> { if self.naming.get() { self.s.text_const(0, w).map(|n| v(n, PRIM, 0)) } else { None } }
-    fn konst(&self, t: Ty, k: u16) -> String { if let (true, Some(n)) = (t != 0 && self.s.is_num(t) && self.s.words(t) == 1, self.number(&[k])) { n.s } else if let Some(x) = self.const_words(t, &[k]) { x } else { self.s.const_text(t, k) } }
+    fn konst(&self, t: Ty, k: u16) -> String { if let (true, Some(n)) = (t != 0 && self.s.is_num(t) && self.s.words(t) == 1, self.number(&[k.wrapping_add(self.s.origin(t))])) { n.s } else if let Some(x) = self.const_words(t, &[k]) { x } else { self.s.const_text(t, k) } }
 
     /// A constant by its name in the interface that `t` is from.
     fn named(&self, t: Ty, w: &[u16]) -> Option<String> {
@@ -856,6 +856,29 @@ impl<'c, 'a> Ren<'c, 'a> {
         }
     }
 
+    /// `error = [handle[obsolete]]`, which looks at no more words of the record
+    /// than that variant has.
+    fn is_variant(&self, sign: &str, w: u32, a: &E, b: &E) -> Option<String> {
+        let s = self.s;
+        let k: Vec<u16> = match b { E::K(k) if w == 1 => vec![*k], E::KK(k) if w == 2 => vec![*k as u16, (*k >> 16) as u16], _ => return None };
+        let E::Mem { p, off, n } = a else { return None };
+        if *n != w { return None; }
+        let union = |t: Ty| t != 0 && s.tag(t) == tc::RECORD && s.words(t) > w && s.fields(t).iter().any(|f| s.tag(f.ty) == tc::UNION);
+        let (name, t) = if matches!(&**p, E::MsgPtr) {
+            let m = self.msg.borrow().clone();
+            let f = m.iter().find(|f| f.bit == *off as u32 * 16 && union(f.ty))?;
+            (self.id(f.sei), f.ty)
+        } else {
+            if self.cx.place(a, 0).is_some_and(|q| s.words(q.ty) == w && !union(q.ty) && s.tag(q.ty) != tc::UNION) { return None; }
+            (w + 1..=16).find_map(|n| {
+                let pl = self.cx.place(&E::Mem { p: p.clone(), off: *off, n }, 0).filter(|q| s.words(q.ty) == n && union(q.ty))?;
+                Some((self.place_text(&pl)?, pl.ty))
+            })?
+        };
+        let v = self.with_variant(t, w, &|off, n| Some(x(cat_e(k.get(off as usize..(off + n) as usize)?.iter().map(|&k| x(E::K(k))).collect()))))?;
+        Some(format!("{name} {sign} {v}"))
+    }
+
     fn relation(&self, op: Op, num: Num, w: u32, a: &X, b: &X) -> V {
         let (s, num) = (self.s, num.plain());
         if let (E::Bin { op: Op::Sub, num: n, w: super::lift::CMP, a: p, b: q }, E::K(0)) = (&**a, &**b) { return self.relation(op, *n, 2, p, q); }
@@ -888,6 +911,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             if s.words(ta) == w && s.words(tb) == w && if p && q { num == Num::Signed } else { num == Num::Unsigned } && s.same(ta, tb) { return fit(format!("{} {sign} {}", self.at(a, 0, REL + 1), self.at(b, ta, REL + 1)), REL, T_BOOL); }
         }
         if matches!(op, Op::Eq | Op::Ne) {
+            if let Some(t) = self.is_variant(sign, w, a, b) { return fit(t, REL, T_BOOL); }
             if ta == 0 { ta = tb; }
             let x = self.val(a, ta);
             if x.ty == 0 && x.addr.is_none() && !x.fits && w == 2 { return fit(format!("{} {sign} {}", self.long(a, REL + 1), self.long(b, REL + 1)), REL, T_BOOL); }
@@ -1198,7 +1222,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             Root::Var(id) => (self.id(*id), var_type(s, *id)),
             Root::Ptr(x) => {
                 let q = self.val(x, 0);
-                let (r, l) = s.referent(q.ty).or_else(|| s.referent(self.cx.ty(x)))?;
+                let (r, l) = s.referent(s.bare(q.ty)).or_else(|| s.referent(s.bare(self.cx.ty(x))))?;
                 ptr_long = Some(l || x.words() == 2);
                 (paren(&q, PRIM), r)
             }
@@ -1833,7 +1857,7 @@ impl<'c, 'a> Ren<'c, 'a> {
         if is_error(e) { self.val(e, 0).s } else { self.at(e, t, 1) }
     }
     /// Whether storage of this type can be left as it is.
-    fn voidable(&self, t: Ty) -> bool {
+    pub fn voidable(&self, t: Ty) -> bool {
         let s = self.s;
         s.voidable(t) && (s.tag(t) != tc::RECORD || s.fields(t).iter().all(|f| matches!(s.tag(f.ty), tc::UNION | tc::SEQUENCE) || s.field_voidable(f)))
     }
@@ -1862,8 +1886,8 @@ impl<'c, 'a> Ren<'c, 'a> {
                     if x.ty != 0 && s.type_text(x.ty) == p.text || p.num && x.fits { x.s } else { format!("LOOPHOLE[{}]", x.s) }
                 }).collect();
                 while let (Some(l), Some(p)) = (a.last(), i.params.get(a.len().wrapping_sub(1))) { if same_default(l, &p.default) { a.pop(); } else { break; } }
-                if i.private { s.shares.borrow_mut().insert(i.module.clone()); }
-                s.used.borrow_mut().insert(i.module.clone());
+                if i.private { s.shares.borrow_mut().insert(s.in_directory(&i.module)); }
+                s.used.borrow_mut().insert(s.in_directory(&i.module));
                 let t = format!("{}.{}{}", i.module, i.name, close(a.join(", ")));
                 v(t, PRIM, ty)
             }
@@ -2228,11 +2252,25 @@ impl<'c, 'a> Ren<'c, 'a> {
             E::Cat(v) if v.len() == 2 => format!("IN [{}..{}]", self.typed(&v[0], t, 1), self.typed(&v[1], t, 1)), E::KK(z) if self.s.words(t) == 1 => format!("IN [{}..{}]", self.typed(&E::K(*z as u16), t, 1), self.typed(&E::K((*z >> 16) as u16), t, 1)), _ => self.typed(k, t, REL + 1) }
     }
 
-    fn exits(&self, l: usize, h: &[A], ind: usize, last: bool) -> Vec<String> { self.hang(format!("EXITS L{l} =>"), h, ind, last, ";") }
+    /// A block's statements and all its exits, with those of a block that is
+    /// all there is in it.
+    fn with_exits(&self, l: usize, b: &[A], h: &[A], ind: usize, last: bool) -> Vec<String> {
+        let (mut b, mut hs) = (b, vec![(l, h)]);
+        while let [A::Block(l, c, h)] = b {
+            if hs.iter().any(|k| super::tree::count(h, &A::Goto(k.0)) > 0) { break; }
+            hs.push((*l, h));
+            b = c;
+        }
+        let mut v = self.block(b, ind, last);
+        for (i, (l, h)) in hs.into_iter().rev().enumerate() {
+            v.extend(if i == 0 { self.hang(format!("EXITS L{l} =>"), h, ind, last, ";") } else { self.hang(format!("L{l} =>"), h, ind + 1, last, ";") });
+        }
+        v
+    }
     /// The statements of a procedure, whose braces serve for a block around them.
     pub fn body(&self, a: &[A], ind: usize) -> Vec<String> {
         match a {
-            [A::Block(l, b, h)] => { let mut v = self.block(b, ind, true); v.extend(self.exits(*l, h, ind, true)); v }
+            [A::Block(l, b, h)] => self.with_exits(*l, b, h, ind, true),
             _ => self.block(a, ind, true),
         }
     }
@@ -2344,8 +2382,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             }
             A::Block(l, b, h) => {
                 let mut v = vec![format!("{pad}BEGIN")];
-                v.extend(self.block(b, ind, last));
-                v.extend(self.exits(*l, h, ind, last));
+                v.extend(self.with_exits(*l, b, h, ind, last));
                 v.push(format!("{pad}END;"));
                 v
             }
@@ -2868,7 +2905,7 @@ impl<'c, 'a> Ren<'c, 'a> {
     fn step_type(&self, p: &Place) -> Option<Ty> {
         let s = self.s;
         let mut t = match &p.root {
-            Root::Var(id) => var_type(s, *id), Root::Ptr(x) => s.referent(self.cx.ty(x))?.0, Root::Val(x) => self.cx.ty(x), Root::Desc(x) => s.descriptor(self.cx.ty(x))?.0,
+            Root::Var(id) => var_type(s, *id), Root::Ptr(x) => s.referent(s.bare(self.cx.ty(x)))?.0, Root::Val(x) => self.cx.ty(x), Root::Desc(x) => s.descriptor(self.cx.ty(x))?.0,
             Root::Rel(_, r) => s.referent(s.range_root(s.st.rel_offset_type(s.range_root(self.cx.ty(r)))))?.0,
         };
         for x in &p.sel {
@@ -3027,6 +3064,10 @@ impl<'c, 'a> Ren<'c, 'a> {
     /// A value of a type that this module has no name for.
     fn foreign(&self, e: &X) -> bool { matches!(&**e, E::Call(c) if matches!(c.to, Callee::Inline(k) if self.cx.inlines[k as usize].results.first().is_some_and(|r| r.ty == 0 && !r.num))) }
     fn call_results(&self, c: &Call) -> Vec<Field> {
+        if let Callee::Inline(k) = c.to {
+            let i = &self.cx.inlines[k as usize];
+            return if i.results.len() > 1 { i.fields() } else { vec![] };
+        }
         let t = match &c.to {
             Callee::Sys(0o41) => c.args.last().map_or(0, |d| self.cx.ty(d)),
             Callee::Sys(_) => 0,
@@ -3128,6 +3169,31 @@ impl<'c, 'a> Ren<'c, 'a> {
         format!(" ! {}", t.join(";\n").trim_start())
     }
 
+    /// The first or last field of a word of a signal's arguments `msg`, which
+    /// the code gets by shifting or masking the word.
+    fn message_bits(&self, e: &X, msg: &[Field]) -> X {
+        let part = |a: &X, pos: u32, size: u32| {
+            let E::Mem { p, off, n: 1 } = &**a else { return None };
+            if !matches!(&**p, E::MsgPtr) { return None; }
+            let at = off * 16 + pos;
+            let f = msg.iter().find(|f| f.bit <= at && at + size <= f.bit + f.bits)?;
+            let (sel, ty) = self.cx.inside(f.ty, (at - f.bit) as i64, size, &[], 0)?;
+            (!sel.is_empty() && ty != 0).then(|| x(E::Bits { e: a.clone(), pos: pos as _, size: size as _ }))
+        };
+        if let E::Bin { op, w: 1, a, b, .. } = &**e {
+            if let E::K(k) = &**b {
+                let s = *k as i16;
+                let y = match op {
+                    Op::Shift if (-15..0).contains(&s) => part(a, 0, (16 + s) as u32),
+                    Op::And if *k != 0 && *k != 0xFFFF && k & k.wrapping_add(1) == 0 => part(a, 16 - k.trailing_ones(), k.trailing_ones()),
+                    _ => None,
+                };
+                if let Some(y) = y { return y; }
+            }
+        }
+        x(e.map(&mut |k| self.message_bits(k, msg)))
+    }
+
     /// `Signal => statement; ...`
     fn phrase(&self, k: u32, ind: usize) -> Vec<String> {
         let Some(t) = self.catches.borrow().get(&k).cloned() else { self.bad(format!("catch phrase {k}")); return vec!["ANY => NULL".into()] };
@@ -3143,6 +3209,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                     if msg.is_empty() { msg = self.s.args(t, false).unwrap_or_default(); res = self.s.args(t, true).unwrap_or_default(); }
                 },
             }
+            let b = &super::tree::map(b, &mut |e| self.message_bits(e, &msg))[..];
             self.msg.replace(msg);
             self.results.replace(res);
             let head = format!("{} =>", names.join(", "));
@@ -3225,7 +3292,8 @@ fn by_signal(t: &[A]) -> Option<(Arms, Vec<A>)> {
     }
     let (ks, a, b) = match sig_test(c) { Some(k) => (k, a, b), None => (sig_test(&not(c))?, b, a) };
     let with = |v: &[A]| { let mut v = v.to_vec(); if falls(&v) { v.extend(rest.iter().cloned()); } v };
-    if !rest.is_empty() && falls(a) && falls(b) { return None; }
+    // (what the arm for the signal ends with is what any other gets: REJECT)
+    if !matches!(rest, [] | [A::Reject]) && falls(a) && falls(b) { return None; }
     let (a, b) = (with(a), with(b));
     let (mut arms, other) = by_signal(&b).unwrap_or((vec![], b));
     arms.insert(0, (ks, a));

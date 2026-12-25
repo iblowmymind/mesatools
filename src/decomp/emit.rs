@@ -115,6 +115,7 @@ pub fn module(u: &Unit) -> Output {
         if u.kept.borrow().inlines.is_none() { u.kept.borrow_mut().inlines = Some((cx.inlines.clone(), cx.casts.clone())); }
     }
     let (catch_pcs, enables) = catch_table(u);
+    cx.edges.replace(enables.iter().flat_map(|e| [e.lo, e.hi]).collect());
     let r = Ren::new(&cx, &s);
     let mut m = M { gstrings: Default::default(), u, s: &s, cx: &cx, r, catch_pcs, enables, failed: vec![], procs: 0, outside: Default::default(), inside: Default::default(), placed: Default::default(), texts: BTreeMap::new(), strs: Default::default(), caught: Default::default(), descs: Default::default(), locks: None };
     if u.syms.is_none() { m.bare() } else { m.module() }
@@ -254,8 +255,10 @@ impl<'c, 'a> M<'c, 'a> {
         en.sort_by_key(|e| (e.level, e.lo));
         ks.extend(en.iter().map(|e| e.catch));
         let mut phrases: Phrases = Phrases::new();
-        if !ks.is_empty() {
+        // (where one goes to can have more of them)
+        while ks.iter().any(|k| !phrases.contains_key(k)) {
             for &k in &ks {
+                if phrases.contains_key(&k) { continue; }
                 let Some(&pc) = self.catch_pcs.get(k as usize) else { bail!("catch phrase {k} is not in the catch table") };
                 let cb = lift::body_of(self.s, Kind::Catch(k));
                 let (t, _) = self.body(Kind::Catch(k), pc, cb, depth + 1, &levels)?;
@@ -267,6 +270,7 @@ impl<'c, 'a> M<'c, 'a> {
             let extra: Vec<usize> = extra.into_iter().collect();
             p = Lifter::lift(self.cx, kind, start, b, &extra)?;
             self.literals(&mut p, outer);
+            find(&p, &mut ks);
         }
         // which blocks their jumps come from
         if !ks.is_empty() {
@@ -363,6 +367,8 @@ impl<'c, 'a> M<'c, 'a> {
             if fs.is_empty() && block == 0 { continue; }
             // a name of something around it would hide that
             for f in &fs {
+                // (procedures in the block are written already, with the name it has)
+                if block != 0 && self.r.names.borrow().contains_key(&f.sei) { continue; }
                 let own = &p.scope.levels[0];
                 let wide = own.iter().filter(|o| o.2.sei == f.sei).map(|o| o.1.saturating_sub(o.0)).max().unwrap_or(0);
                 if f.name.is_empty() || !own.iter().any(|o| o.2.sei != f.sei && o.2.name == f.name && o.1.saturating_sub(o.0) > wide) { continue; }
@@ -1169,8 +1175,20 @@ impl<'c, 'a> M<'c, 'a> {
         t.retain(|a| !matches!(a, A::S(_, S::Set(d, v)) if matches!((&**d, &**v), (E::Glo { wd, .. }, E::KK(_) | E::K(_)) if self.cx.globals.iter().any(|g| g.bit == wd * 16 && s.under(g.ty) == s.under(T_CONDITION)))));
         let mut sorted = vars.to_vec();
         sorted.sort_by_key(|f| s.ids(s.outer_ctx()).iter().position(|&i| i == f.sei));
-        let (inits, n, with) = self.r.first_values(&sorted, &t);
+        let (mut inits, n, with) = self.r.first_values(&sorted, &t);
         let mut rest = t.split_off(n);
+        // a record that can't be left without a value has it where it is declared
+        for f in vars.iter().filter(|f| s.tag(f.ty) == tc::RECORD && !self.r.voidable(f.ty)) {
+            if inits.contains_key(&f.sei) { continue; }
+            let at = rest.iter().position(|a| matches!(a, A::S(_, S::Set(d, x)) if matches!(&**x, E::Row { t, .. } if *t != 0 && *t != NO_TYPE)
+                && matches!(&**d, E::Glo { wd, .. } if self.cx.globals.iter().any(|g| g.sei == f.sei && g.bit == wd * 16))));
+            let Some(at) = at else { continue };
+            let A::S(_, S::Set(_, x)) = rest.remove(at) else { continue };
+            let v = self.r.val(&x, 0);
+            let u = s.under(v.ty);
+            let whole = if u != 0 && s.tag(u) == tc::RECORD && s.st.rec_linked(u) { s.st.rec_link_type(u) } else { v.ty };
+            inits.insert(f.sei, format!(" ← {}{}", if v.s.starts_with('[') { s.type_text(whole) } else { String::new() }, v.s));
+        }
         // a module's own code can't RETURN: it goes to its end
         if matches!(rest.last(), Some(A::Ret(..))) { rest.pop(); }
         if tree::no_returns(&mut rest, p.b.len()) { rest = vec![A::Block(p.b.len(), rest, vec![])]; }

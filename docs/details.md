@@ -553,7 +553,7 @@ mesatools decompile Config.bcd -m Foo -s Foo.symbols
   tries other ways of writing the same thing (a RETURN or an ELSE, a statement
   after an IF or in its arms, a record as one value or part by part,
   `h.Get[x]` or `Interface.Get[h, x]`, statements that several paths share
-  written once or in each, `a < b` or `a IN [0..b)`, and about 40 more), and
+  written once or in each, `a < b` or `a IN [0..b)`, and about 50 more), and
   keeps one when the code gets closer to the original's. Then it tries
   some of them again to get the module's links and globals into the
   original's order, which depends on how often the source names each. At the end it says
@@ -595,6 +595,10 @@ A module that compiles can still have procedures that weren't written. Those
 whose source has errors that no other way of writing them avoids count as not
 written: 102 in mesa-archive and 14 in fx_sources. The
 procedures that were compiled again, compared with the original code:
+instructions, catch phrases and the ranges of the ENABLEs all have to match.
+Constants kept in the code are compared by what they hold, and procedures that
+are used as values by name, because where they are in the module depends on the
+other procedures.
 
 | Compiled again | mesa-archive | fx_sources |
 |---|---|---|

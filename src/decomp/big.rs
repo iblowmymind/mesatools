@@ -97,12 +97,13 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
             if n > MAX {
                 c2.n = n;
                 changed = true;
-                if let S::Set(q, _) = &p.b[i].s[k].1 {
+                if let S::Set(q, _) = &p.b[i].s[k].1.clone() {
                     let E::Tmp { id, .. } = &**q else { bail!("large results") };
                     let id = *id;
                     let new = cx.new_tmp(n, if r.len() == 1 { r[0].2.ty } else { 0 });
                     let E::Tmp { id: nid, .. } = &*new else { unreachable!() };
                     let nid = *nid;
+                    kept(p, i, k, q);
                     each_block(p, &mut |e| deref(e, id, nid, n));
                     for b in p.b.iter_mut() { b.s.retain(|(_, s)| ff_of(s) != Some(id)); }
                     to = Some(new);
@@ -117,6 +118,23 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The address of a result record, in `q` by statement `k` of block `i`, that
+/// is kept in a word of the frame until the record is freed: `q` for the word.
+fn kept(p: &mut Proc, i: usize, k: usize, q: &X) {
+    let word = |s: &S| match s { S::Set(d, _) => match &**d { E::Loc { lvl: 0, wd, n: 1, v: 0 } => Some(*wd), _ => None }, _ => None };
+    let Some(at) = p.b[i].s[k + 1..].iter().position(|(_, s)| matches!(s, S::Set(_, v) if v == q) && word(s).is_some()).map(|j| j + k + 1) else { return };
+    let w = word(&p.b[i].s[at].1).unwrap();
+    let frees = |s: &S| matches!(s, S::Do(e) if matches!(&**e, E::Inst { code, args, .. } if code[..] == [0o370, 0o13] && matches!(&*args[0], E::Loc { lvl: 0, wd, n: 1, v: 0 } if *wd == w)));
+    let to = [(w, q.clone())];
+    let here = p.b[i].s[at + 1..].iter().position(|(_, s)| frees(s) || word(s) == Some(w)).map(|j| j + at + 1);
+    match here {
+        Some(j) if frees(&p.b[i].s[j].1) => for (_, s) in &mut p.b[i].s[at + 1..=j] { *s = s.map(&mut |e| words_of(e, &to)); },
+        None if p.b.iter().flat_map(|b| &b.s).filter(|(_, s)| word(s) == Some(w)).count() == 1 && p.b.iter().any(|b| b.s.iter().any(|(_, s)| frees(s))) => each_block(p, &mut |e| words_of(e, &to)),
+        _ => return,
+    }
+    p.b[i].s.remove(at);
 }
 
 fn aliases(e: &X, same: &[(u32, X)]) -> X {

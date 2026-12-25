@@ -275,6 +275,11 @@ impl<'a> Sym<'a> {
         if u == 0 { return false; }
         match self.st.cons_tag(u) { tc::REF => self.st.ref_basing(u), tc::LONG => self.is_base(self.st.long_range_type(u)), _ => false }
     }
+    /// A record of one field as large as it (`RECORD [Handle]`) stands for that field.
+    pub fn bare(&self, mut t: Ty) -> Ty {
+        while self.tag(t) == tc::RECORD { match &self.fields(t)[..] { [f] if f.bit == 0 && self.words(f.ty) == self.words(t) => t = f.ty, _ => break } }
+        t
+    }
     /// What a pointer type points to, and whether it is long.
     pub fn referent(&self, t: Ty) -> Option<(Ty, bool)> {
         let u = self.under(t);
@@ -766,6 +771,15 @@ impl<'a> Sym<'a> {
     }
     pub fn includes(&self, n: &str) -> bool { self.alias.keys().any(|&m| self.st.ht_name(self.st.md_module_id(m)) == n) }
     pub fn imported(&self, n: &str) -> bool { self.import_names.values().any(|i| i == n || *i == self.before(n)) }
+    /// The included context of what the IMPORTS list names.
+    fn of_import(&self, c: CTXIndex) -> CTXIndex { if self.ctx_ok(c) && self.st.ctx_tag(c) == ctx_tag::IMPORTED { self.st.ctx_include_link(c) } else { c } }
+    /// What the IMPORTS list calls the interface really called `real`.
+    pub fn imported_as(&self, real: &str) -> Option<String> { self.import_names.iter().find(|(&c, _)| self.real_module(self.of_import(c)).as_deref() == Some(real)).map(|i| i.1.clone()) }
+    /// What the DIRECTORY calls the interface imported as `n`.
+    pub fn in_directory(&self, n: &str) -> String {
+        if self.alias.values().any(|a| a == n) { return n.into(); }
+        self.import_names.iter().find(|i| i.1 == n).and_then(|(&c, _)| self.dir_name(self.of_import(c))).unwrap_or(n.into())
+    }
     pub fn set_home(&mut self, n: &str) { self.home = Some(n.into()); }
     /// The real name of the module an included context is from.
     pub fn real_module(&self, c: CTXIndex) -> Option<String> { if !self.ctx_ok(c) || self.st.ctx_tag(c) != ctx_tag::INCLUDED { return None; } Some(self.st.ht_name(self.st.md_module_id(self.st.ctx_module(c)))) }
@@ -942,6 +956,8 @@ impl<'a> Sym<'a> {
             let t = st.id_type(c);
             if matches!(s.tag(t), tc::TRANSFER | tc::DEFINITION | tc::REAL) { continue; }
             let w = if st.id_extended(c) { let (k, x) = st.find_extension(c); if k != ext_type::VALUE { continue; } match s.tree_words(x, t, 0) { Some(w) => w, None => continue } } else { vec![st.id_value(c) as u16] };
+            // (a number of a range that doesn't begin at 0 is stored from its beginning)
+            let w = if let ([k], true) = (&w[..], s.is_num(t)) { vec![k.wrapping_add(s.origin(t))] } else { w };
             let ty = if s.is_num(t) { if !telling(&w) { continue; } Default::default() } else { match s.type_name(t) { Some(n) => n, None => continue } };
             all.entry((ty.0, ty.1, w)).or_default().push(match of { Some(m) => format!("{m}.{name}"), None => name });
         };
@@ -1230,5 +1246,6 @@ pub fn real_text(v: u32) -> String {
 /// Whether a number is hardly there twice by chance.
 fn telling(w: &[u16]) -> bool {
     let v = match w { [a] => *a as u32, [a, b] => (*b as u32) << 16 | *a as u32, _ => return false };
-    v > 10 && !v.is_power_of_two() && !(v + (v < u32::MAX) as u32).is_power_of_two() && !matches!(v, 100 | 1000 | 10000)
+    // (nor may a small number below 0 be another's name)
+    v > 10 && !(w.len() == 1 && v >= 0xFF00) && !v.is_power_of_two() && !(v + (v < u32::MAX) as u32).is_power_of_two() && !matches!(v, 100 | 1000 | 10000)
 }

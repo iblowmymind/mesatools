@@ -47,6 +47,8 @@ pub struct Cx<'a> {
     pub sym: Option<&'a Sym<'a>>,
     pub tmps: RefCell<HashMap<u32, Tmp>>,
     pub next_tmp: Cell<u32>,
+    /// Where the ENABLEs begin and end.
+    pub edges: RefCell<Vec<usize>>,
     /// Entry index to the procedure's id.
     pub procs: BTreeMap<u32, SEIndex>,
     /// Argument and result words of procedures without symbols.
@@ -116,7 +118,7 @@ impl<'a> Cx<'a> {
                 for o in [false, true] { if let Some(a) = s.args(t, o) { for f in a { let r = s.vars(s.st.id_ctx(f.sei)); for v in r { if !globals.iter().any(|g: &Field| g.sei == v.sei) { globals.push(v); } } } } }
             }
         }
-        Cx { u, sym, tmps: Default::default(), next_tmp: Cell::new(1), procs, shapes: Default::default(), nested: Default::default(), signals, globals, variants: Default::default(), ops: Default::default(), frame: Default::default(), chained: Default::default(), rows: Default::default(), apart: Cell::new(false), way: Default::default(), asked: Default::default(), entry: Cell::new(0), msg: Cell::new(0), inlines: vec![], casts: vec![] }
+        Cx { u, sym, tmps: Default::default(), next_tmp: Cell::new(1), edges: Default::default(), procs, shapes: Default::default(), nested: Default::default(), signals, globals, variants: Default::default(), ops: Default::default(), frame: Default::default(), chained: Default::default(), rows: Default::default(), apart: Cell::new(false), way: Default::default(), asked: Default::default(), entry: Cell::new(0), msg: Cell::new(0), inlines: vec![], casts: vec![] }
     }
     pub fn new_tmp(&self, n: u32, ty: Ty) -> X {
         let id = self.next_tmp.get();
@@ -229,7 +231,7 @@ impl<'a> Cx<'a> {
     pub fn result_ty(&self, c: &Call) -> Ty {
         let Some(s) = self.s() else { return 0 };
         match &c.to {
-            Callee::Inline(k) => self.inlines.get(*k as usize).and_then(|i| i.results.first()).map_or(0, |r| r.ty),
+            Callee::Inline(k) => self.inlines.get(*k as usize).filter(|i| i.results.len() == 1).map_or(0, |i| i.results[0].ty),
             Callee::Sys(k) => match *k {
                 0o41 | 0o40 => c.args.last().map_or(0, |d| self.one_result(self.ty(d))),
                 SYS_NEW => c.args.get(2).map_or(0, |_| 0),
@@ -390,7 +392,7 @@ impl<'a> Cx<'a> {
     fn mem_place(&self, p: &X, at: i64, bits: u32, extra: Vec<(X, u32)>, want: Ty) -> Option<Place> {
         let s = self.s()?;
         // (a long copy to or from what is short: `r ← p^`)
-        let p = match &**p { E::Lp(q) if bits > 32 && s.referent(self.ty(q)).is_some() => q, _ => p };
+        let p = match &**p { E::Lp(q) if bits > 32 && s.referent(s.bare(self.ty(q))).is_some() => q, _ => p };
         let (mut k, mut ts) = (0i64, vec![]);
         self.terms(p, 1, &mut k, &mut ts);
         let at = at + k * 16;
@@ -432,7 +434,7 @@ impl<'a> Cx<'a> {
                 }
                 _ => {}
             }
-            let t = self.ty(b);
+            let t = s.bare(self.ty(b));
             if t == 0 { continue; }
             if let Some((r, _)) = s.referent(t) {
                 // base[relative]

@@ -40,7 +40,7 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
         again |= pairs(cx, p) | whole(p);
         again |= zones(cx, p);
         again |= thread(p);
-        again |= shorts(p);
+        again |= shorts(cx, p);
         again |= diamonds(p, false);
         if !again { again = pull(p); }
         if !again { again = diamonds(p, true); }
@@ -1348,12 +1348,19 @@ fn zones(cx: &Cx, p: &mut Proc) -> bool {
                     if c.to == Callee::Sys(SYS_NEW) && c.args.len() == 2 && rec {
                         let rows = cx.rows.borrow();
                         let mut sets = vec![];
-                        let mut merged = 0;
+                        let (mut merged, mut copied) = (0, 0);
                         for (pc, s) in &b.s[k + 1..] {
                             let S::Set(q, v) = s else { break };
                             let base = match &**q { E::Bits { e, .. } => e, _ => q };
                             if !matches!(&**base, E::Mem { p, .. } if p == t) || v.any(&mut |e| *e == **t) || v.acts() { break; }
-                            let Some(r) = rows.get(pc) else { break };
+                            // (words that are copied, among fields stored one by one)
+                            let Some(r) = rows.get(pc) else {
+                                if !matches!((&**q, &**v), (E::Mem { n: 3.., .. }, E::Mem { n: 3.., .. } | E::Loc { n: 3.., .. } | E::Glo { n: 3.., .. } | E::Code { n: 3.., .. })) { break; }
+                                sets.push(x(E::Set(q.clone(), v.clone())));
+                                copied += 1;
+                                continue;
+                            };
+                            copied = 0;
                             // (a variable: it was loaded again, for a statement of its own)
                             if matches!(&*r.p, E::Loc { v: 1.., .. }) { break; }
                             // (all of it can have been made one value)
@@ -1367,6 +1374,7 @@ fn zones(cx: &Cx, p: &mut Proc) -> bool {
                             } else { sets.push(x(E::Set(q.clone(), v.clone()))); }
                             if !r.keep { break; }
                         }
+                        sets.truncate(sets.len() - copied);
                         let fits = || {
                             let s = cx.sym?;
                             let r = s.referent(cx.ty(t))?.0;
@@ -1589,6 +1597,8 @@ fn thread(p: &mut Proc) -> bool {
         if !live[i] { continue; }
         while let T::Jump(j) = p.b[i].t {
             if j == i || j == 0 || pr[j].len() != 1 || pr[j][0] != i && !p.b[j].s.is_empty() && false || keep.contains(&j) || p.b[i].x != p.b[j].x { break; }
+            // `EXIT` after the last statement of an arm, and what follows the loop
+            if p.b[i].jumps && !p.b[i].s.is_empty() && !(p.b[j].s.is_empty() && matches!(p.b[j].t, T::Ret(_))) && p.b.iter().any(|h| h.pc < p.b[i].pc && p.b[i].end < h.back && h.back < p.b[j].pc) { break; }
             if !pr[j].iter().all(|&q| q == i) { // merged already: its only pred was folded into i
                 break;
             }
@@ -1606,7 +1616,7 @@ fn thread(p: &mut Proc) -> bool {
 }
 
 /// `IF a THEN IF b ...` that share an outcome: AND and OR.
-fn shorts(p: &mut Proc) -> bool {
+fn shorts(cx: &Cx, p: &mut Proc) -> bool {
     let (pr, live) = (preds(&p.b), reach(&p.b));
     for i in 0..p.b.len() {
         let T::If(c, a, b) = p.b[i].t.clone() else { continue };
@@ -1614,6 +1624,8 @@ fn shorts(p: &mut Proc) -> bool {
             if k == i || k == 0 || pr[k].len() != 1 || pr[k][0] != i || p.b[k].s.len() > 1 || p.b[k].x != p.b[i].x || p.b.iter().any(|q| q.x.contains(&k)) { continue; }
             let T::If(mut d, da, db) = p.b[k].t.clone() else { continue };
             if da == k || db == k { continue; }
+            // (an ENABLE begins or ends between the two)
+            if cx.edges.borrow().iter().any(|&e| p.b[i].end < e && e <= p.b[k].end) { continue; }
             // `IF a OR (v ← f[]) = NIL THEN x ELSE y`: x stands before y
             if let Some((_, s)) = p.b[k].s.first() {
                 let S::Set(v, e) = s else { continue };
@@ -1920,10 +1932,9 @@ fn split_tmp(p: &mut Proc, at: &[usize], id: u32) {
     }
 }
 
-/// The parts of a call's results stored one by one: `[a, b] ← f[]`.
 /// A call's several results, each in a temporary of its own.
 fn split(cx: &Cx, p: &mut Proc) {
-    let Some(s) = cx.sym else { return };
+    if cx.sym.is_none() { return; }
     let (_, d) = counts(p);
     let live = reach(&p.b);
     // the calls that a value is one of
@@ -1940,17 +1951,17 @@ fn split(cx: &Cx, p: &mut Proc) {
             let S::Set(t, c) = p.b[i].s[k].1.clone() else { continue };
             let (E::Tmp { id, n }, Some(of)) = (&*t, calls(&c)) else { continue };
             if *n < 2 { continue; }
-            let results = |call: &Call| -> Option<Vec<super::sym::Field>> {
-                let fs = s.args(xfer(cx, call)?, true)?;
-                (fs.len() > 1 && fs.iter().map(|f| s.words(f.ty)).sum::<u32>() == *n).then_some(fs)
+            let several = |call: &Call| -> Option<Vec<super::sym::Field>> {
+                let fs = results(cx, call)?;
+                (fs.len() > 1 && fs.iter().map(|f| f.bits / 16).sum::<u32>() == *n).then_some(fs)
             };
-            let Some(fs) = results(of[0]) else { continue };
+            let Some(fs) = several(of[0]) else { continue };
             // every call that sets it has results of the same sizes
-            let sizes = |fs: &[super::sym::Field]| fs.iter().map(|f| s.words(f.ty)).collect::<Vec<_>>();
+            let sizes = |fs: &[super::sym::Field]| fs.iter().map(|f| f.bits / 16).collect::<Vec<_>>();
             let mut sets: Vec<(usize, usize)> = vec![];
-            for (i, b) in p.b.iter().enumerate().filter(|b| live[b.0]) { for (k, (_, st)) in b.s.iter().enumerate() { if let S::Set(u, c) = st { if *u == t && calls(c).is_some_and(|c| c.iter().all(|c| results(c).is_some_and(|f| sizes(&f) == sizes(&fs)))) { sets.push((i, k)); } } } }
+            for (i, b) in p.b.iter().enumerate().filter(|b| live[b.0]) { for (k, (_, st)) in b.s.iter().enumerate() { if let S::Set(u, c) = st { if *u == t && calls(c).is_some_and(|c| c.iter().all(|c| several(c).is_some_and(|f| sizes(&f) == sizes(&fs)))) { sets.push((i, k)); } } } }
             if d.get(id) != Some(&(sets.len() as u32)) { continue; }
-            let parts: Vec<(u32, u32, X)> = fs.iter().map(|f| { let w = s.words(f.ty); (f.bit / 16, w, cx.new_tmp(w, f.ty)) }).collect();
+            let parts: Vec<(u32, u32, X)> = fs.iter().map(|f| { let w = f.bits / 16; (f.bit / 16, w, cx.new_tmp(w, f.ty)) }).collect();
             let id = *id;
             fn go(e: &X, id: u32, parts: &[(u32, u32, X)]) -> X {
                 let (off, n) = match &**e { E::Sub { e, off, n } if matches!(&**e, E::Tmp { id: i, .. } if *i == id) => (*off, *n), E::Tmp { id: i, n } if *i == id => (0, *n), _ => (0, 0) };
@@ -1973,9 +1984,9 @@ fn split(cx: &Cx, p: &mut Proc) {
         let S::Set(d, v) = &*st else { continue };
         let E::Sub { e, off, n } = &**v else { continue };
         let E::Call(c) = &**e else { continue };
-        if xfer(cx, c).and_then(|t| s.args(t, true)).is_some_and(|f| f.len() > 1 && f.iter().any(|f| f.name.is_empty())) { *st = S::Extract(vec![(Some(d.clone()), *off, *n)], e.clone()); }
+        if results(cx, c).is_some_and(|f| f.len() > 1 && f.iter().any(|f| f.name.is_empty())) { *st = S::Extract(vec![(Some(d.clone()), *off, *n)], e.clone()); }
     } }
-    fields(cx, s, p);
+    fields(cx, p);
     // results nobody takes, and variables that take them
     let (u, _) = counts(p);
     for b in p.b.iter_mut() {
@@ -2006,16 +2017,15 @@ fn split(cx: &Cx, p: &mut Proc) {
 }
 
 /// Results stored in other pieces than the fields they are: whole ones.
-fn fields(cx: &Cx, s: &super::sym::Sym, p: &mut Proc) {
+fn fields(cx: &Cx, p: &mut Proc) {
     for b in p.b.iter_mut() {
         let mut k = 0;
         while k < b.s.len() {
             k += 1;
             let (pc, S::Extract(ds, c)) = b.s[k - 1].clone() else { continue };
             let E::Call(call) = &*c else { continue };
-            let Some(ty) = xfer(cx, call) else { continue };
-            let Some(fs) = s.args(ty, true) else { continue };
-            let fs: Vec<(u32, u32, u32)> = fs.iter().map(|f| (f.bit / 16, s.words(f.ty), f.ty)).collect();
+            let Some(fs) = results(cx, call) else { continue };
+            let fs: Vec<(u32, u32, u32)> = fs.iter().map(|f| (f.bit / 16, f.bits / 16, f.ty)).collect();
             if ds.iter().all(|d| fs.iter().any(|f| f.0 == d.1 && f.1 == d.2)) { continue; }
             let mut out: Vec<(Option<X>, u32, u32)> = vec![];
             let mut after = vec![];
@@ -2041,6 +2051,16 @@ fn fields(cx: &Cx, s: &super::sym::Sym, p: &mut Proc) {
         }
     }
 }
+/// The parts of calls of INLINE procedures that have several results.
+pub fn unpack(cx: &Cx, p: &mut Proc) {
+    let many = |e: &X| e.any(&mut |e| matches!(e, E::Call(c) if matches!(c.to, Callee::Inline(k) if cx.inlines[k as usize].results.len() > 1)));
+    if p.b.iter().any(|b| b.s.iter().any(|s| s.1.exprs().into_iter().any(many)) || b.t.exprs().into_iter().any(many)) { split(cx, p); extracts(cx, p); }
+}
+/// The results of a call.
+fn results(cx: &Cx, call: &Call) -> Option<Vec<super::sym::Field>> {
+    if let Callee::Inline(k) = call.to { return cx.inlines.get(k as usize).map(|i| i.fields()); }
+    cx.sym?.args(xfer(cx, call)?, true)
+}
 /// The type of the procedure (or signal) called.
 fn xfer(cx: &Cx, call: &Call) -> Option<u32> {
     Some(match &call.to { Callee::Sys(0o41) => call.args.last().map_or(0, |d| cx.ty(d)), Callee::Sys(_) => return None, Callee::Value(p) if matches!(&**p, E::Call(j) if j.to == Callee::Sys(0o53)) => { let E::Call(j) = &**p else { return None }; cx.ty(&j.args[0]) } to => cx.callee_type(to) })
@@ -2057,7 +2077,7 @@ fn returned(cx: &Cx, p: &mut Proc) {
         if *n < 2 || d.get(id) != Some(&1) || u.get(id) != Some(&(v.len() as u32)) { continue; }
         let Some((_, S::Set(t, c))) = b.s.last() else { continue };
         if **t != all { continue; }
-        let Some(fs) = several(c).and_then(|c| s.args(xfer(cx, c)?, true)) else { continue };
+        let Some(fs) = several(c).and_then(|c| results(cx, c)) else { continue };
         if fs.len() < 2 || fs.iter().map(|f| s.words(f.ty)).sum::<u32>() != *n { continue; }
         b.t = T::Ret(vec![c.clone()]);
         b.s.pop();
@@ -2069,6 +2089,7 @@ fn several(e: &E) -> Option<&Call> {
     match e { E::Call(c) if c.n > 0 => Some(c), E::Cond { a, b, .. } => several(a).or_else(|| several(b)), E::Case { arms, other, .. } => arms.iter().find_map(|a| several(&a.1)).or_else(|| several(other)), _ => None }
 }
 
+/// The parts of a call's results stored one by one: `[a, b] ← f[]`.
 fn extracts(cx: &Cx, p: &mut Proc) {
     let (u, d) = counts(p);
     for b in p.b.iter_mut() {
@@ -2093,7 +2114,7 @@ fn extracts(cx: &Cx, p: &mut Proc) {
             parts.sort_by_key(|p| p.1);
             if parts.windows(2).any(|w| w[0].1 + w[0].2 > w[1].1) { continue; }
             if !matches!(&**c, E::Call(_)) {
-                let Some(fs) = cx.sym.and_then(|s| s.args(xfer(cx, from)?, true)) else { continue };
+                let Some(fs) = results(cx, from) else { continue };
                 if fs.len() < 2 || !parts.iter().all(|q| fs.iter().any(|f| f.bit == q.1 * 16 && f.bits == q.2 * 16)) { continue; }
             }
             let c = c.clone();

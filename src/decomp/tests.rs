@@ -359,3 +359,150 @@ fn catch_phrases() {
     assert_eq!((same, of), (5, 5), "{}", o.text);
     for t in ["UNWIND => NULL", "ENABLE Trouble", "Stop =>"] { assert!(o.text.contains(t), "no {t}:\n{}", o.text); }
 }
+
+/// ENABLEs in loops, blocks with exits, and results too large for the stack.
+#[test]
+fn enables_and_exits() {
+    const TEXT: &str = "Test: MONITOR = BEGIN
+  E: SIGNAL [r: CARDINAL] = CODE;
+  F: ERROR [r: Kind] = CODE;
+  Kind: TYPE = RECORD [SELECT tag: * FROM one => [n: [0..9]], two => [a, b: CARDINAL], ENDCASE];
+  Big: TYPE = ARRAY [0..19] OF CARDINAL;
+  c: CONDITION;
+  done: BOOLEAN ← FALSE;
+  big: Big;
+  G: PROCEDURE [a: CARDINAL] RETURNS [CARDINAL] = {
+    IF a > 90 THEN ERROR F[[one[3]]];
+    IF a > 9 THEN SIGNAL E[a];
+    RETURN[a + 1];
+    };
+  Large: PROCEDURE [a: CARDINAL] RETURNS [b: Big] = {b ← ALL[a]};
+  Wait: ENTRY PROCEDURE [a: CARDINAL] = {
+    s: CARDINAL ← G[a];
+    WHILE s = 3 DO
+      ENABLE ABORTED => LOOP;
+      IF G[1] > a THEN {s ← G[2]; EXIT};
+      WAIT c;
+      s ← G[s];
+      ENDLOOP;
+    NOTIFY c;
+    };
+  Until: PROCEDURE [a: CARDINAL] = {
+    s: CARDINAL ← G[a];
+    UNTIL done DO
+      ENABLE UNWIND => {done ← TRUE; IF s = 1 THEN s ← G[1]};
+      b: CARDINAL ← G[s];
+      s ← s + b;
+      IF s > 100 THEN EXIT;
+      s ← G[s];
+      ENDLOOP;
+    s ← G[1];
+    };
+  Twice: PROCEDURE [a: CARDINAL] = {
+    DO
+      ENABLE E => {a ← 3; EXIT};
+      IF G[a] # 7 THEN EXIT;
+      a ← G[1];
+      ENDLOOP;
+    WHILE a = 3 DO
+      ENABLE E => LOOP;
+      a ← G[2];
+      ENDLOOP;
+    };
+  Ways: PROCEDURE [a: CARDINAL] = {
+    BEGIN
+    ENABLE {
+      E => GO TO bad;
+      F => IF r = [one[3]] THEN GO TO worse};
+    IF G[a] = 1 THEN GO TO worse;
+    a ← G[2];
+    IF a = 5 THEN GO TO bad;
+    a ← G[a];
+    EXITS
+      bad => {done ← TRUE; a ← 1};
+      worse => a ← 2;
+    END;
+    [] ← G[a];
+    };
+  Again: PROCEDURE [a: CARDINAL] RETURNS [CARDINAL] = {
+    [] ← G[a ! E => GO TO bad];
+    IF a = 3 THEN RETURN[1];
+    RETURN[2];
+    EXITS bad => {[] ← G[a ! E => CONTINUE]; RETURN[1]};
+    };
+  Copy: PROCEDURE [a: CARDINAL] = {big ← Large[a]; done ← Large[a][3] = 7};
+  Wait[1]; Until[1]; Twice[1]; Ways[Again[1]]; Copy[1];
+  END.
+";
+    let first = compile(TEXT);
+    let b = Bcd::parse(&to_words(&first)).unwrap();
+    let u = input::from_bcd(&b, "Test.bcd", &[], None).remove(0).1.unwrap();
+    let (o, same, of) = super::ways::checked(&u, &first).unwrap();
+    assert_eq!((same, of), (9, 9), "{}", o.text);
+    for t in ["WHILE s = 3 DO", "WHILE NOT done DO", "r # [one[n: 3]]", "big ← Large[a]"] { assert!(o.text.contains(t), "no {t}:\n{}", o.text); }
+    assert!(!o.text.contains("zFF"), "{}", o.text);
+}
+
+/// INLINE procedures that store several results or test what an address is of,
+/// from an interface imported by a short name; a record that only holds a
+/// handle; and what a loop does before its EXIT.
+#[test]
+fn streams() {
+    const STREAMS: &str = "Streams: DEFINITIONS = BEGIN
+  Why: TYPE = {normal, end};
+  Handle: TYPE = LONG POINTER TO Object;
+  Object: TYPE = RECORD [options: CARDINAL, get: PROCEDURE [s: Handle, n, options: CARDINAL] RETURNS [count: CARDINAL, why: Why, sst: CARDINAL]];
+  Source: TYPE = RECORD [Handle];
+  Body: TYPE = RECORD [bytes: LONG POINTER, offset, limit: CARDINAL];
+  Reader: TYPE = LONG POINTER TO Body;
+  Get: PROCEDURE [s: Handle, n: CARDINAL] RETURNS [count: CARDINAL, why: Why, sst: CARDINAL] = INLINE {[count, why, sst] ← s.get[s, n, s.options]};
+  Empty: PROCEDURE [r: Reader] RETURNS [BOOLEAN] = INLINE {RETURN[IF r = NIL THEN TRUE ELSE r.limit = r.offset]};
+  Next: PROCEDURE [r: Reader] RETURNS [CARDINAL];
+  END.
+";
+    const USER: &str = "DIRECTORY
+  Streams USING [Body, Empty, Get, Next, Object, Handle, Reader, Source, Why];
+Test: PROGRAM IMPORTS S: Streams = BEGIN
+  total: CARDINAL ← 0;
+  Copy: PROCEDURE [s: Streams.Source] = {
+    why: Streams.Why ← normal;
+    n: CARDINAL ← 0;
+    WHILE why = normal DO
+      [n, why, ] ← S.Get[s, 512];
+      total ← total + n;
+      ENDLOOP;
+    };
+  Count: PROCEDURE [r: Streams.Reader] = {
+    b: Streams.Body ← r^;
+    IF S.Empty[r] THEN total ← 0;
+    WHILE NOT S.Empty[@b] DO total ← total + S.Next[@b]; ENDLOOP;
+    };
+  Find: PROCEDURE [s: Streams.Handle, k: CARDINAL] = {
+    t: Streams.Handle;
+    DO
+      IF s.options = 3 THEN {t ← LOOPHOLE[s.get]; EXIT};
+      k ← S.Next[NIL] + k;
+      s ← LOOPHOLE[s.get];
+      ENDLOOP;
+    total ← t.options + k;
+    };
+  Copy[[NIL]]; Count[NIL]; Find[NIL, 1];
+  END.
+";
+    let dir = std::env::temp_dir().join(format!("mesatools-streams-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let build = |text: &str, name: &str| {
+        let opts = mesac::Options { source_name: format!("{name}.mesa"), object_name: format!("{name}.bcd"), search: vec![dir.clone()], ..Default::default() };
+        let o = mesac::compile(&source_bytes(text), &opts).unwrap();
+        o.object.unwrap_or_else(|| panic!("{}\n{text}", o.log))
+    };
+    std::fs::write(dir.join("Streams.bcd"), build(STREAMS, "Streams")).unwrap();
+    let first = build(USER, "Test");
+    let b = Bcd::parse(&to_words(&first)).unwrap();
+    let u = input::from_bcd(&b, "Test.bcd", &[], None).remove(0).1.unwrap();
+    let r = super::ways::checked(&input::Unit { search: vec![dir.clone()], ..u }, &first);
+    let _ = std::fs::remove_dir_all(&dir);
+    let (o, same, of) = r.unwrap();
+    for t in ["[n, why] ← S.Get[s, ", "IF S.Empty[r] THEN", "WHILE NOT S.Empty[@b] DO"] { assert!(o.text.contains(t), "no {t}:\n{}", o.text); }
+    assert_eq!((same, of), (4, 4), "{}", o.text);
+}
