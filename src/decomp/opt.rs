@@ -836,7 +836,7 @@ fn webs(cx: &Cx, p: &mut Proc) -> Result<()> {
     let mut tmp: HashMap<usize, X> = HashMap::new();
     let mut rep = |r: usize, w: u32, c: u32| -> X {
         let (lo, hi) = span[&r];
-        let t = tmp.entry(r).or_insert_with(|| cx.new_tmp(hi - lo, 0)).clone();
+        let t = tmp.entry(r).or_insert_with(|| { let t = cx.new_tmp(hi - lo, 0); if let E::Tmp { id, .. } = &*t { cx.tmp_at.borrow_mut().insert(*id, lo); } t }).clone();
         x(sub_e(t, w - lo, c))
     };
     fn walk(e: &X, f: &mut dyn FnMut(&E) -> Option<X>) -> X { if let Some(r) = f(e) { return r; } x(e.map(&mut |k| walk(k, f))) }
@@ -1473,7 +1473,7 @@ pub fn counted(e: &X, n: &X) -> bool {
     match (&**e, &**n) { (E::K(e), E::K(n)) => *n > 0 && *e == n.wrapping_add(1), (E::Bin { op: Op::Add, a, b, .. }, _) => a == n && matches!(&**b, E::K(1)), _ => false }
 }
 /// Whether `e` is the words of a string's body for `n` characters.
-fn string_room(e: &X, n: &X) -> bool {
+pub fn string_room(e: &X, n: &X) -> bool {
     let E::Bin { op: Op::Add, a, b, .. } = &**e else { return false };
     let E::Bin { op: half, a: h, b: by, .. } = &**a else { return false };
     let E::Bin { op: Op::Add, a: m, b: one, .. } = &**h else { return false };

@@ -47,6 +47,8 @@ pub struct Cx<'a> {
     pub sym: Option<&'a Sym<'a>>,
     pub tmps: RefCell<HashMap<u32, Tmp>>,
     pub next_tmp: Cell<u32>,
+    /// The first frame word of those that are variables of the frame.
+    pub tmp_at: RefCell<HashMap<u32, u32>>,
     /// Where the ENABLEs begin and end.
     pub edges: RefCell<Vec<usize>>,
     /// Entry index to the procedure's id.
@@ -60,6 +62,8 @@ pub struct Cx<'a> {
     /// Variant known for a pointer or variable, by its text: (name in the
     /// arm, case).
     pub variants: RefCell<Vec<(String, String, SEIndex)>>,
+    /// The place looked for is a byte that the code has an index for.
+    byte: Cell<bool>,
     /// Machine instructions the text uses as procedures: name to declaration.
     pub ops: RefCell<BTreeMap<String, String>>,
     /// Variables of the current procedure's frame, by level.
@@ -118,7 +122,7 @@ impl<'a> Cx<'a> {
                 for o in [false, true] { if let Some(a) = s.args(t, o) { for f in a { let r = s.vars(s.st.id_ctx(f.sei)); for v in r { if !globals.iter().any(|g: &Field| g.sei == v.sei) { globals.push(v); } } } } }
             }
         }
-        Cx { u, sym, tmps: Default::default(), next_tmp: Cell::new(1), edges: Default::default(), procs, shapes: Default::default(), nested: Default::default(), signals, globals, variants: Default::default(), ops: Default::default(), frame: Default::default(), chained: Default::default(), rows: Default::default(), apart: Cell::new(false), way: Default::default(), asked: Default::default(), entry: Cell::new(0), msg: Cell::new(0), inlines: vec![], casts: vec![] }
+        Cx { u, sym, tmps: Default::default(), next_tmp: Cell::new(1), tmp_at: Default::default(), edges: Default::default(), procs, shapes: Default::default(), nested: Default::default(), signals, globals, variants: Default::default(), byte: Default::default(), ops: Default::default(), frame: Default::default(), chained: Default::default(), rows: Default::default(), apart: Cell::new(false), way: Default::default(), asked: Default::default(), entry: Cell::new(0), msg: Cell::new(0), inlines: vec![], casts: vec![] }
     }
     pub fn new_tmp(&self, n: u32, ty: Ty) -> X {
         let id = self.next_tmp.get();
@@ -341,7 +345,10 @@ impl<'a> Cx<'a> {
             E::Byte { p, i, off } => {
                 let mut k = *off as i64 * 8;
                 let d = self.byte_index(i, &mut k);
-                self.mem_place(p, k, 8, d, want)
+                self.byte.set(true);
+                let r = self.mem_place(p, k, 8, d, want);
+                self.byte.set(false);
+                r
             }
             E::Elem { p, i, by, at, size, .. } => {
                 let (mut k, mut ts) = (0, vec![]);
@@ -486,6 +493,29 @@ impl<'a> Cx<'a> {
         }
     }
 
+    /// Whether the last array on the way `sel` into a `t` is a packed one.
+    fn packed(&self, t: Ty, sel: &[Sel]) -> bool {
+        let Some(s) = self.s() else { return false };
+        let (mut t, mut p) = (t, false);
+        for k in sel {
+            t = match k {
+                Sel::Field(n) => match s.fields(t).into_iter().find(|f| f.name == *n) { Some(f) => f.ty, None => return false },
+                Sel::Variant(c) => *c,
+                Sel::Index(..) => {
+                    let u = s.under(t);
+                    if u == 0 { return false; }
+                    match s.st.cons_tag(u) {
+                        tc::ARRAY => { p = s.st.arr_packed(u); s.st.arr_component_type(u) }
+                        tc::SEQUENCE => { p = s.st.seq_packed(u); s.st.seq_component_type(u) }
+                        _ => return false,
+                    }
+                }
+                _ => return false,
+            };
+        }
+        p
+    }
+
     /// The part of a `t` that is `bits` bits at bit `at`, with scaled indices.
     pub fn inside(&self, t: Ty, at: i64, bits: u32, d: &[(X, u32)], want: Ty) -> Option<(Vec<Sel>, Ty)> {
         let mut all = Vec::new();
@@ -495,6 +525,12 @@ impl<'a> Cx<'a> {
         let known = |c: &(Vec<Sel>, Ty)| c.0.iter().filter(|k| matches!(k, Sel::Variant(c) if self.variants.borrow().iter().any(|v| v.2 == *c))).count();
         let most = all.iter().map(known).max().unwrap_or(0);
         if most > 0 { all.retain(|c| known(c) == most); }
+        // a field, where the code for an element of a packed array would be
+        // `LI k; RS`, with k from the array's start
+        if d.is_empty() && all.len() > 1 {
+            let not = |c: &(Vec<Sel>, Ty)| matches!(c.0.last(), Some(Sel::Index(None, k)) if !(self.byte.get() && *k < 2)) && self.packed(t, &c.0);
+            if !all.iter().all(not) { all.retain(|c| !not(c)); }
+        }
         if want != 0 {
             if let Some(i) = all.iter().position(|c| c.1 == want || s.same(c.1, want)) { return Some(all.swap_remove(i)); }
             if let Some(i) = all.iter().position(|c| s.assignable(want, c.1)) { return Some(all.swap_remove(i)); }
@@ -526,9 +562,21 @@ impl<'a> Cx<'a> {
                 if let (true, true, Some(f)) = (at < 0 && at >= size as i64 - 16, dyn_ok(d), fs.first()) {
                     if f.bit == 0 && at + bits as i64 == f.bits as i64 { return self.find(t, 0, f.bits, d, path, out, depth); }
                 }
-                for near in [true, false] {
-                    if !near && (dyn_ok(d) || !out.is_empty()) { break; }
+                for (near, turn) in [(true, false), (true, true), (false, false)] {
+                    if (!near || turn) && (dyn_ok(d) || !out.is_empty()) { break; }
                     for f in &fs {
+                        // (`a[i]` of an array whose first index isn't 0, and i counts)
+                        if turn {
+                            if s.tag(f.ty) != tc::ARRAY || f.name.is_empty() { continue; }
+                            let a = s.under(f.ty);
+                            let by = s.st.bits_per_element(s.st.arr_component_type(a), s.st.arr_packed(a)) as i64;
+                            let at = at + s.origin(s.st.arr_index_type(a)) as i16 as i64 * by;
+                            if !d.iter().any(|d| d.1 as i64 == by) || at < f.bit as i64 || at >= (f.bit + f.bits) as i64 { continue; }
+                            path.push(Sel::Field(f.name.clone()));
+                            self.find(f.ty, at - s.origin(s.st.arr_index_type(a)) as i16 as i64 * by - f.bit as i64, bits, d, path, out, depth + 1);
+                            path.pop();
+                            continue;
+                        }
                         let (lo, hi) = (f.bit as i64, (f.bit + f.bits) as i64);
                         let open = matches!(s.tag(f.ty), tc::UNION | tc::SEQUENCE) || f.bits == 0;
                         let within = if dyn_ok(d) { lo <= at && (at + bits as i64 <= hi || open) } else { lo <= at && (at < hi || open) };

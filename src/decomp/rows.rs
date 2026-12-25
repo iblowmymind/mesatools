@@ -38,12 +38,14 @@ pub fn run(cx: &Cx, p: &mut Proc, first: bool) {
     for b in p.b.iter_mut() {
         let mut i = 0;
         while i < b.s.len() {
-            if let Some((k, sets, p, copies)) = row(cx, &b.s[i..], &reads, first) {
+            if let Some((k, sets, p, copies)) = row(cx, &b.s[i..], i.checked_sub(1).map(|j| &b.s[j].1), &reads, first) {
                 let on = |s: &(usize, S)| !matches!(&s.1, S::Set(d, _) if matches!(&**d, E::Tmp { .. }));
                 if first && matches!(b.t, T::If(..)) && !p.any(&mut |e| matches!(e, E::LA { .. })) && !frame.contains(&p) && !b.s[i + k..].iter().any(on) && b.s[i..].iter().rev().find(|s| on(s)).is_some_and(|s| cx.rows.borrow().get(&s.0).is_some_and(|r| r.keep)) { break; }
                 // where the pointer just came from says more of its type
                 let e = match i.checked_sub(1).map(|j| &b.s[j].1) { Some(S::Set(t, e)) if *t == p && !e.acts() && matches!(&**t, E::Tmp { .. }) => Some(e.clone()), _ => None };
-                if let Some(st) = e.and_then(|e| whole(cx, s, &e, &sets, first)).or_else(|| whole(cx, s, &p, &sets, first)) {
+                // (a place in something else)
+                let of = e.as_ref().filter(|e| matches!(&***e, E::Bin { op: Op::Add, a, b, .. } if matches!((&**a, &**b), (E::Loc { .. }, E::K(_))))).unwrap_or(&p).clone();
+                if let Some(st) = e.and_then(|e| whole(cx, s, &e, &sets, first)).or_else(|| whole(cx, s, &p, &sets, first)).or_else(|| if first { None } else { some(cx, s, &of, &sets) }) {
                     let pc = b.s[i + k - 1].0;
                     let n = copies.len();
                     b.s.splice(i..i + k, copies.into_iter().chain([(pc, st)]));
@@ -84,7 +86,7 @@ pub fn joins(cx: &Cx, p: &mut Proc) {
 /// How many statements are a run of stores through one pointer, what they
 /// store, the pointer, and copies of it made on the way.
 #[allow(clippy::type_complexity)]
-fn row(cx: &Cx, s: &[(usize, S)], reads: &HashMap<u32, usize>, first: bool) -> Option<(usize, Vec<(u32, u32, X)>, X, Vec<(usize, S)>)> {
+fn row(cx: &Cx, s: &[(usize, S)], before: Option<&S>, reads: &HashMap<u32, usize>, first: bool) -> Option<(usize, Vec<(u32, u32, X)>, X, Vec<(usize, S)>)> {
     let rows = cx.rows.borrow();
     let mut out: Vec<(u32, u32, X)> = vec![];
     let mut of: Option<X> = None;
@@ -143,7 +145,8 @@ fn row(cx: &Cx, s: &[(usize, S)], reads: &HashMap<u32, usize>, first: bool) -> O
         if out.last().is_some_and(|l| l.0 + l.1 > r.at) { break; }
         let v = x(cat_e(parts));
         if r.bits % 16 == 0 && v.words() * 16 != r.bits { return None; }
-        if of.is_none() { of = Some(own); }
+        // (the first store can still have what the pointer's copy was made of)
+        if of.is_none() { of = Some(match before { Some(S::Set(t, e)) if *e == own && matches!(&**t, E::Tmp { .. }) => t.clone(), _ => own }); }
         out.push((r.at, r.bits, v));
         kept = r.keep;
         k = j;
@@ -214,6 +217,30 @@ fn whole(cx: &Cx, s: &super::sym::Sym, p: &X, sets: &[(u32, u32, X)], raw: bool)
     Some(S::Set(d, x(cat_e(sets.iter().map(|k| k.2.clone()).collect()))))
 }
 
+/// `LOOPHOLE[p, LONG POINTER TO R]^ ← [a, b]`, where the pointer is to something
+/// else: with the record type that the values fit.
+fn some(cx: &Cx, s: &super::sym::Sym, p: &X, sets: &[(u32, u32, X)]) -> Option<S> {
+    if sets.len() < 2 || sets[0].0 != 0 || matches!(&**p, E::LA { .. }) { return None; }
+    let n = sets.iter().map(|x| x.0 + x.1).max()?.div_ceil(16);
+    let r = Ren::new(cx, s);
+    let mut found: Option<(u32, Vec<(u32, u32, X)>, String)> = None;
+    for t in s.records(n) {
+        if found.as_ref().is_some_and(|f| s.under(f.0) == s.under(t)) || !s.enough(t) { continue; }
+        let Some(st) = r.split_constants(t, s.unpad(t, sets.to_vec())) else { continue };
+        if !r.fits_value(t, &st, false) { continue; }
+        let Some(v) = r.fields_value(t, &st, 0).filter(|v| !v.contains("LOOPHOLE[")) else { continue };
+        // (the first of those with the same fields)
+        match &found { Some(f) if f.2 != v => return None, Some(_) => {} None => found = Some((t, st, v)) }
+    }
+    let (t, st, _) = found?;
+    // (a new object is of that type)
+    if let E::Tmp { id, .. } = &**p {
+        let q = s.pointer_to(t, p.words() == 2);
+        if q != 0 && cx.ty(p) == 0 { if let Some(k) = cx.tmps.borrow_mut().get_mut(id) { k.ty = q; } }
+    }
+    Some(S::Set(x(E::Mem { p: p.clone(), off: 0, n }), x(E::Row { t, st, n })))
+}
+
 /// Records built in temporaries, once the temporaries have their types.
 pub fn settle(cx: &Cx, p: &mut Proc) {
     let Some(s) = cx.sym else { return };
@@ -264,19 +291,30 @@ pub fn vars(cx: &Cx, p: &mut Proc) {
             if !matches!(s.tag(ty), tc::RECORD | tc::ARRAY) || n < 2 || n > 64 { continue; }
             let mut st: Vec<(u32, u32, X)> = vec![];
             let mut odd = false;
+            let mut sizes: Vec<usize> = vec![];
             let own = |wd: u32| matches!(&**d, E::Glo { .. }) && cx.globals.iter().any(|g| g.sei == id && g.bit <= wd * 16 && wd * 16 < g.bit + g.bits);
             for (_, q) in &b.s[i..] {
                 let S::Set(d, v) = q else { break };
                 let Some((k, at, bits)) = part(d) else { break };
-                if k != id || at + bits > n * 16 || st.iter().any(|x| x.0 < at + bits && at < x.0 + x.1) { break; }
-                if v.any(&mut |e| matches!(e, E::Loc { v, .. } | E::LA { v, .. } if *v == id) || matches!(e, E::Glo { wd, .. } | E::GA { wd, .. } if own(*wd))) || matches!(&**v, E::Row { .. } | E::Set(..)) { break; }
+                let parts: Vec<(u32, u32)> = if let E::Row { st, .. } = &**v { st.iter().map(|k| (at + k.0, k.1)).collect() } else { vec![(at, bits)] };
+                if k != id || at + bits > n * 16 || parts.iter().any(|p| st.iter().any(|x| x.0 < p.0 + p.1 && p.0 < x.0 + x.1)) { break; }
+                if v.any(&mut |e| matches!(e, E::Loc { v, .. } | E::LA { v, .. } if *v == id) || matches!(e, E::Glo { wd, .. } | E::GA { wd, .. } if own(*wd))) || matches!(&**v, E::Set(..)) { break; }
+                // (some of the fields, made one value before)
+                if let E::Row { st: of, t, .. } = &**v {
+                    if *t == 0 || *t == NO_TYPE || s.words(*t) * 16 != bits || s.tag(*t) != tc::RECORD { break; }
+                    st.extend(of.iter().map(|k| (at + k.0, k.1, k.2.clone())));
+                    sizes.push(of.len());
+                    odd = true;
+                    continue;
+                }
+                sizes.push(1);
                 odd |= cx.place(d, 0).is_none_or(|p| p.sel.iter().any(|x| matches!(x, super::place::Sel::Variant(_))));
                 st.push((at, bits, v.clone()));
             }
             // (all of it, in the order of the fields)
             let global = matches!(&**d, E::Glo { .. }).then(|| st.windows(2).all(|q| q[0].0 + q[0].1 == q[1].0) && st.first().is_some_and(|q| q.0 == 0) && st.last().is_some_and(|q| q.0 + q.1 == n * 16));
-            if st.len() < 2 || !global.unwrap_or(odd) { continue; }
-            let (k, pc) = (st.len(), b.s[i + st.len() - 1].0);
+            if sizes.len() < 2 || !global.unwrap_or(odd) { continue; }
+            let (k, pc) = (sizes.len(), b.s[i + sizes.len() - 1].0);
             st.sort_by_key(|x| x.0);
             let r = Ren::new(cx, s);
             let Some(st) = r.split_constants(ty, st) else { continue };

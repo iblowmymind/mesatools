@@ -21,6 +21,8 @@ pub struct Sym<'a> {
     import_names: Rc<BTreeMap<CTXIndex, String>>,
     /// Modules the text names (they go in the DIRECTORY).
     pub used: RefCell<BTreeSet<String>>,
+    /// The record types that have names: whether they are another module's, their words.
+    records: std::cell::OnceCell<Vec<(bool, u32, Ty)>>,
     /// Modules of which the text names a private item (they go in SHARES).
     pub shares: RefCell<BTreeSet<String>>,
     /// Names declared in the module's outer block, which hide nothing else.
@@ -61,7 +63,7 @@ pub struct Field { pub sei: SEIndex, pub name: String, pub bit: u32, pub bits: u
 
 impl<'a> Sym<'a> {
     fn with(st: &'a SymTab, n: Names) -> Sym<'a> {
-        Sym { st, alias: n.alias, import_names: n.import_names, used: Default::default(), shares: Default::default(), globals: n.globals, long_string: n.long_string, opened: n.opened, search: vec![], others: Default::default(), links: Default::default(), orders: Default::default(), home: None }
+        Sym { st, alias: n.alias, import_names: n.import_names, used: Default::default(), records: Default::default(), shares: Default::default(), globals: n.globals, long_string: n.long_string, opened: n.opened, search: vec![], others: Default::default(), links: Default::default(), orders: Default::default(), home: None }
     }
     fn names(&self) -> Names { Names { alias: self.alias.clone(), import_names: self.import_names.clone(), globals: self.globals.clone(), opened: self.opened.clone(), long_string: self.long_string } }
     pub fn new(st: &'a SymTab) -> Sym<'a> {
@@ -141,6 +143,22 @@ impl<'a> Sym<'a> {
             c += self.st.ctx_size(c).max(1);
         }
         v
+    }
+
+    /// Every record type with a name and of `n` words, the module's own first.
+    pub fn records(&self, n: u32) -> Vec<Ty> {
+        let all = self.records.get_or_init(|| {
+            let mut v = vec![];
+            let mut c = crate::mesac::symtab::SIZE_CTX_NIL;
+            while self.ctx_ok(c) {
+                let own = self.st.ctx_tag(c) != ctx_tag::INCLUDED;
+                for id in self.ids(c) { if self.is_type_id(id) && !self.id(id).is_empty() && self.tag(id) == tc::RECORD && !(self.st.rec_linked(self.under(id)) && self.is_case_id(id, self.under(id))) && !self.is_string_body(id) { v.push((!own, self.words(id), id)); } }
+                c += self.st.ctx_size(c).max(1);
+            }
+            v.sort_by_key(|x| x.0);
+            v
+        });
+        all.iter().filter(|x| x.1 == n).map(|x| x.2).collect()
     }
 
     /// The constant that is a pointer to an array at this place, with elements of
@@ -384,11 +402,26 @@ impl<'a> Sym<'a> {
         None
     }
 
+    /// An interface's opaque type beside another type: what this module, which
+    /// exports it, says it is.
+    fn exported(&self, a: Ty, b: Ty) -> (Ty, Ty) {
+        let opaque = |t: Ty| t != 0 && self.st.cons_tag(t) == tc::OPAQUE;
+        if opaque(a) == opaque(b) { return (a, b); }
+        let own = |t: Ty| -> Ty {
+            if !opaque(t) { return t; }
+            let id = self.st.opq_id(t);
+            let c = self.st.id_ctx(id);
+            if !self.ctx_ok(c) || self.st.ctx_tag(c) != ctx_tag::INCLUDED || !self.st.md_exported(self.st.ctx_module(c)) { return t; }
+            self.global(&self.id(id)).filter(|&g| self.is_type_id(g) && self.st.id_public(g)).map_or(t, |g| self.under(g))
+        };
+        (own(a), own(b))
+    }
+
     /// Whether a value of type `r` can stand where `l` is wanted, without a
     /// LOOPHOLE.  Says no when in doubt.
     pub fn assignable(&self, l: Ty, r: Ty) -> bool { self.assign_n(l, r, 0) }
     fn assign_n(&self, l: Ty, r: Ty, d: u32) -> bool {
-        let (a, b) = (self.under(l), self.under(r));
+        let (a, b) = self.exported(self.under(l), self.under(r));
         if a == 0 || b == 0 || d > 6 { return false; }
         if a == b { return true; }
         let st = self.st;
@@ -414,7 +447,7 @@ impl<'a> Sym<'a> {
     }
     pub fn same(&self, a: Ty, b: Ty) -> bool { self.same_n(a, b, 0) }
     fn same_n(&self, l: Ty, r: Ty, d: u32) -> bool {
-        let (a, b) = (self.under(l), self.under(r));
+        let (a, b) = self.exported(self.under(l), self.under(r));
         if a == 0 || b == 0 || d > 8 { return false; }
         if a == b { return true; }
         let st = self.st;
@@ -643,6 +676,14 @@ impl<'a> Sym<'a> {
     /// The case of `un` with tag value `v`.
     pub fn case_for(&self, un: Ty, v: u32) -> Option<SEIndex> {
         self.ids(self.st.union_case_ctx(un)).into_iter().find(|&s| self.is_type_id(s) && self.st.id_value(s) == v)
+    }
+
+    /// The case of a union with no tag that the type of one variant is of.
+    pub fn case_of(&self, un: Ty, t: Ty) -> Option<SEIndex> {
+        let u = self.under(t);
+        if u == 0 { return None; }
+        let all: Vec<SEIndex> = self.ids(self.st.union_case_ctx(un)).into_iter().filter(|&s| self.is_type_id(s) && self.under(s) == u).collect();
+        all.iter().copied().find(|&s| s == t).or(all.first().copied())
     }
 
     pub fn signature(&self, t: Ty, d: u32) -> String {

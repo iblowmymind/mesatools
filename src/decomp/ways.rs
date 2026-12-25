@@ -123,18 +123,20 @@ pub enum Kind {
     /// `IF c THEN {a; RETURN}; b` for `IF c THEN a ELSE b` at the procedure's
     /// end, and `IF NOT c THEN RETURN; a` for `IF c THEN a` there.
     Gone,
+    /// `SELECT r.tag FROM` for a `WITH v: r SELECT FROM` whose arms don't use v.
+    Tagged,
 }
 use Kind::*;
 /// The order they are tried in.
-const ALL: [Kind; 46] = [Late, Args, Ranged, Exits, Last, Built, Filled, Loose, Chosen, Parted, United, Given, Stored, Length, Made, Temps, Kept, Extracts, Limit, Guard, Gone, First, Tails, Rest, Apart, Across, Shared, Inside, Held, Leaves, Outs, Before, Statements, Joined, Returns, NoSeq, Said, Named, Spread, Selects, Tests, Turned, Swapped, Between, Within, OtherArm];
+const ALL: [Kind; 47] = [Late, Args, Ranged, Tagged, Exits, Last, Built, Filled, Loose, Chosen, Parted, United, Given, Stored, Length, Made, Temps, Kept, Extracts, Limit, Guard, Gone, First, Tails, Rest, Apart, Across, Shared, Inside, Held, Leaves, Outs, Before, Statements, Joined, Returns, NoSeq, Said, Named, Spread, Selects, Tests, Turned, Swapped, Between, Within, OtherArm];
 const COPIES: [Kind; 3] = [Both, Primed, Copied];
 /// Places tried one by one.
 const PLACES: u16 = 10;
 
 /// Those that change what is named how often, and may leave the code the same.
-const PLAIN: [Kind; 20] = [Dotted, Said, Freed, Spread, Named, Gone, Parted, United, Chosen, Tails, Rest, Apart, Across, Shared, Returns, Guard, Joined, Statements, Temps, Inside];
+const PLAIN: [Kind; 21] = [Dotted, Said, Tagged, Freed, Spread, Named, Gone, Parted, United, Chosen, Tails, Rest, Apart, Across, Shared, Returns, Guard, Joined, Statements, Temps, Inside];
 /// Those of them that are tried in every module.
-const MOST: [Kind; 13] = [Dotted, Said, Freed, Spread, Gone, Parted, United, Tails, Rest, Copied, Statements, Joined, Shared];
+const MOST: [Kind; 14] = [Dotted, Said, Tagged, Freed, Spread, Gone, Parted, United, Tails, Rest, Copied, Statements, Joined, Shared];
 /// Procedures with other code that a module may have for all of that to be tried.
 const LEFT: usize = 4;
 /// How often that is tried where a module has more of them.
@@ -164,7 +166,7 @@ pub fn apply(way: &Way, t: Vec<A>, results: &std::collections::BTreeSet<u32>, r:
     for &(k, at) in way {
         let mut s = Sites { at, seen: 0 };
         match k {
-            Ranged | Kept | Returns | Said | Named | Freed | Limit | Dotted | Primed | Copied | Both => continue,
+            Ranged | Kept | Returns | Tagged | Said | Named | Freed | Limit | Dotted | Primed | Copied | Both => continue,
             Args => args(&mut t, kept, &mut s),
             Late => t = super::tree::map(&t, &mut |e| late(e, &mut s)),
             Last => last(&mut t, &mut s),
@@ -612,6 +614,26 @@ fn filled(v: &mut Vec<A>, r: &super::render::Ren, s: &mut Sites) {
     let mut i = 0;
     while i < v.len() {
         each_list(&mut v[i], &mut |v| filled(v, r, s));
+        // `z.NEW[StringBody[n] ← [length: 0, maxlength: n, text:]]`
+        let string = match (&v[i], v.get(i + 1)) {
+            (A::S(pc, S::Set(p, e)), Some(A::S(_, S::Set(d, k)))) => match (&**e, &**d) {
+                (E::Call(c), E::Mem { p: q, off: 0, n: 2 }) if c.to == Callee::Sys(super::place::SYS_NEW) && c.args.len() == 2 && q == p => {
+                    let part = |at: u32| match &**k {
+                        E::Row { st, .. } => st.iter().find(|s| s.0 == at * 16 && s.1 == 16).map_or_else(|| x(E::K(0xFFFF)), |s| s.2.clone()),
+                        _ => x(sub_e(k.clone(), at, 1)),
+                    };
+                    let m = part(1);
+                    (matches!(&*part(0), E::K(0)) && super::opt::string_room(&c.args[1], &m)).then(|| {
+                        let mut c = (**c).clone();
+                        for (off, k) in [(0, part(0)), (1, m.clone()), (1, m)] { c.args.push(x(E::Set(x(E::Mem { p: x(E::MsgPtr), off, n: 1 }), k))); }
+                        A::S(*pc, S::Set(p.clone(), x(E::Call(c.into()))))
+                    })
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(a) = string.filter(|_| s.here()) { v[i] = a; v.remove(i + 1); i += 1; continue; }
         let new = match &v[i] {
             A::S(pc, S::Set(p, e)) => match &**e {
                 E::Call(c) if c.to == Callee::Sys(super::place::SYS_NEW) && c.args.len() == 2 => {
@@ -677,17 +699,41 @@ fn stored(v: &mut Vec<A>, results: &std::collections::BTreeSet<u32>, r: &super::
     }
 }
 
-/// `RETURN[0]` as RETURN, where that is the result's first value.
-fn unsaid(v: &mut [A], results: &std::collections::BTreeSet<u32>, r: &super::render::Ren, s: &mut Sites) {
+/// `RETURN[0]` as RETURN, where that is the result's first value, and the same
+/// in `RETURN[IF c THEN a ELSE 0]`.
+fn unsaid(v: &mut Vec<A>, results: &std::collections::BTreeSet<u32>, r: &super::render::Ren, s: &mut Sites) {
     for a in v.iter_mut() {
         each_list(a, &mut |v| unsaid(v, results, r, s));
-        let A::Ret(_, given) = a else { continue };
+        let A::Ret(pc, given) = a else { continue };
         if given.is_empty() || given.len() != results.len() { continue; }
-        let own = given.iter().zip(results).all(|(e, &f)| {
+        let own = |e: &X, f: u32| {
             let d = r.s.default_known(f);
             !d.is_empty() && matches!(&**e, E::K(_) | E::KK(_)) && r.is_default(e, &r.expr(e, r.s.st.id_type(f)), f, &d)
-        });
-        if own && s.here() { given.clear(); }
+        };
+        if let ([e], Some(&f)) = (&given[..], results.first()) {
+            // (what never comes back needs no RETURN)
+            fn arms(e: &X, pc: usize, own: &dyn Fn(&X) -> bool) -> (Vec<A>, bool) {
+                if let E::Cond { c, a, b, .. } = &**e {
+                    let (p, q) = (arms(a, pc, own), arms(b, pc, own));
+                    let any = p.1 || q.1;
+                    let mut v = vec![A::If(c.clone(), p.0, vec![])];
+                    v.extend(q.0);
+                    return (v, any);
+                }
+                if is_error(e) { return (vec![A::S(pc, S::Do(e.clone())), A::Never], false); }
+                if own(e) { (vec![A::Ret(pc, vec![])], true) } else { (vec![A::Ret(pc, vec![e.clone()])], false) }
+            }
+            if matches!(&**e, E::Cond { .. }) {
+                let (new, any) = arms(e, *pc, &|e| own(e, f));
+                if any && s.here() { *a = A::Block(usize::MAX, new, vec![]); }
+                continue;
+            }
+        }
+        if given.iter().zip(results).all(|(e, &f)| own(e, f)) && s.here() { given.clear(); }
+    }
+    let mut i = 0;
+    while i < v.len() {
+        if let A::Block(usize::MAX, b, _) = &mut v[i] { let b = std::mem::take(b); v.splice(i..=i, b); } else { i += 1; }
     }
 }
 
@@ -973,7 +1019,12 @@ fn temps(v: &mut Vec<A>, n: &BTreeMap<u32, u32>, s: &mut Sites) {
                 A::If(c, a, b) => A::If(cased(c, id), a.clone(), b.clone()),
                 _ => continue,
             };
-            if n.get(&id).copied() != Some(all + 1) || uses(&next, id) != 1 { continue; }
+            if n.get(&id).copied() != Some(all + 1) { continue; }
+            if uses(&next, id) != 1 {
+                // (what is read twice is on the stack still: `f[h.x, h.x.a]`)
+                if y.acts() || !matches!(&*y, E::Mem { .. } | E::Glo { .. }) { continue; }
+                next = v[i + 1].clone();
+            }
         }
         let new = match &next {
             A::S(pc, S::Set(d, e)) => A::S(*pc, S::Set(put(d, id, &y), put(e, id, &y))),
@@ -1367,9 +1418,9 @@ fn held(v: &mut Vec<A>, s: &mut Sites) {
         if hit.is_none() && !matches!(&**d, E::Loc { lvl: 0, .. }) && matches!(&**e, E::Call(_) | E::Set(..) | E::Inst { .. }) { *hit = Some(false); }
         new
     }
-    let mut i = 0;
+    let (mut i, mut done) = (0, 0);
     while i < v.len() {
-        each_list(&mut v[i], &mut |v| held(v, s));
+        if i >= done { each_list(&mut v[i], &mut |v| held(v, s)); done = i + 1; }
         i += 1;
         if i >= v.len() { break; }
         let A::S(_, S::Set(d, y)) = &v[i - 1] else { continue };
@@ -1395,6 +1446,9 @@ fn held(v: &mut Vec<A>, s: &mut Sites) {
         v[i] = new;
         i -= 1;
         v.remove(i);
+        // (and what is set before that)
+        done = i + 1;
+        i = i.saturating_sub(1);
     }
 }
 

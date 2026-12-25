@@ -749,7 +749,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
     /// Store through a pointer.  `keep` pushes the pointer again.
     fn put(&mut self, p: X, off: u32, v: X, spec: Option<u8>, keep: bool) {
         let mut p = p;
-        if keep && p.any(&mut |e| matches!(e, E::Glo { .. } | E::Mem { .. } | E::Call(_) | E::Bin { .. })) {
+        if keep && p.any(&mut |e| matches!(e, E::Glo { .. } | E::Loc { lvl: 1.., .. } | E::Mem { .. } | E::Call(_) | E::Bin { .. })) {
             // the pointer once for all the stores
             let t = self.cx.new_tmp(p.words(), self.cx.ty(&p));
             self.emit(S::Set(t.clone(), p.clone()));
@@ -1212,6 +1212,11 @@ impl<'c, 'a> Lifter<'c, 'a> {
                     }
                 }
             }
+            // (the high word of a long value is EXCH; DIS)
+            "EXCH" if self.sp > 1 && self.cx.u.code.get(i.pc + 1) != Some(&0o244) && { let (a, b) = (&self.st[self.sp - 2], &self.st[self.sp - 1]); a.n == 2 && a.k == 0 && b.k == 1 && a.e == b.e && !a.e.acts() } => {
+                let e = self.pop(2)?;
+                self.push(x(E::Inst { code: vec![0o246], args: vec![e], n: 2 }));
+            }
             "EXCH" => { let b = self.pop(1)?; let a = self.pop(1)?; self.push(b); self.push(a); }
             "DEXCH" => { let b = self.pop(2)?; let a = self.pop(2)?; self.push(b); self.push(a); }
             "DUP" => { self.pop(1)?; let s = self.st[self.sp].clone(); self.sp += 1; if self.sp < self.st.len() { self.st[self.sp] = s; } else { self.st.push(s); } self.sp += 1; }
@@ -1257,7 +1262,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
             "SHIFTSB" => { let l = self.pop(1)?; self.push(x(E::Bin { op: Op::Shift, num: Num::Unsigned, w: 1, a: l, b: x(E::K(a as i8 as i16 as u16)) })); }
             "LID" => self.push(x(E::KK(0))),
             "LP" => { let p = self.pop(1)?; self.push(x(E::Lp(p))); }
-            "BNDCK" => { if let E::K(1..) = &*self.pop(1)? { self.cx.u.checks.set(true); } }
+            "BNDCK" => { self.cx.u.bounds.set(true); if let E::K(1..) = &*self.pop(1)? { self.cx.u.checks.set(true); } }
             "EFC" => { self.call(Callee::Link(n), i.pc + i.len, Some(f))?; }
             "LFC" => {
                 let e = self.cx.u.entries.iter().position(|&p| p == w16 as usize).ok_or_else(|| anyhow!("a call to {w16:#x}, which is no entry"))?;
@@ -1301,7 +1306,9 @@ impl<'c, 'a> Lifter<'c, 'a> {
     fn blt(&mut self, d: X, c: X, s: BltFrom, code: Vec<u8>) {
         if let E::K(n) = &*c {
             let n = *n as u32;
-            let v = match &s { BltFrom::Ptr(s) => Some(self.deref(s.clone(), 0, n)), BltFrom::Code(s) => code_at(&self.table(s), 0).map(|c| if let E::Code { wd, i, .. } = c { E::Code { wd, i, n } } else { c }) };
+            // (`rb ← XString.ReaderFromWriter[@wb]^`: a long pointer that needn't be one)
+            let own = |p: &X| matches!(&**p, E::Lp(p) if matches!(&**p, E::LA { lvl: 0, .. }));
+            let v = match &s { BltFrom::Ptr(s) if own(s) && own(&d) => Some(E::Mem { p: s.clone(), off: 0, n }), BltFrom::Ptr(s) => Some(self.deref(s.clone(), 0, n)), BltFrom::Code(s) => code_at(&self.table(s), 0).map(|c| if let E::Code { wd, i, .. } = c { E::Code { wd, i, n } } else { c }) };
             if let (Some(v), true) = (v, n > 0) {
                 let d = self.deref(d.clone(), 0, n);
                 // a copy from and to the same storage fills it

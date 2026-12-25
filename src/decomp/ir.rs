@@ -234,6 +234,8 @@ impl E {
     /// Rebuild with each operand mapped, in evaluation order.
     pub fn map(&self, f: &mut dyn FnMut(&X) -> X) -> E {
         match self {
+            // (a variable that the code goes to by its long address: see `blt`)
+            E::Mem { p, off, n } if matches!(&**p, E::Lp(a) if matches!(&**a, E::LA { .. })) => E::Mem { p: f(p), off: *off, n: *n },
             E::Mem { p, off, n } => mem(f(p), *off, *n),
             E::Code { wd, i: Some(i), n } => E::Code { wd: *wd, i: Some(f(i)), n: *n },
             E::Bits { e, pos, size } => E::Bits { e: f(e), pos: *pos, size: *size },
@@ -428,6 +430,8 @@ impl S {
     }
     pub fn map(&self, f: &mut dyn FnMut(&X) -> X) -> S {
         match self {
+            // (a record of a type of its own at an address: see `rows::some`)
+            S::Set(d, v) if matches!((&**d, &**v), (E::Mem { p, .. }, E::Row { .. }) if matches!(&**p, E::Bin { .. })) => { let E::Mem { p, off, n } = &**d else { unreachable!() }; S::Set(x(E::Mem { p: f(p), off: *off, n: *n }), f(v)) }
             S::Set(d, v) => { let d = if matches!(&**d, E::Tmp { .. }) { d.clone() } else { x(d.map(f)) }; S::Set(d, f(v)) }
             S::Extract(ds, v) => { let v = f(v); S::Extract(ds.iter().map(|(d, o, n)| (d.as_ref().map(|d| if matches!(&**d, E::Tmp { .. }) { d.clone() } else { x(d.map(f)) }), *o, *n)).collect(), v) }
             S::Do(e) => S::Do(f(e)),

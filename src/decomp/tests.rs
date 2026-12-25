@@ -506,3 +506,93 @@ Test: PROGRAM IMPORTS S: Streams = BEGIN
     for t in ["[n, why] ← S.Get[s, ", "IF S.Empty[r] THEN", "WHILE NOT S.Empty[@b] DO"] { assert!(o.text.contains(t), "no {t}:\n{}", o.text); }
     assert_eq!((same, of), (4, 4), "{}", o.text);
 }
+
+/// Constructors stored through a pointer: of a table, of a variant without a
+/// tag, of just a variant part, of something else than the pointer is to, and
+/// of a new object.
+#[test]
+fn constructors() {
+    const TEXT: &str = "Test: PROGRAM = BEGIN
+  Key: TYPE = {none, first, second, third, last};
+  Entry: TYPE = RECORD [key: Key, text: LONG STRING, note: LONG STRING, kind: {user, menu}, id: CARDINAL];
+  Entries: TYPE = ARRAY Key OF Entry;
+  Handle: TYPE = LONG POINTER TO Request;
+  Request: TYPE = RECORD [id: LONG CARDINAL, what: SELECT type: * FROM
+    waiting => [other: Handle, count: CARDINAL], done => [ok: BOOLEAN], ENDCASE];
+  Stack: TYPE = LONG POINTER TO full Item;
+  Item: TYPE = RECORD [SELECT OVERLAID * FROM full => [left, right: LONG POINTER], free => [size: LONG CARDINAL], ENDCASE];
+  Owner: TYPE = LONG POINTER TO OwnerRecord;
+  OwnerRecord: TYPE = RECORD [name: LONG STRING, data: ARRAY [0..6) OF WORD];
+  Private: TYPE = RECORD [request: Handle, old: BOOLEAN, size: CARDINAL];
+  Extra: TYPE = LONG POINTER TO Private;
+  zone: UNCOUNTED ZONE ← NIL;
+  stack: Stack ← NIL;
+  table: LONG POINTER TO Entries ← NIL;
+  total: CARDINAL ← 0;
+  Fill: PROCEDURE = {
+    table^ ← [[none, NIL, NIL, user, 0], [first, \"one\"L, NIL, menu, 1], [second, \"two\"L, \"a note\"L, menu, 2], [third, NIL, NIL, user, 3], [last, \"end\"L, NIL, user, 4]];
+    };
+  Push: PROCEDURE [site: LONG POINTER, size: CARDINAL] = {stack^ ← [full[site, site + size]]};
+  Wait: PROCEDURE [r, other: Handle] = {r.what ← waiting[other, total]};
+  Finish: PROCEDURE [r: Handle] RETURNS [n: CARDINAL ← 0] = {
+    WITH r SELECT FROM waiting => {n ← count; total ← total + n}; done => total ← 0; ENDCASE;
+    };
+  Attach: PROCEDURE [o: Owner, r: Handle, size: CARDINAL] = {
+    LOOPHOLE[@o.data[0], Extra]^ ← [request: r, old: FALSE, size: size]};
+  Make: PROCEDURE [r: Handle] RETURNS [LONG POINTER] = {
+    RETURN[zone.NEW[Private ← [request: r, old: TRUE, size: total]]]};
+  Fill[]; Push[NIL, 1]; Wait[NIL, NIL]; total ← Finish[NIL]; Attach[NIL, NIL, 2]; [] ← Make[NIL];
+  END.
+";
+    let first = compile(TEXT);
+    let b = Bcd::parse(&to_words(&first)).unwrap();
+    let u = input::from_bcd(&b, "Test.bcd", &[], None).remove(0).1.unwrap();
+    let (o, same, of) = super::ways::checked(&u, &first).unwrap();
+    assert_eq!((same, of), (7, 7), "{}", o.text);
+    for t in ["[second, \"two\"L, \"a note\"L, menu, 2]", "stack^ ← [full[", "r.what ← waiting[", "WITH v: r SELECT FROM", "LONG POINTER TO Private]^ ← [request: r", "NEW[Private ← ["] { assert!(o.text.contains(t), "no {t}:\n{}", o.text); }
+    assert!(!o.text.contains("HighHalf"), "{}", o.text);
+}
+
+/// Places and values that several texts could mean: fields that overlay an
+/// array of bytes, an array whose first index isn't 0, assignments inside the
+/// arguments of a call, a result that is given by default, a new string, and
+/// the result of a signal, set by the catch phrase.
+#[test]
+fn places_and_results() {
+    const TEXT: &str = "Test: PROGRAM = BEGIN
+  Byte: TYPE = [0..377B];
+  Number: TYPE = MACHINE DEPENDENT RECORD [SELECT OVERLAID * FROM
+    seq => [bytes: PACKED ARRAY [0..4) OF Byte], parts => [lh, ll, hh, hl: Byte],
+    words => [low, high: CARDINAL], lc => [lc: LONG CARDINAL], ENDCASE];
+  Table: TYPE = LONG POINTER TO RECORD [name: LONG STRING, value: ARRAY CHARACTER['a..'z] OF CARDINAL];
+  Node: TYPE = LONG POINTER TO RECORD [next: LONG POINTER, count: CARDINAL];
+  Failed: SIGNAL [s: LONG STRING] RETURNS [ns: LONG STRING] = CODE;
+  zone: UNCOUNTED ZONE ← NIL;
+  table: Table ← NIL;
+  left, right: LONG INTEGER ← 0;
+  kept: LONG STRING ← NIL;
+  Next: PROCEDURE RETURNS [Byte] = {RETURN[kept.length MOD 256]};
+  Read: PROCEDURE RETURNS [LONG CARDINAL] = {
+    n: Number;
+    n.low ← 0; n.hh ← Next[]; n.hl ← Next[];
+    RETURN[n.lc]};
+  Look: PROCEDURE [c: CHARACTER] RETURNS [CARDINAL] = {RETURN[table.value[c]]};
+  Pair: PROCEDURE [code: CARDINAL, x, y: LONG INTEGER] = {IF x = y THEN left ← code};
+  Both: PROCEDURE [x, y: LONG INTEGER] = {Pair[3, (left ← x), (right ← y)]};
+  Found: PROCEDURE [c: CHARACTER] RETURNS [BOOLEAN ← TRUE] = {
+    IF Look[c] = 0 THEN RETURN[FALSE]; left ← left + 1};
+  Copy: PROCEDURE [n: CARDINAL] RETURNS [s: LONG STRING] = {
+    s ← zone.NEW[StringBody[n] ← [length: 0, maxlength: n, text:]]};
+  Drop: PROCEDURE [p: Node] = {IF (p.count ← p.count - 1) = 0 THEN zone.FREE[@p]};
+  Try: PROCEDURE = {
+    kept ← SIGNAL Failed[kept ! Failed => {ns ← Copy[s.length + 4]; left ← 0; right ← 1; kept ← ns; RESUME}]};
+  left ← Read[]; Both[1, 2]; IF Found['b] THEN Try[]; Drop[NIL];
+  END.
+";
+    let first = compile(TEXT);
+    let b = Bcd::parse(&to_words(&first)).unwrap();
+    let u = input::from_bcd(&b, "Test.bcd", &[], None).remove(0).1.unwrap();
+    let (o, same, of) = super::ways::checked(&u, &first).unwrap();
+    for t in ["n.hh ← Next[]", "table.value[c]", "(left ← x), (right ← y)", "NEW[StringBody[n] ← [", "RESUME"] { assert!(o.text.contains(t), "{t}\n{}", o.text); }
+    assert_eq!(same, of, "{}", o.text);
+}

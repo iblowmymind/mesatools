@@ -318,6 +318,7 @@ impl<'c, 'a> M<'c, 'a> {
             t = super::ways::apply(&extra.way, t, &extra.results, &self.r, &p.given, &mut n);
             if extra.way.last().is_none_or(|w| w.0 != super::ways::Kind::Kept) { self.u.places.borrow_mut().insert(e, copies.unwrap_or(n)); }
         }
+        tree::taken(&mut t);
         tree::by_strings(&mut t, &|c| levels[0].iter().find(|s| s.1 <= c && c < s.1 + s.2).map_or((0, c), |s| (s.1, c)), &mut vec![]);
         // a string of a statement that is never done: `IF debug THEN Put["..."L]`
         tree::each(&t, &mut |e| { e.any(&mut |e| { if let E::Str { wd, local: true } = e { self.strs.borrow_mut().insert(*wd); } false }); });
@@ -1033,6 +1034,16 @@ impl<'c, 'a> M<'c, 'a> {
         let mut was_proc = false;
         for (_, l) in items { let p = l.len() > 1; if p && !was_proc && !out.last().is_some_and(|l| l.is_empty()) { out.push(String::new()); } was_proc = p; out.extend(l); }
         if !main.is_empty() { if !out.last().is_some_and(|l| l.is_empty()) { out.push(String::new()); } out.extend(main); }
+        // (made for what is written another way now)
+        loop {
+            let n = out.len();
+            for (name, d) in ops.iter() {
+                let own = format!("  {name}: {d};");
+                if let Some(i) = out.iter().position(|l| *l == own) { if !out.iter().enumerate().any(|(k, l)| k != i && has_word(l, name)) { out.remove(i); } }
+            }
+            if out.len() == n { break; }
+        }
+        out.dedup_by(|a, b| a.is_empty() && b.is_empty());
         // (of the others only those that the text names)
         let dir: Vec<String> = dir.into_iter().enumerate().filter(|(i, d)| *i < listed || out[top..].iter().any(|l| has_word(l, d.split(':').next().unwrap()))).map(|d| d.1).collect();
         if !dir.is_empty() { let n = dir.len(); out.splice(top..top, ["DIRECTORY".to_string()].into_iter().chain(dir.iter().enumerate().map(|(i, d)| format!("  {d}{}", if i + 1 == n { ";" } else { "," }))).chain([String::new()])); }

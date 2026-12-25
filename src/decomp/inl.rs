@@ -551,13 +551,13 @@ fn unify(p: &X, e: &X, m: &mut Vec<Option<X>>) -> bool {
             };
             bind(id - HOLE, v)
         }
+        // (a constant string's length)
+        (E::Mem { p: a, off, n }, E::Mem { p: b, off: o, n: k }) if matches!(&**b, E::Str { .. }) && a.words() == 2 => off == o && n == k && unify(a, &x(E::Lp(b.clone())), m),
         // (what the address given is of: `r.limit` with r = @rb is `rb.limit`)
         (E::Mem { p: h, off, n }, _) if matches!(&**h, E::Tmp { id, .. } if *id >= HOLE && m[(id - HOLE) as usize].is_some()) => {
             let E::Tmp { id, .. } = &**h else { return false };
             m[(id - HOLE) as usize].as_ref().is_some_and(|w| mem(w.clone(), *off, *n) == **e || matches!(&**e, E::Mem { p, off: o, n: k } if p == w && o == off && k == n))
         }
-        // (a constant string's length)
-        (E::Mem { p: a, off, n }, E::Mem { p: b, off: o, n: k }) if matches!(&**b, E::Str { .. }) && a.words() == 2 => off == o && n == k && unify(a, &x(E::Lp(b.clone())), m),
         (E::Call(a), E::Call(b)) => {
             if a.n != b.n || b.catch.is_some() || a.args.len() != b.args.len() { return false; }
             match (&a.to, &b.to) { (Callee::Value(f), Callee::Value(g)) => if !unify(f, g, m) { return false; }, (f, g) => if f != g { return false; } }

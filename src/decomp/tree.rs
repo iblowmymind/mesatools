@@ -212,18 +212,71 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
     let mut n = BTreeMap::new();
     each(&v, &mut |e| tmps_in(e, &mut n));
     for b in extra.catches.values() { each(b, &mut |e| tmps_in(e, &mut n)); }
+    stored_first(&mut v, &n);
     limits(&mut v, &n);
     outer_loops(&mut v, None, &mut BTreeMap::new(), &mut fresh.label);
     between(&mut v, &b.iter().flat_map(|b| b.s.iter().map(|s| s.0)).collect());
     early(&mut v, None, &c.early.borrow(), &extra.results, &mut fresh.label);
     if !super::ways::has(&extra.way, super::ways::Kind::Returns) { ends(&mut v, true, &extra.results, &past); }
     heads(&mut v, b);
+    in_order(&mut v);
+    far_exits(&mut v);
     // one phrase is written the same everywhere
     for k in single {
         let mut first: Option<Vec<A>> = None;
         phrases(&v, k, &mut |b| match &first { None => first = Some(b.to_vec()), Some(f) => if f != b { extra.spill.set(true); } });
     }
     v
+}
+/// A block's EXITS that lie in the code behind what follows the block: the
+/// block has all of that in it.
+fn far_exits(v: &mut Vec<A>) {
+    for a in v.iter_mut() { match a {
+        A::If(_, a, b) | A::Block(_, a, b) => { far_exits(a); far_exits(b); }
+        A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => far_exits(b),
+        A::Select(_, arms, d) => { for a in arms { far_exits(&mut a.1); } far_exits(d); }
+        _ => {}
+    } }
+    // the exit of a block that one of the ways through `a` ends with
+    fn take(a: &mut A, pc: usize) -> Option<(usize, Vec<A>)> {
+        match a {
+            A::Block(l, b, e) if !e.is_empty() && !falls(e) && extent(e).is_some_and(|x| x.0 > pc) => {
+                let r = (*l, std::mem::take(e));
+                *a = A::Block(usize::MAX, std::mem::take(b), vec![]);
+                Some(r)
+            }
+            A::If(_, a, b) => [a, b].into_iter().find_map(|v| of(v, pc)),
+            A::Select(_, arms, d) => arms.iter_mut().map(|a| &mut a.1).chain([d]).find_map(|v| of(v, pc)),
+            _ => None,
+        }
+    }
+    fn of(v: &mut Vec<A>, pc: usize) -> Option<(usize, Vec<A>)> {
+        let r = take(v.last_mut()?, pc)?;
+        if let Some(A::Block(usize::MAX, b, _)) = v.last_mut() { let b = std::mem::take(b); v.pop(); v.extend(b); }
+        Some(r)
+    }
+    for i in (0..v.len().saturating_sub(1)).rev() {
+        let Some((_, end)) = extent(&v[i + 1..]) else { continue };
+        if !falls(std::slice::from_ref(&v[i])) { continue; }
+        let Some((l, e)) = take(&mut v[i], end) else { continue };
+        let mut b = v.split_off(i);
+        if let A::Block(usize::MAX, a, _) = &mut b[0] { let a = std::mem::take(a); b.splice(0..1, a); }
+        v.push(A::Block(l, b, e));
+    }
+}
+/// The part after THEN is the one that comes first in the code.
+fn in_order(v: &mut [A]) {
+    for a in v { match a {
+        A::If(c, a, b) => {
+            in_order(a);
+            in_order(b);
+            if !a.is_empty() && !b.is_empty() && before(b, a) && !kept(c) && !signal(c) && picks(c).is_none() && picks(&not(c)).is_none() { *c = not(c); std::mem::swap(a, b); }
+        }
+        A::Block(_, a, b) => { in_order(a); in_order(b); }
+        A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => in_order(b),
+        A::Select(_, v, d) => { for a in v { in_order(&mut a.1); } in_order(d); }
+        _ => {}
+    } }
 }
 fn phrases(v: &[A], k: u32, f: &mut dyn FnMut(&[A])) {
     for a in v { match a {
@@ -376,6 +429,35 @@ fn firsts(v: &mut Vec<A>) {
         }
         i += 1;
     }
+}
+/// `IF (p.a ← x) = 0` for `t ← x; p.a ← t; IF t = 0`.
+fn stored_first(v: &mut Vec<A>, n: &BTreeMap<u32, u32>) {
+    let mut i = 0;
+    while i < v.len() {
+        for b in inside_mut(&mut v[i]) { stored_first(b, n); }
+        if let [A::S(_, S::Set(t, y)), A::S(_, S::Set(d, k)), next, ..] = &v[i..] {
+            if let (E::Tmp { id, .. }, E::Mem { .. } | E::Bits { .. }) = (&**t, &**d) {
+                if k == t && n.get(id) == Some(&3) && !d.acts() && !matches!(&**y, E::Row { .. } | E::Cat(_) | E::Call(_)) {
+                    let first = |e: &X| super::opt::set_first(e, t, y).and_then(|e| with_set(&e, t, d, y));
+                    let new = match next {
+                        A::If(c, a, b) => first(c).map(|c| A::If(c, a.clone(), b.clone())),
+                        A::Select(c, arms, o) => first(c).map(|c| A::Select(c, arms.clone(), o.clone())),
+                        A::S(pc, S::Set(q, e)) if matches!(&**q, E::Loc { .. } | E::Glo { .. }) => first(e).map(|e| A::S(*pc, S::Set(q.clone(), e))),
+                        A::Ret(pc, r) if r.len() == 1 => first(&r[0]).map(|e| A::Ret(*pc, vec![e])),
+                        _ => None,
+                    };
+                    if let Some(a) = new { v.splice(i..i + 3, [a]); continue; }
+                }
+            }
+        }
+        i += 1;
+    }
+}
+/// `d ← y` for the `t ← y` in `e`.
+fn with_set(e: &X, t: &X, d: &X, y: &X) -> Option<X> {
+    let (from, to) = (E::Set(t.clone(), y.clone()), x(E::Set(d.clone(), y.clone())));
+    fn put(e: &X, from: &E, to: &X) -> X { if **e == *from { to.clone() } else { x(e.map(&mut |k| put(k, from, to))) } }
+    Some(put(e, &from, &to))
 }
 /// The lists of statements in a statement.
 fn inside_mut(a: &mut A) -> Vec<&mut Vec<A>> {
@@ -2204,6 +2286,65 @@ pub fn hollow(a: &A) -> A {
         A::Select(e, arms, _) => A::Select(e.clone(), arms.iter().map(|a| (a.0.clone(), vec![])).collect(), vec![]),
         a => a.clone(),
     }
+}
+/// `[a, b] ← f[]` for `[t1, t2] ← f[]; b ← t2; a ← t1`, where several ways end
+/// in the same stores.
+pub fn taken(v: &mut Vec<A>) {
+    // the stores after a call's results that just take one of them
+    fn sites(v: &[A], i: usize) -> Vec<u32> {
+        let A::S(_, S::Extract(ds, _)) = &v[i] else { return vec![] };
+        let of = |e: &X| if let E::Tmp { id, .. } = &**e { ds.iter().any(|d| d.0.as_ref() == Some(e)).then_some(*id) } else { None };
+        v[i + 1..].iter().map_while(|a| match a { A::S(_, S::Set(q, v)) if matches!(&**q, E::Loc { .. } | E::Glo { .. }) => of(v), _ => None }).collect()
+    }
+    fn lists(v: &mut Vec<A>, f: &mut dyn FnMut(&mut Vec<A>)) {
+        f(v);
+        for a in v { match a {
+            A::If(_, a, b) | A::Block(_, a, b) => { lists(a, f); lists(b, f); }
+            A::Loop(_, _, b) | A::Enable(_, b) | A::Scope(_, b) | A::Catch(_, b) => lists(b, f),
+            A::Select(_, arms, d) => { for a in arms { lists(&mut a.1, f); } lists(d, f); }
+            _ => {}
+        } }
+    }
+    // `a ← t1; b ← t1 + 1`: what else reads it, if all of that comes just after
+    fn again(v: &mut [A], i: usize, id: u32, mut left: u32) -> bool {
+        let A::S(_, S::Set(q, t)) = &v[i + 1] else { return false };
+        let (q, t) = (q.clone(), t.clone());
+        fn put(e: &X, t: &X, q: &X) -> X { if e == t { q.clone() } else { x(e.map(&mut |k| put(k, t, q))) } }
+        let mut new = vec![];
+        for a in &v[i + 2..] {
+            if left == 0 { break; }
+            let mut n = 0;
+            each(std::slice::from_ref(&hollow(a)), &mut |e| n += e.uses_tmp(id));
+            let b = match a {
+                A::S(pc, s) => A::S(*pc, s.map(&mut |e| put(e, &t, &q))),
+                A::If(c, a, b) if n == left => A::If(put(c, &t, &q), a.clone(), b.clone()),
+                _ => return false,
+            };
+            if n > left { return false; }
+            left -= n;
+            if left > 0 && (matches!(a, A::S(_, s) if s.exprs().iter().any(|e| e.acts())) || sets(std::slice::from_ref(a), &q)) { return false; }
+            new.push(b);
+        }
+        if left > 0 { return false; }
+        for (k, b) in new.into_iter().enumerate() { v[i + 2 + k] = b; }
+        true
+    }
+    let mut n: std::collections::HashMap<u32, (u32, u32)> = Default::default();
+    lists(v, &mut |v| for i in 0..v.len() { for id in sites(v, i) { n.entry(id).or_default().0 += 2; } });
+    if n.is_empty() { return; }
+    each(v, &mut |e| { e.count(&mut |e| if let E::Tmp { id, .. } = e { if let Some(k) = n.get_mut(id) { k.1 += 1; } }); });
+    lists(v, &mut |v| {
+        let mut i = 0;
+        while i < v.len() {
+            for id in sites(v, i) {
+                let (k, all) = n[&id];
+                if k != all && !(k == 2 && again(v, i, id, all - 2)) { break; }
+                let A::S(_, S::Set(q, t)) = v.remove(i + 1) else { unreachable!() };
+                if let A::S(_, S::Extract(ds, _)) = &mut v[i] { for d in ds.iter_mut() { if d.0.as_ref() == Some(&t) { d.0 = Some(q.clone()); } } }
+            }
+            i += 1;
+        }
+    });
 }
 /// Every expression, including destinations.
 pub fn each(v: &[A], f: &mut dyn FnMut(&X)) {

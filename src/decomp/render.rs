@@ -44,6 +44,8 @@ pub struct Ren<'c, 'a> {
     msg: RefCell<Vec<Field>>,
     /// What could not be written as the code has it.
     pub trouble: RefCell<Vec<String>>,
+    /// The type of one variant whose record's fields are being written.
+    one: Cell<Ty>,
     /// Names that mean something else in this procedure.
     pub names: RefCell<HashMap<SEIndex, String>>,
     /// Declared here: FOR's own variables.
@@ -85,7 +87,7 @@ fn paren(v: &V, p: u8) -> String { if v.p < p { format!("({})", v.s) } else { v.
 
 impl<'c, 'a> Ren<'c, 'a> {
     pub fn new(cx: &'c Cx<'a>, s: &'a Sym<'a>) -> Self {
-        Ren { cx, s, naming: Cell::new(true), scope_tmps: Default::default(), own_results: Default::default(), scope_procs: Default::default(), locked: Cell::new(0), catches: Default::default(), unwinds: Default::default(), inside: Default::default(), msg: Default::default(), trouble: Default::default(), names: Default::default(), declared: Default::default(), loop_vars: Default::default(), loop_tmps: Default::default(), inner: Cell::new(usize::MAX), ind: Cell::new(0), scopes: Default::default(), results: Default::default(), consts: Default::default(), inner_consts: Default::default(), inner_used: Default::default(), locked_by: Default::default(), frame: Default::default(), globs: Default::default(), depth: Cell::new(0) }
+        Ren { cx, s, naming: Cell::new(true), scope_tmps: Default::default(), own_results: Default::default(), scope_procs: Default::default(), locked: Cell::new(0), catches: Default::default(), unwinds: Default::default(), inside: Default::default(), msg: Default::default(), trouble: Default::default(), one: Default::default(), names: Default::default(), declared: Default::default(), loop_vars: Default::default(), loop_tmps: Default::default(), inner: Cell::new(usize::MAX), ind: Cell::new(0), scopes: Default::default(), results: Default::default(), consts: Default::default(), inner_consts: Default::default(), inner_used: Default::default(), locked_by: Default::default(), frame: Default::default(), globs: Default::default(), depth: Cell::new(0) }
     }
     fn bad(&self, s: impl Into<String>) { let s = s.into(); let mut t = self.trouble.borrow_mut(); if !t.contains(&s) { t.push(s); } }
 
@@ -226,7 +228,7 @@ impl<'c, 'a> Ren<'c, 'a> {
         let short = matches!(x.addr, Some((_, false))) && !x.s.starts_with("LONG[") || x.ty == 0 && !x.s.is_empty() && x.s.bytes().all(|c| c.is_ascii_digit() || b" +*".contains(&c)) && !x.s.contains("65536");
         let x = if short && self.s.words(want) == 2 { V { s: format!("LONG[{}]", x.s), p: PRIM, ..x } } else { x };
         if x.addr.is_none() && self.s.words(want) == 1 && self.ranged(want) && self.checked(&x.s) {
-            if !self.s.is_num(want) { return fit(format!("VAL[{}]", x.s), PRIM, want); }
+            if !self.s.is_num(want) || x.ty != 0 && self.s.tag(self.s.range_root(x.ty)) == tc::ENUMERATED && !self.s.is_char(x.ty) && !self.s.is_bool(x.ty) { return fit(format!("VAL[{}]", x.s), PRIM, want); }
             if x.ty != 0 && self.s.is_num(x.ty) { return V { ty: want, fits: true, ..x }; }
         }
         if self.transient(want) { return fit(format!("LOOPHOLE[{}]", x.s), PRIM, want); }
@@ -263,6 +265,12 @@ impl<'c, 'a> Ren<'c, 'a> {
                 return if y.ty == 0 || s.assignable(s.range_root(want), y.ty) || s.is_num(want) && s.is_num(y.ty) { fit(y.s, y.p, want) } else { y };
             }
             if self.cx.off(e) { return self.val(&self.cx.un(&Rc::new(e.clone())), want); }
+        }
+        // a long number in an INTEGER, whose range is checked
+        if let E::Bin { op: Op::Add, w: 1, a, b, .. } = e {
+            if let (E::Inst { code, args, .. }, E::K(0x8000), true) = (&**a, &**b, self.cx.u.checks.get()) {
+                if let ([0o244], E::Bin { op: Op::Add, w: 2, a: l, b, .. }) = (&code[..], &*args[0]) { if matches!(**b, E::K(0x8000) | E::KK(0x8000)) { return fit(format!("INTEGER[{}]", self.expr(l, 0)), PRIM, T_INT); } }
+            }
         }
         // a condition where a number or another enumeration is stored
         if e.is_bool() && want != 0 && s.words(want) == 1 && !s.is_bool(want) && !s.is_unspec(want) && matches!(s.tag(s.range_root(want)), tc::ENUMERATED | tc::BASIC) && !s.is_char(want) {
@@ -591,7 +599,10 @@ impl<'c, 'a> Ren<'c, 'a> {
         let x = self.val(e, 0);
         let ok = x.ty != 0 && (s.is_num(x.ty) && s.words(x.ty) == 1 && (s.is_nat(x.ty) || s.is_signed(x.ty) == signed) || s.is_unspec(x.ty));
         let t = if signed { T_INT } else { T_CARD };
-        if ok || x.ty != 0 && s.is_num(x.ty) && s.words(x.ty) == 1 && self.checked(&x.s) { V { s: paren(&x, p), ..x } } else { fit(format!("LOOPHOLE[{}, {}]", x.s, s.type_text(t)), PRIM, t) }
+        if ok && !(t == T_CARD && s.is_unspec(x.ty) && matches!(e, E::Bin { op: Op::Add | Op::Sub, .. })) { return V { s: paren(&x, p), ..x }; }
+        if ok { return fit(format!("CARDINAL[{}]", x.s), PRIM, t); }
+        // (the conversion checks its range)
+        if x.ty != 0 && s.is_num(x.ty) && s.words(x.ty) == 1 && self.checked(&x.s) { fit(format!("{}[{}]", s.type_text(t), x.s), PRIM, t) } else { fit(format!("LOOPHOLE[{}, {}]", x.s, s.type_text(t)), PRIM, t) }
     }
 
     /// A word to be made long: one with no type would have to be long itself.
@@ -942,7 +953,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 let mut y = self.val(x, 0);
                 if s.tag(y.ty) == tc::RECORD { y = self.as_int(x, false, ANY); }
                 let t = y.ty;
-                let (lo, hi) = if s.is_num(t) && !matches!(&*hi, E::K(_)) { let g = s.is_signed(t); (self.as_int(&lo, g, ANY).s, self.as_int(&hi, g, ANY).s) } else { (self.expr(&lo, t), self.expr(&hi, t)) };
+                let (lo, hi) = if s.is_num(t) && !matches!(&*hi, E::K(_)) { let g = s.is_signed(t) && !s.is_nat(t); (self.as_int(&lo, g, ANY).s, self.as_int(&hi, g, ANY).s) } else { (self.expr(&lo, t), self.expr(&hi, t)) };
                 let r = format!("{} IN [{lo}..{hi}{close}", paren(&y, REL + 1));
                 if neg { fit(format!("NOT {r}"), NOT, T_BOOL) } else { fit(r, REL, T_BOOL) }
             };
@@ -1073,6 +1084,12 @@ impl<'c, 'a> Ren<'c, 'a> {
                 }
                 if self.step_type(&q).and_then(|r| self.seq_tag(r)).is_some_and(|g| g == *f) { return fit(format!("LOOPHOLE[@{x}, {}]", s.type_text(want)), PRIM, want); }
             } }
+            // (an element that is something else: its index would be checked)
+            if let (Some(Sel::Index(..)), Some((r, true)), true) = (pl.sel.last(), s.referent(want), self.cx.u.bounds.get()) {
+                if let E::Bin { op: Op::Add, a: b, b: k, .. } = &*p {
+                    if let (E::K(k), false, 2) = (&**k, s.same(r, pl.ty) || s.is_unspec(r), b.words()) { return fit(format!("LOOPHOLE[{} + {k}, {}]", self.at(b, 0, ADD), s.type_text(want)), PRIM, want); }
+                }
+            }
             return V { s: format!("@{x}"), p: UNARY, ty: 0, addr: Some((pl.ty, long)), fits: false };
         }
         match e {
@@ -1570,6 +1587,21 @@ impl<'c, 'a> Ren<'c, 'a> {
         if self.left_out(t, &st) { return None; }
         self.fields_value(t, &st, 0).or_else(|| self.split_constants(t, st).and_then(|st| self.fields_value(t, &st, 0)))
     }
+    /// A new object where its pointer's type doesn't tell what it is, as the
+    /// record type that its first values fit.
+    fn made(&self, z: &str, words: Option<u32>, sets: &[X], catch: &str) -> Option<V> {
+        if sets.len() < 2 { return None; }
+        let s = self.s;
+        let mut found: Option<(Ty, String)> = None;
+        for t in s.records(words?) {
+            if found.as_ref().is_some_and(|f| s.under(f.0) == s.under(t)) || !s.enough(t) || !self.fits_new(t, sets) { continue; }
+            let Some(v) = self.new_value(t, sets).filter(|v| !["LOOPHOLE[", ": NULL", ": ]", ": ,"].iter().any(|n| v.contains(n))) else { continue };
+            match &found { Some(f) if f.1 != v => return None, Some(_) => {} None => found = Some((t, v)) }
+        }
+        let (t, v) = found?;
+        let init = if v.is_empty() { v } else { format!(" ← {v}") };
+        Some(V { s: format!("{z}.NEW[{}{init}{catch}]", s.type_text(t)), p: PRIM, ty: s.pointer_to(t, true), addr: None, fits: false })
+    }
     /// Whether these values, stored one by one, can be said as one of type `t`.
     pub fn fits_value(&self, t: Ty, st: &[(u32, u32, X)], loose: bool) -> bool {
         if self.left_out(t, st) || self.all_defaults(t, st) { return false; }
@@ -1625,34 +1657,35 @@ impl<'c, 'a> Ren<'c, 'a> {
     fn split_parts(&self, t: Ty, st: Vec<(u32, u32, X)>, part: bool) -> Option<Vec<(u32, u32, X)>> {
         let s = self.s;
         // the fields, down to those that some store has
-        fn leaves(s: &Sym, t: Ty, base: u32, st: &[(u32, u32, X)], out: &mut Vec<(u32, u32)>) -> Option<()> {
+        fn leaves(s: &Sym, t: Ty, one: Ty, base: u32, st: &[(u32, u32, X)], out: &mut Vec<(u32, u32)>) -> Option<()> {
             let bits = s.bits(t);
             if st.iter().any(|x| x.0 == base && (x.1 == bits || x.1 == s.words(t) * 16) && !matches!(&*x.2, E::K(_) | E::KK(_))) { out.push((base, bits)); return Some(()); }
-            { let u = s.under(t); if s.tag(t) == tc::RECORD && s.st.rec_linked(u) && s.st.rec_link_type(u) != t { return leaves(s, s.st.rec_link_type(u), base, st, out); } }
+            { let u = s.under(t); if s.tag(t) == tc::RECORD && s.st.rec_linked(u) && s.st.rec_link_type(u) != t { return leaves(s, s.st.rec_link_type(u), t, base, st, out); } }
             if base == 0 && s.is_string_body(t) && st.len() == 2 && st[1].0 == 16 { out.extend([(0, 16), (16, 16)]); return Some(()); }
             if s.tag(t) != tc::RECORD || s.is_string_body(t) || !s.enough(t) { out.push((base, bits)); return Some(()); }
             for f in s.fields(t) {
-                if s.tag(f.ty) != tc::UNION { if s.tag(f.ty) == tc::RECORD && f.bits == s.bits(f.ty) { leaves(s, f.ty, base + f.bit, st, out)?; } else { out.push((base + f.bit, f.bits)); } continue; }
-                arm(s, f.ty, base, st, out)?;
+                if s.tag(f.ty) != tc::UNION { if s.tag(f.ty) == tc::RECORD && f.bits == s.bits(f.ty) { leaves(s, f.ty, 0, base + f.bit, st, out)?; } else { out.push((base + f.bit, f.bits)); } continue; }
+                arm(s, f.ty, one, base, st, out)?;
             }
             Some(())
         }
         // those of the variant that the stores choose
-        fn arm(s: &Sym, t: Ty, base: u32, st: &[(u32, u32, X)], out: &mut Vec<(u32, u32)>) -> Option<()> {
+        fn arm(s: &Sym, t: Ty, one: Ty, base: u32, st: &[(u32, u32, X)], out: &mut Vec<(u32, u32)>) -> Option<()> {
             let un = s.under(t);
-            if !s.st.union_controlled(un) { return None; }
-            let tag = s.st.union_tag_sei(un);
-            let a = crate::mesac::symops::BitAddress::from_unspec(s.st.id_value(tag));
-            let (tb, tn) = (base + a.wd * 16 + a.bd, s.st.id_info(tag));
-            out.push((tb, tn));
-            let k = st.iter().find_map(|x| part_of(x, tb, tn))?;
-            let c = s.case_for(un, k as u32)?;
+            let (tb, c) = if s.st.union_controlled(un) {
+                let tag = s.st.union_tag_sei(un);
+                let a = crate::mesac::symops::BitAddress::from_unspec(s.st.id_value(tag));
+                let (tb, tn) = (base + a.wd * 16 + a.bd, s.st.id_info(tag));
+                out.push((tb, tn));
+                let k = st.iter().find_map(|x| part_of(x, tb, tn))?;
+                (Some(tb), s.case_for(un, k as u32)?)
+            } else { (None, s.case_of(un, one)?) };
             if !s.enough(c) { return None; }
             for g in s.vars(s.st.rec_field_ctx(s.under(c))) {
-                if g.bits == 0 || base + g.bit == tb { continue; }
+                if g.bits == 0 || Some(base + g.bit) == tb { continue; }
                 match s.tag(g.ty) {
-                    tc::RECORD if g.bits == s.bits(g.ty) => leaves(s, g.ty, base + g.bit, st, out)?,
-                    tc::UNION if st.iter().any(|x| x.0 + x.1 > base + g.bit) => arm(s, g.ty, base, st, out)?,
+                    tc::RECORD if g.bits == s.bits(g.ty) => leaves(s, g.ty, 0, base + g.bit, st, out)?,
+                    tc::UNION if st.iter().any(|x| x.0 + x.1 > base + g.bit) => arm(s, g.ty, 0, base, st, out)?,
                     tc::UNION => {}
                     tc::SEQUENCE => return None,
                     _ => out.push((base + g.bit, g.bits)),
@@ -1669,7 +1702,7 @@ impl<'c, 'a> Ren<'c, 'a> {
         // values side by side go to a field each, unless one field has them all
         let split = |k: &(u32, u32, X)| -> Vec<(u32, u32, X)> { if let E::Cat(v) = &*k.2 { let mut at = k.0; v.iter().map(|e| { let r = (at, e.words() * 16, e.clone()); at += r.1; r }).collect() } else { vec![k.clone()] } };
         let mut fs = vec![];
-        (if part { arm } else { leaves })(s, t, 0, &st.iter().flat_map(split).collect::<Vec<_>>(), &mut fs)?;
+        (if part { arm } else { leaves })(s, t, 0, 0, &st.iter().flat_map(split).collect::<Vec<_>>(), &mut fs)?;
         let st: Vec<(u32, u32, X)> = st.iter().flat_map(|k| if fs.contains(&(k.0, k.1)) { vec![k.clone()] } else { split(k) }).collect();
         let mut out = vec![];
         for x0 in &st {
@@ -1719,7 +1752,14 @@ impl<'c, 'a> Ren<'c, 'a> {
                 let (lo, hi) = (base + off * 16, base + (off + n) * 16);
                 if let Some(w) = st.iter().find(|x| x.0 <= lo && hi <= x.0 + x.1) { return Some(Rc::new(sub_e(w.2.clone(), lo / 16 - w.0 / 16, n))); }
                 // an element that is a record or an array of its own
-                let part: Vec<(u32, u32, X)> = st.iter().filter(|x| x.0 >= lo && x.0 + x.1 <= hi).map(|x| (x.0 - lo, x.1, x.2.clone())).collect();
+                // (the end of one and the start of the next can be stored together)
+                let mut part: Vec<(u32, u32, X)> = vec![];
+                for x in st.iter().filter(|x| x.0 < hi && lo < x.0 + x.1) {
+                    if x.0 >= lo && x.0 + x.1 <= hi { part.push((x.0 - lo, x.1, x.2.clone())); continue; }
+                    if x.0 % 16 != 0 || x.1 % 16 != 0 || x.2.acts() { return None; }
+                    let (from, to) = (x.0.max(lo), hi.min(x.0 + x.1));
+                    part.push((from - lo, to - from, Rc::new(sub_e(x.2.clone(), (from - x.0) / 16, (to - from) / 16))));
+                }
                 let part = s.unpad(c, part);
                 // (a record can have fields without a value, and a variant shorter than others)
                 if part.iter().map(|x| x.1).sum::<u32>() != hi - lo && (part.is_empty() || s.tag(c) != tc::RECORD || !self.fits_value(c, &part, true)) { return None; }
@@ -1730,7 +1770,12 @@ impl<'c, 'a> Ren<'c, 'a> {
         if let ([(b0, 16, len), (b1, 16, max)], true) = (st, s.is_string_body(t)) { if *b0 == base && *b1 == base + 16 { return Some(format!("[length: {}, maxlength: {}, text:]", self.at(len, T_CARD, 1), self.at(max, T_CARD, 1))); } }
         if u == 0 || s.st.cons_tag(u) != tc::RECORD || s.is_string_body(t) || !s.enough(t) { return None; }
         // one variant: a record of the whole type, its tag among the values
-        if s.st.rec_linked(u) && s.st.rec_link_type(u) != t { return self.fields_value(s.st.rec_link_type(u), st, base); }
+        if s.st.rec_linked(u) && s.st.rec_link_type(u) != t {
+            let was = self.one.replace(t);
+            let v = self.fields_value(s.st.rec_link_type(u), st, base);
+            self.one.set(was);
+            return v;
+        }
         let mut out: Vec<String> = vec![];
         let mut used = 0;
         for f in s.fields(t) {
@@ -1771,26 +1816,28 @@ impl<'c, 'a> Ren<'c, 'a> {
         let un = s.under(t);
         let here: Vec<(u32, u32, X)> = st.iter().filter(|x| x.0 >= lo).cloned().collect();
         if here.is_empty() { return Some(None); }
-        if !s.st.union_controlled(un) { return None; }
-        let a = crate::mesac::symops::BitAddress::from_unspec(s.st.id_value(s.st.union_tag_sei(un)));
-        let tb = base + a.wd * 16 + a.bd;
-        let tag = here.iter().find(|x| x.0 == tb && x.1 == s.st.id_info(s.st.union_tag_sei(un)))?;
-        let E::K(k) = &*tag.2 else { return None };
-        let c = s.case_for(un, *k as u32)?;
+        // the tag's bit; with no tag the type tells the variant
+        let (tb, c) = if s.st.union_controlled(un) {
+            let a = crate::mesac::symops::BitAddress::from_unspec(s.st.id_value(s.st.union_tag_sei(un)));
+            let tb = base + a.wd * 16 + a.bd;
+            let tag = here.iter().find(|x| x.0 == tb && x.1 == s.st.id_info(s.st.union_tag_sei(un)))?;
+            let E::K(k) = &*tag.2 else { return None };
+            (Some(tb), s.case_for(un, *k as u32)?)
+        } else { (None, s.case_of(un, self.one.get())?) };
         let r = s.under(c);
         let mut fv = vec![];
-        let mut used = 1;
+        let mut used = tb.is_some() as usize;
         for g in s.vars(s.st.rec_field_ctx(r)) {
             if s.tag(g.ty) == tc::UNION {
-                let inner: Vec<_> = here.iter().filter(|x| x.0 != tb).cloned().collect();
+                let inner: Vec<_> = here.iter().filter(|x| Some(x.0) != tb).cloned().collect();
                 match self.variant_value(g.ty, &inner, base, base + g.bit)? {
                     Some((v, n)) => { used += n; fv.push(if g.name.is_empty() { v } else { format!("{}: {v}", g.name) }); }
                     None => fv.push(format!("{}: ", g.name)),
                 }
                 continue;
             }
-            let part: Vec<_> = here.iter().filter(|x| x.0 >= base + g.bit && x.0 + x.1 <= base + g.bit + g.bits && x.0 != tb).cloned().collect();
-            if part.is_empty() { if s.default_known(g.sei).is_empty() && s.type_default_known(g.ty).is_empty() && g.bit != a.wd * 16 + a.bd { fv.push(format!("{}: ", g.name)); } continue; }
+            let part: Vec<_> = here.iter().filter(|x| x.0 >= base + g.bit && x.0 + x.1 <= base + g.bit + g.bits && Some(x.0) != tb).cloned().collect();
+            if part.is_empty() { if s.default_known(g.sei).is_empty() && s.type_default_known(g.ty).is_empty() && Some(base + g.bit) != tb { fv.push(format!("{}: ", g.name)); } continue; }
             used += part.len();
             // bits left over
             if g.name.is_empty() && part.iter().all(|p| matches!(&*p.2, E::K(0))) { continue; }
@@ -1902,7 +1949,8 @@ impl<'c, 'a> Ren<'c, 'a> {
                     if r == 0 || s.is_unspec(r) || s.is_string_body(r) {
                         if let (Some(l), Some(m)) = (part(0), part(1)) {
                             let n = sets.iter().map(|x| if let E::Set(d, _) = &**x { d.words() } else { 9 }).sum::<u32>();
-                            if n == 2 && matches!(&*l, E::K(0)) { return v(format!("{z}.NEW[StringBody[{}]{}]", self.as_int(&m, false, ANY).s, catch), PRIM, if want != 0 { want } else { T_STRING }); }
+                            // (the maximum is stored for the size, and again by the value)
+                            if matches!(n, 2 | 3) && matches!(&*l, E::K(0)) { let m = self.as_int(&m, false, ANY).s; let init = if n == 3 { format!(" ← [length: 0, maxlength: {m}, text:]") } else { String::new() }; return v(format!("{z}.NEW[StringBody[{m}]{init}{}]", catch), PRIM, if want != 0 { want } else { T_STRING }); }
                         }
                     }
                     if let ([set], true) = (sets, r == 0 || s.is_unspec(r)) {
@@ -1911,6 +1959,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                             return v(format!("{z}.NEW[{t}[{}]{}]", self.as_int(n, false, ANY).s, catch), PRIM, 0);
                         } }
                     }
+                    if r == 0 || s.is_unspec(r) || !matches!(s.tag(r), tc::RECORD | tc::ARRAY) { if let Some(x) = self.made(&z, words, sets, &catch) { return x; } }
                     // (a record that must have values, and has none)
                     let empty = sets.is_empty() && s.tag(r) == tc::RECORD && !s.st.rec_voidable(s.under(r));
                     if r != 0 && !s.is_unspec(r) && !empty {
@@ -1930,11 +1979,11 @@ impl<'c, 'a> Ren<'c, 'a> {
                                 let rest: Vec<X> = sets.iter().filter(|x| !matches!(&***x, E::Set(d, _) if matches!(&**d, E::Mem { off, n: 1, .. } if s.st.seq_controlled(q) && *off == ta.wd))).cloned().collect();
                                 if rest.is_empty() && !self.voidable(r) { return v(format!("{z}.NEW[{}{catch}]", match words { Some(n) => raw_type(n), None => format!("{}[{}]", self.type_op("WordSequence", "RECORD [SEQUENCE COMPUTED CARDINAL OF UNSPECIFIED]".into()), self.as_int(&c.args[1], false, ANY).s) }), PRIM, 0); }
                                 let usual = |x: &X| matches!(&**x, E::Set(d, k) if matches!(&**d, E::Mem { off, n, .. } if self.first_words(r, *off as u32, *n, k)));
-                                let init = if rest.iter().all(usual) { String::new() } else { match self.new_value(r, &rest) { Some(t) if t.is_empty() => t, Some(t) => format!(" ← {t}"), None => { self.bad("a sequence's first values"); String::new() } } };
+                                let init = if rest.iter().all(usual) { String::new() } else { match self.new_value(r, &rest) { Some(t) if t.is_empty() => t, Some(t) => format!(" ← {t}"), None => { if let Some(x) = self.made(&z, words, sets, &catch) { return x; } self.bad("a sequence's first values"); String::new() } } };
                                 return v(format!("{z}.NEW[{}[{n}]{init}{}]", s.type_text(r), catch), PRIM, want);
                             }
                         } else if words == Some(whole) {
-                            let init = if sets.is_empty() { String::new() } else { match self.new_value(r, sets) { Some(t) if t.is_empty() => t, Some(t) => format!(" ← {t}"), None => { self.bad("a new object's first values"); String::new() } } };
+                            let init = if sets.is_empty() { String::new() } else { match self.new_value(r, sets) { Some(t) if t.is_empty() => t, Some(t) => format!(" ← {t}"), None => { if let Some(x) = self.made(&z, words, sets, &catch) { return x; } self.bad("a new object's first values"); String::new() } } };
                             return v(format!("{z}.NEW[{}{init}{}]", s.type_text(r), catch), PRIM, want);
                         }
                     }
@@ -1945,6 +1994,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                     if let (Some(n @ 1..=8), Some(vs)) = (words, sets.iter().enumerate().map(|(i, x)| match &**x { E::Set(d, y) if matches!(&**d, E::Mem { off, n: 1, .. } if *off == i as u32) => Some(self.loose(y, 1)), _ => None }).collect::<Option<Vec<String>>>()) {
                         if n == vs.len() as u32 { return v(format!("{z}.NEW[{} ← [{}]{}]", raw_type(n.max(3)).replace("[0..3)", &format!("[0..{n})")), vs.join(", "), catch), PRIM, 0); }
                     }
+                    if let Some(x) = self.made(&z, words, sets, &catch) { return x; }
                     if !sets.is_empty() { self.bad(format!("a new object of unknown type {} {words:?} {}", s.type_text(want), s.words(r))); }
                     match words {
                         Some(n) => v(format!("{z}.NEW[{}{}]", raw_type(n), catch), PRIM, 0),
@@ -2328,7 +2378,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             A::S(_, s) => self.simple(s).into_iter().map(|t| format!("{pad}{t};")).collect(),
             A::If(c, a, b) => {
                 // a test of a variant record's tag
-                if let E::Bin { op: Op::Eq, a: on, b: k, w: 1, .. } = &**c { if let E::K(_) = &**k { if let Some(v) = self.with(on, &[(vec![k.clone()], a.clone())], b, ind, last) { return v; } } }
+                if let E::Bin { op: Op::Eq, a: on, b: k, w: 1, .. } = &**c { if let E::K(_) = &**k { if let Some(v) = self.with(on, &[(vec![k.clone()], a.clone())], b, ind, last, false) { return v; } } }
                 let n = self.cx.variants.borrow().len();
                 self.told(c);
                 let v = self.if_text(c, a, b, ind, last);
@@ -2417,6 +2467,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             A::Reject => if last { vec![] } else { one("REJECT".into()) },
             A::Resume(v) => {
                 let rs = self.results.borrow().clone();
+                if !v.is_empty() && v.len() == rs.len() && v.iter().zip(&rs).all(|(v, f)| matches!(&**v, E::Tmp { id, .. } if self.cx.tmps.borrow().get(id).is_some_and(|t| !t.name.is_empty() && t.name == self.id(f.sei)))) { return one("RESUME".into()); }
                 let all = Rc::new(cat_e(v.clone()));
                 let mut at = 0;
                 // several results may be together in one value
@@ -2429,10 +2480,11 @@ impl<'c, 'a> Ren<'c, 'a> {
                 let k = self.arms_fit(on, arms);
                 if k < arms.len() {
                     let k = if k > 1 { k } else { 0 };
+                    if on.acts() { self.bad("a SELECT on a call, with an arm that doesn't fit it"); }
                     let rest = arms[k..].iter().rev().fold(other.clone(), |o, a| vec![A::If(super::tree::untest(on, &a.0), a.1.clone(), o)]);
                     return if k == 0 { self.block(&rest, ind, last) } else { self.stmt(&A::Select(on.clone(), arms[..k].to_vec(), rest), ind, last) };
                 }
-                if let Some(v) = self.with(on, arms, other, ind, last) { return v; }
+                if let Some(v) = self.with(on, arms, other, ind, last, true) { return v; }
                 let mut x = self.val(on, 0);
                 if let Some((c, t)) = self.numbered(on, arms) { (x.s, x.ty) = (c, t); }
                 let mut t = x.ty;
@@ -2875,7 +2927,7 @@ impl<'c, 'a> Ren<'c, 'a> {
     }
 
     /// `WITH x SELECT FROM` for a SELECT on a variant record's tag.
-    fn with(&self, on: &X, arms: &[(Vec<X>, Vec<A>)], other: &[A], ind: usize, last: bool) -> Option<Vec<String>> {
+    fn with(&self, on: &X, arms: &[(Vec<X>, Vec<A>)], other: &[A], ind: usize, last: bool, used: bool) -> Option<Vec<String>> {
         let s = self.s;
         let (un, base) = self.tag_of(on)?;
         let pad = "  ".repeat(ind);
@@ -2886,7 +2938,8 @@ impl<'c, 'a> Ren<'c, 'a> {
         let name = loop { let n = if k == 0 { "v".to_string() } else { format!("v{k}") }; if !self.cx.variants.borrow().iter().any(|x| x.1 == n) && !hides(&n) { break n; } k += 1; };
         let plain = self.trouble.borrow().len();
         let _ = plain;
-        let mut used = false;
+        // (`WITH` it is even if no arm has a use for it: it names the record more often)
+        let mut used = used && !self.cx.asks(super::ways::Kind::Tagged, on);
         for (ks, b) in arms {
             let cs: Option<Vec<SEIndex>> = ks.iter().map(|k| if let E::K(q) = &**k { s.case_for(un, *q as u32) } else { None }).collect();
             let cs = cs?;
@@ -2940,6 +2993,23 @@ impl<'c, 'a> Ren<'c, 'a> {
                     // (that far into a record, so that the code is the same)
                     let at = self.type_op(&format!("At{off}{t}"), format!("RECORD [a: ARRAY [0..{off}) OF CARDINAL, f: {t}]"));
                     return vec![format!("LOOPHOLE[{}, {l}POINTER TO {at}].f ← {r}", self.expr(p, 0))];
+                }
+                if let (E::Row { t: t @ 1..NO_TYPE, .. }, E::Mem { p, off: 0, .. }) = (&**x, &**d) {
+                    let own = Rc::new(mem(p.clone(), 0, d.words()));
+                    if !matches!(&**p, E::Bin { .. }) {}
+                    // (what is there is of that type)
+                    else if self.cx.place(&own, 0).is_some_and(|k| k.ty != 0 && self.s.same(k.ty, *t)) { if own != *d { return self.simple(&S::Set(own, x.clone())); } }
+                    else {
+                        let q = self.s.pointer_to(*t, p.words() == 2);
+                        let q = if q != 0 { self.s.type_text(q) } else { format!("{}POINTER TO {}", if p.words() == 2 { "LONG " } else { "" }, self.s.type_text(*t)) };
+                        return vec![format!("LOOPHOLE[{}, {q}]^ ← {}", self.val(p, 0).s, self.given(x, *t))];
+                    }
+                }
+                // just the variant part
+                if let (E::Row { t: rt @ 1..NO_TYPE, st, .. }, E::Loc { .. } | E::Glo { .. } | E::Mem { .. }) = (&**x, &**d) {
+                    if let Some(f) = self.s.fields(*rt).into_iter().rfind(|f| self.s.tag(f.ty) == tc::UNION) {
+                        if !f.name.is_empty() && !st.is_empty() && st.iter().all(|k| k.0 >= f.bit) && (f.bit > 0 || st.iter().map(|k| k.0).min() > Some(0)) && self.variant_part(*rt, st).is_some() { return self.simple(&S::Set(d.clone(), Rc::new(E::Row { t: f.ty, st: st.clone(), n: d.words() }))); }
+                    }
                 }
                 // a record some of which stays as it was, and can't be left out
                 if let (E::Row { t, st, .. }, E::Loc { .. } | E::Glo { .. } | E::Mem { .. }) = (&**x, &**d) {
@@ -3210,11 +3280,23 @@ impl<'c, 'a> Ren<'c, 'a> {
                 },
             }
             let b = &super::tree::map(b, &mut |e| self.message_bits(e, &msg))[..];
+            // the signal's results are variables here, after its arguments
+            let first = 4 + msg.iter().map(|f| self.s.words(f.ty)).sum::<u32>();
+            let own: Vec<u32> = super::emit::tmps(b).keys().copied().filter(|id| {
+                let Some(at) = self.cx.tmp_at.borrow().get(id).copied() else { return false };
+                let mut ts = self.cx.tmps.borrow_mut();
+                let Some(t) = ts.get_mut(id) else { return false };
+                let Some(f) = res.iter().find(|f| first + f.bit / 16 == at && self.s.words(f.ty) == t.n) else { return false };
+                let name = self.id(f.sei);
+                if !name.starts_with(|c: char| c.is_ascii_alphabetic()) || f.name.is_empty() { return false; }
+                (t.name, t.ty) = (name, f.ty);
+                true
+            }).collect();
             self.msg.replace(msg);
             self.results.replace(res);
             let head = format!("{} =>", names.join(", "));
             // its own temporaries
-            let ts: Vec<(String, String)> = super::emit::tmps(&super::emit::outside(b)).keys().filter(|id| !self.placed_tmp(**id)).map(|&id| (self.tmp(id), self.tmp_decl(id))).collect();
+            let ts: Vec<(String, String)> = super::emit::tmps(&super::emit::outside(b)).keys().filter(|id| !self.placed_tmp(**id) && !own.contains(id)).map(|&id| (self.tmp(id), self.tmp_decl(id))).collect();
             // and procedures
             let mut inside = self.inside.borrow().get(&k).cloned().unwrap_or_default();
             let text = if inside.is_empty() { vec![] } else { self.block(b, ind + 1, true) };
