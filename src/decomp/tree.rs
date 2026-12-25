@@ -2253,6 +2253,24 @@ pub fn pair_locks(v: &mut Vec<A>) {
             _ => {}
         }
     }
+    // (each arm gives it back at its end, or before a value it has for what follows)
+    let back = |b: &[A]| -> Option<Vec<A>> {
+        let k = b.iter().rposition(|a| matches!(a, A::S(_, S::Unlock(_))))?;
+        let rest = |a: &A| matches!(a, A::S(_, S::Set(d, e)) if matches!(&**d, E::Tmp { .. }) && matches!(&**e, E::K(_) | E::KK(_) | E::Loc { .. }));
+        if b[..k].iter().any(|a| has(a, &|a| matches!(a, A::S(_, S::Unlock(_) | S::Lock(_)) | A::Ret(..)))) || !b[k + 1..].iter().all(rest) { return None; }
+        Some(b[..k].iter().chain(&b[k + 1..]).cloned().collect())
+    };
+    let mut i = 1;
+    while i < v.len() {
+        let open = v[..i].iter().rev().find_map(|a| match a { A::S(_, S::Lock(_)) => Some(true), A::S(_, S::Unlock(_)) => Some(false), _ => None }) == Some(true);
+        if let (true, A::If(c, p, q)) = (open, &v[i]) {
+            if let (Some(a), Some(b), Some(u)) = (back(p), back(q), p.iter().find(|a| matches!(a, A::S(_, S::Unlock(_)))).cloned()) {
+                let new = A::If(c.clone(), a, b);
+                v.splice(i..=i, [new, u]);
+            }
+        }
+        i += 1;
+    }
     let mut i = 0;
     while i < v.len() {
         if let A::Enable(_, b) | A::Scope(_, b) = &mut v[i] {
@@ -2260,6 +2278,12 @@ pub fn pair_locks(v: &mut Vec<A>) {
                 let u = b.pop().unwrap();
                 v.insert(i + 1, u);
             }
+        }
+        // (and into the scope of the procedure's own variables, that took it)
+        if i > 0 && matches!(v[i], A::S(_, S::Unlock(_))) && matches!(&v[i - 1], A::Scope(_, b) if open(b)) {
+            let u = v.remove(i);
+            if let A::Scope(_, b) = &mut v[i - 1] { b.push(u); }
+            continue;
         }
         if i > 0 && matches!(v[i], A::S(_, S::Unlock(_))) && matches!(v[i - 1], A::If(..)) && open(&v[i - 1..i]) {
             let u = v.remove(i);
@@ -2270,6 +2294,41 @@ pub fn pair_locks(v: &mut Vec<A>) {
         }
         i += 1;
     }
+}
+/// The statements after a lock is taken, where all go to a RETURN that has the
+/// lock given back just before it: without that.
+pub fn returns_unlocked(v: &[A]) -> Option<Vec<A>> {
+    fn go(v: &[A], open: &mut Vec<usize>, some: &mut bool) -> Option<Vec<A>> {
+        let mut out: Vec<A> = vec![];
+        for (i, a) in v.iter().enumerate() {
+            let new = match a {
+                A::S(_, S::Unlock(_)) if matches!(v.get(i + 1), Some(A::Ret(..))) => continue,
+                A::S(_, S::Lock(_) | S::Unlock(_)) | A::Leave(..) => return None,
+                A::Ret(pc, r) => {
+                    if i == 0 || !matches!(v[i - 1], A::S(_, S::Unlock(_))) { return None; }
+                    *some = true;
+                    // (its value is computed before)
+                    let e = match (out.last(), &r[..]) { (Some(A::S(_, S::Set(d, e))), [t]) if d == t && matches!(&**t, E::Tmp { .. }) => Some(e.clone()),
+                        (Some(A::S(_, S::Extract(ds, e))), [t]) if matches!(&**t, E::Tmp { .. }) && matches!(&ds.iter().filter(|d| d.0.is_some()).collect::<Vec<_>>()[..], [d] if d.0.as_ref() == Some(t)) => ds.iter().find(|d| d.0.is_some()).map(|d| x(sub_e(e.clone(), d.1, d.2))),
+                        _ => None };
+                    if let Some(e) = e { out.pop(); A::Ret(*pc, vec![e]) } else { a.clone() }
+                }
+                A::Goto(l) | A::Exit(l) | A::Next(l) if !open.contains(l) => return None,
+                A::If(c, p, q) => A::If(c.clone(), go(p, open, some)?, go(q, open, some)?),
+                A::Loop(l, h, b) => { open.push(*l); let b = go(b, open, some); open.pop(); A::Loop(*l, h.clone(), b?) }
+                A::Block(l, p, q) => { open.push(*l); let p = go(p, open, some); open.pop(); A::Block(*l, p?, go(q, open, some)?) }
+                A::Select(c, arms, d) => { let mut n = vec![]; for k in arms { n.push((k.0.clone(), go(&k.1, open, some)?)); } A::Select(c.clone(), n, go(d, open, some)?) }
+                A::Enable(k, b) => A::Enable(*k, go(b, open, some)?),
+                A::Scope(k, b) => A::Scope(*k, go(b, open, some)?),
+                a => a.clone(),
+            };
+            out.push(new);
+        }
+        Some(out)
+    }
+    let mut some = false;
+    let b = go(v, &mut vec![], &mut some)?;
+    (some && !falls(&b)).then_some(b)
 }
 /// The statements without those under a lock.
 pub fn unlocked(v: &[A]) -> Vec<A> {
@@ -2713,3 +2772,81 @@ pub fn has(a: &A, f: &dyn Fn(&A) -> bool) -> bool {
 }
 
 pub type Labels = HashMap<usize, String>;
+
+/// `WITH z: list.First[] SELECT FROM`: what is selected on has its value from a
+/// call, which stands for `z` in the arms too, so it is made again there.  Such
+/// tests of a value kept from the call are a SELECT on the call's tag.
+pub fn select_calls(v: &mut Vec<A>) -> bool {
+    // (where each is says nothing of what it is)
+    fn plain(e: &X) -> X { let e = x(e.map(&mut |k| plain(k))); if let E::Call(c) = &*e { x(E::Call(std::rc::Rc::new(Call { pc: 0, ..(**c).clone() }))) } else { e } }
+    fn tested(a: &A, t: u32) -> Option<(X, Vec<(Vec<X>, Vec<A>)>, Vec<A>)> {
+        let of = |on: &X| matches!(&**on, E::Bin { op: Op::Shift, a, b, .. } if matches!(&**a, E::Sub { e, n: 1, .. } if matches!(&**e, E::Tmp { id, .. } if *id == t)) && matches!(&**b, E::K(0xFFF1..)));
+        match a {
+            A::Select(on, arms, other) if of(on) => Some((on.clone(), arms.clone(), other.clone())),
+            A::If(c, p, q) => {
+                let E::Bin { op: op @ (Op::Eq | Op::Ne), w: 1, a: on, b: k, .. } = &**c else { return None };
+                if !of(on) || !matches!(&**k, E::K(_)) { return None; }
+                let (p, q) = if *op == Op::Eq { (p, q) } else { (q, p) };
+                let (mut arms, mut other) = (vec![(vec![k.clone()], p.clone())], q.clone());
+                // (what follows the test is for each that gets there: the same
+                // statement at the ends of several arms has its code once)
+                if let [a, after @ ..] = &q[..] { if let Some((o, mut more, mut rest)) = tested(a, t) { if o == *on && (after.len() <= 2 || more.iter().all(|a| !falls(&a.1))) {
+                    for b in more.iter_mut().map(|a| &mut a.1).chain([&mut rest]) { if falls(b) { b.extend(after.iter().cloned()); } }
+                    arms.extend(more);
+                    other = rest;
+                } } }
+                Some((on.clone(), arms, other))
+            }
+            _ => None,
+        }
+    }
+    // `t ← z.a; IF t = b THEN ...` is one on a field of it
+    fn on_field(v: &mut Vec<A>) {
+        let Some(A::S(_, S::Set(d, e))) = v.first() else { return };
+        let E::Tmp { id, .. } = **d else { return };
+        if !e.any(&mut |e| matches!(e, E::Sub { e, .. } if matches!(&**e, E::Call(_)))) { return; }
+        fn arms(v: &[A], id: u32, to: &mut Vec<(Vec<X>, Vec<A>)>) -> Vec<A> {
+            if let Some(A::If(c, p, q)) = v.first() { if let E::Bin { op: op @ (Op::Eq | Op::Ne), a, b, .. } = &**c {
+                let (p, q) = if *op == Op::Eq { (p, q) } else { (q, p) };
+                if matches!(&**a, E::Tmp { id: i, .. } if *i == id) && b.uses_tmp(id) == 0 && !b.acts() && uses(p, id) == 0 && (v.len() == 1 || !falls(p)) {
+                    to.push((vec![b.clone()], p.clone()));
+                    let rest: Vec<A> = q.iter().chain(&v[1..]).cloned().collect();
+                    return if q.is_empty() || v.len() == 1 || falls(q) { arms(&rest, id, to) } else { q.clone() };
+                }
+            } }
+            v.to_vec()
+        }
+        let mut found = vec![];
+        let rest = arms(&v[1..], id, &mut found);
+        if found.len() < 2 || uses(&rest, id) > 0 { return; }
+        *v = vec![A::Select(e.clone(), found, rest)];
+    }
+    let mut some = false;
+    for a in v.iter_mut() {
+        let mut new = false;
+        super::ways::each_list(a, &mut |b| new |= select_calls(b));
+        if let (A::Loop(id, _, b), true) = (a, new) { let id = *id; tail(b, &A::Next(id), &[]); }
+        some |= new;
+    }
+    let mut i = 0;
+    while i + 1 < v.len() {
+        i += 1;
+        let A::S(_, S::Set(d, call)) = &v[i - 1] else { continue };
+        let (E::Tmp { id, .. }, E::Call(_)) = (&**d, &**call) else { continue };
+        let Some((on, arms, other)) = tested(&v[i], *id) else { continue };
+        let call = plain(call);
+        // it is made again in an arm, and what is kept of it is only for the tests
+        let mut again = false;
+        for (_, b) in &arms { each(b, &mut |e| again |= e.any(&mut |e| matches!(e, E::Sub { e, .. } if matches!(&**e, E::Call(_)) && plain(e) == call))); }
+        if !again || arms.iter().map(|a| uses(&a.1, *id)).sum::<u32>() + uses(&other, *id) + uses(&v[i + 1..], *id) > 0 { continue; }
+        let E::Bin { a: word, b: by, .. } = &*on else { continue };
+        let (E::Sub { off, .. }, E::K(by)) = (&**word, &**by) else { continue };
+        let tag = x(E::Bits { e: x(E::Sub { e: call, off: *off, n: 1 }), pos: 0, size: 16 - by.wrapping_neg() as u32 });
+        let mut arms = arms;
+        for a in arms.iter_mut() { on_field(&mut a.1); }
+        v[i] = A::Select(tag, arms, other);
+        v.remove(i - 1);
+        some = true;
+    }
+    some
+}

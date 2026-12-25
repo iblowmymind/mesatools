@@ -531,16 +531,26 @@ mesatools decompile Config.bcd -m Foo -s Foo.symbols
   itself and looks for the code it makes: `Space.PageFromLongPointer[p]`.
   An argument written `2 * CARDINAL.SIZE` is a constant that the original's
   compiler kept in a variable, which it does for one worked out late.
-  INLINE procedures that it can't recognise, and the module's own, appear as
-  the code they became.
+  INLINE procedures that it can't recognise appear as the code they became.
+- Of the module's own INLINE procedures the symbols have the names and the
+  types. What they do is recovered from the places where they were expanded:
+  the table of where each statement begins gives all of an expansion the place
+  of its call, and the variables in it have the names of its parameters. Each
+  way of reading such a place is tried as the procedure's body, and the
+  one that brings the callers' code closest to the original's is kept. One that
+  can't be recovered has a comment with its type, and its calls appear as the
+  code they became. The body can be longer than the source's, because
+  what it calls is recovered only sometimes too.
+- A monitor lock taken in a procedure that isn't an ENTRY one is written as an
+  ENTRY INLINE procedure `Locked1` where that takes the same lock, and with
+  `Enter` and `Exit` (as `ProcessOperations` has them) where not.
 - `Bits2To7`, `Words3`, `LowHalf`, `BITAND` and the like are declared at the
   top of the module where the source needs them: a field of a word, a few
   words with no type, or an instruction.
 - A procedure that can't be written keeps its heading, with
   `-- NOT DECOMPILED: Name: why` above it and `ERROR` for a body. The
   same lines are listed at the top of the file. The usual reasons are words
-  of the frame that no variable is known for, monitor locks taken in unusual
-  places, and rare instructions.
+  of the frame that no variable is known for, and rare instructions.
 - An ENABLE whose range ends within a statement is written as several, or as
   catch phrases of the calls it covers.
 - `-I DIR` names a directory with the BCDs of the interfaces the module uses,
@@ -616,9 +626,9 @@ and 97 of fx_sources compile back to the same code as a whole.
 What still differs mostly comes from what a BCD doesn't say:
 
 - INLINE procedures that aren't recognised. Their code is written out as
-  statements, and the compiler lays out and merges those differently. That
-  goes above all for a module's own ones: its BCD has their names and types,
-  but not their bodies.
+  statements, and the compiler lays out and merges those differently. Of a
+  module's own ones that goes above all for those without variables of their
+  own, whose expansions nothing marks as theirs.
 - The order of variables, links and strings, which the compiler sorts by how
   often the source text names them. One use more or less moves them.
 - The order of evaluation, assignments inside expressions, and which way

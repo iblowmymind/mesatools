@@ -6,7 +6,7 @@ use super::ir::*;
 use super::render::Ren;
 use super::lift::{Kind, Proc};
 use super::place::*;
-use super::sym::Ty;
+use super::sym::{Field, Ty};
 use anyhow::{bail, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -679,6 +679,25 @@ pub fn reach(b: &[Block]) -> Vec<bool> {
 
 fn is_inst(e: &X, c: &[u8]) -> bool { matches!(&**e, E::Inst { code, .. } if code.starts_with(c)) }
 
+/// The arguments of an INLINE ENTRY procedure are stored before block `i`,
+/// where it takes the lock and its variables begin: they have its names.
+fn locked_with(p: &mut Proc, i: usize, lock: &X) {
+    let pc = p.b[i].pc;
+    let is = |f: &Field, wd: u32, n: u32| f.bit == wd * 16 && f.bits == n * 16;
+    let pr: Vec<usize> = preds(&p.b)[i].iter().copied().filter(|&q| q != i).collect();
+    let [q] = pr[..] else { return };
+    // the lock itself, or else what is stored last before it
+    let (wd, n) = match (&**lock, p.b[q].s.last()) {
+        (&E::Loc { lvl: 0, wd, n, v: 0 }, _) => (wd, n),
+        (_, Some((_, S::Set(d, _)))) => { let E::Loc { lvl: 0, wd, n, v: 0 } = **d else { return }; (wd, n) }
+        _ => return,
+    };
+    let Some(fs) = p.scope.blocks.iter().filter(|b| b.0 >= pc && b.2.iter().any(|f| is(f, wd, n))).min_by_key(|b| (b.0, std::cmp::Reverse(b.1))).map(|b| b.2.clone()) else { return };
+    let name = |e: &X| -> X { match &**e { E::Loc { lvl: 0, wd, n, v: 0 } => fs.iter().find(|f| is(f, *wd, *n)).map_or(e.clone(), |f| x(E::Loc { lvl: 0, wd: *wd, n: *n, v: f.sei })), _ => e.clone() } };
+    for (_, s) in p.b[q].s.iter_mut().rev() { match s { S::Set(d, _) if name(d) != *d => *d = name(d), _ => break } }
+    for (_, s) in p.b.iter_mut().flat_map(|b| &mut b.s) { match s { S::Lock(l) | S::Unlock(l) if *l == *lock => *l = name(l), _ => {} } }
+}
+
 /// ENTRY's lock, WAIT's retry loop.
 fn locks(cx: &Cx, p: &mut Proc) {
     // in another procedure the lock is an INLINE ENTRY procedure's
@@ -697,9 +716,13 @@ fn locks(cx: &Cx, p: &mut Proc) {
         if again != i || !p.b[i].s.is_empty() { continue; }
         if is_inst(l, &[0o361]) {
             let E::Inst { args, .. } = &**l else { continue };
-            if !entry && matches!(&*args[0], E::GA { .. } | E::Lp(_)) {
+            // (an ENTRY procedure can call such a one of another module)
+            let other = !entry || p.entry_lock.as_ref().is_some_and(|l| *l != args[0]);
+            if other && (matches!(&*args[0], E::GA { .. } | E::Lp(_)) || cx.sym.is_some() && args[0].words() == 2) {
                 let pc = p.b[i].pc;
-                p.b[i].s.push((pc, S::Lock(args[0].clone())));
+                let l = args[0].clone();
+                p.b[i].s.push((pc, S::Lock(l.clone())));
+                locked_with(p, i, &l);
             } else { p.entry_lock = Some(args[0].clone()); }
             p.b[i].t = T::Jump(next);
         } else if is_inst(l, &[0o370, 3]) {
@@ -713,9 +736,10 @@ fn locks(cx: &Cx, p: &mut Proc) {
         }
     }
     if p.entry_lock.is_some() || entry && matches!(p.kind, Kind::Catch(_)) {
+        let others: Vec<X> = p.b.iter().flat_map(|b| &b.s).filter_map(|s| if let S::Lock(l) = &s.1 { Some(l.clone()) } else { None }).collect();
         for b in p.b.iter_mut() {
             let n = b.s.len();
-            b.s.retain(|s| !matches!(&s.1, S::Unlock(_)));
+            b.s.retain(|s| !matches!(&s.1, S::Unlock(l) if others.iter().all(|o| o != l)));
             p.unwinds |= b.s.len() < n && matches!(p.kind, Kind::Catch(_));
         }
     }

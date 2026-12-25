@@ -9,6 +9,8 @@ pub mod inl;
 pub mod input;
 pub mod ir;
 pub mod lift;
+pub mod lines;
+pub mod own;
 pub mod nosym;
 pub mod opt;
 pub mod place;

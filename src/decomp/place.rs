@@ -145,6 +145,7 @@ impl<'a> Cx<'a> {
                 let vague = self.variants.borrow().is_empty() && self.place(v, 0).is_some_and(|p| p.sel.iter().any(|x| matches!(x, Sel::Variant(_))));
                 match self.alone(t) { Some(_) if vague => 0, Some(f) => f.ty, None => t }
             }
+            Callee::Own(id) => s.st.id_type(*id),
             Callee::Sys(_) | Callee::Inline(_) => 0,
         }
     }

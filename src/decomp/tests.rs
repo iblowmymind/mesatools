@@ -633,3 +633,43 @@ fn ends_and_blocks() {
     for t in ["ok ← TRUE;", "k: CARDINAL ← 7", "CARDINAL] < 1000"] { assert!(o.text.contains(t), "{t}\n{}", o.text); }
     assert_eq!(same, of, "{}", o.text);
 }
+
+/// The module's own INLINE procedures, from where the compiler expanded them:
+/// one with a loop, an ENTRY one that is given the other's result, and one that
+/// calls an INTERNAL procedure.  And locks that no ENTRY procedure takes.
+#[test]
+fn own_inline_procedures() {
+    const TEXT: &str = "Test: MONITOR = BEGIN
+  Item: TYPE = LONG POINTER TO ItemRecord;
+  ItemRecord: TYPE = RECORD [next: Item, key, count: CARDINAL, lock: MONITORLOCK];
+  first: Item ← NIL;
+  total: CARDINAL ← 0;
+  Enter: PROCEDURE [LONG POINTER TO MONITORLOCK] RETURNS [BOOLEAN] = MACHINE CODE {361B};
+  Exit: PROCEDURE [LONG POINTER TO MONITORLOCK] = MACHINE CODE {362B};
+  Find: PROCEDURE [key: CARDINAL] RETURNS [item: Item] = INLINE {
+    FOR item ← first, item.next UNTIL item = NIL DO
+      IF item.key = key THEN EXIT;
+      ENDLOOP};
+  Remove: ENTRY PROCEDURE [item: Item] = INLINE {
+    IF item # NIL THEN {total ← total - item.count; item.count ← 0}};
+  Note: INTERNAL PROCEDURE [n: CARDINAL] = {total ← total + n};
+  Drop: PROCEDURE [key: CARDINAL] = {Remove[Find[key]]};
+  Forget: PROCEDURE [key, other: CARDINAL] = {
+    IF key # other THEN {Remove[Find[key]]; Remove[Find[other]]}};
+  Add: ENTRY PROCEDURE [n: CARDINAL] = {Note[n]; Note[n + 1]};
+  Touch: PROCEDURE [item: Item] = {
+    UNTIL Enter[@item.lock] DO NULL ENDLOOP;
+    item.count ← item.count + 1;
+    IF item.count = 9 THEN {Exit[@item.lock]; RETURN};
+    Drop[2];
+    Exit[@item.lock]};
+  Touch[first]; Forget[1, 2]; Add[3];
+  END.
+";
+    let first = compile(TEXT);
+    let b = Bcd::parse(&to_words(&first)).unwrap();
+    let u = input::from_bcd(&b, "Test.bcd", &[], None).remove(0).1.unwrap();
+    let (o, same, of) = super::ways::checked(&u, &first).unwrap();
+    for t in ["Remove[Find[key]]", "Remove[Find[other]]", "Remove: ENTRY PROCEDURE", "INLINE {", "UNTIL Enter[@item.lock] DO"] { assert!(o.text.contains(t), "{t}\n{}", o.text); }
+    assert_eq!(same, of, "{}", o.text);
+}

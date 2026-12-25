@@ -100,6 +100,7 @@ struct One {
     gstrings: Strings,
     shapes: Vec<(u32, (u32, u32))>,
     places: Vec<(u32, u16)>,
+    called: BTreeSet<SEIndex>,
 }
 
 pub fn module(u: &Unit) -> Output {
@@ -354,6 +355,7 @@ impl<'c, 'a> M<'c, 'a> {
         for (lo, hi, fs, block) in sc {
             let ids: HashSet<SEIndex> = fs.iter().map(|f| f.sei).collect();
             let own: HashSet<u32> = if block == 0 { HashSet::new() } else { self.inner_of(b).into_iter().filter(|x| x.2 == block).map(|x| x.1).collect() };
+            let inner = !own.is_empty();
             let k = scopes.len();
             // (and what a temporary has kept of one)
             let mut copies: HashSet<u32> = HashSet::new();
@@ -373,8 +375,10 @@ impl<'c, 'a> M<'c, 'a> {
                 let own = &p.scope.levels[0];
                 let wide = own.iter().filter(|o| o.2.sei == f.sei).map(|o| o.1.saturating_sub(o.0)).max().unwrap_or(0);
                 if f.name.is_empty() || !own.iter().any(|o| o.2.sei != f.sei && o.2.name == f.name && o.1.saturating_sub(o.0) > wide) { continue; }
-                // (nor may the new name hide another new one)
                 let (lo, hi) = own.iter().filter(|o| o.2.sei == f.sei).fold((usize::MAX, 0), |r, o| (r.0.min(o.0), r.1.max(o.1)));
+                // (those procedures know it by its own, that of one elsewhere hides nothing)
+                if inner && !own.iter().any(|o| o.2.sei != f.sei && o.2.name == f.name && o.0 < hi && lo < o.1) { continue; }
+                // (nor may the new name hide another new one)
                 let given: HashSet<String> = { let names = self.r.names.borrow(); own.iter().filter(|o| o.2.sei != f.sei && o.0 < hi && lo < o.1).filter_map(|o| names.get(&o.2.sei).cloned()).collect() };
                 let n = (2..).map(|k| format!("{}{k}", f.name)).find(|n| !given.contains(n) && !own.iter().any(|o| o.2.name == *n)).unwrap();
                 self.r.names.borrow_mut().insert(f.sei, n);
@@ -389,17 +393,29 @@ impl<'c, 'a> M<'c, 'a> {
                 // (larger blocks come first)
                 A::Scope(..) => true,
                 A::Enable(..) => { let (a, b) = tree::span(a); a < lo || b >= hi }
-                A::Block(..) => catch || !uses(&tree::hollow(a)) && { let (a, b) = tree::span(a); a < lo || b >= hi },
+                A::Block(_, _, x) => catch || !x.iter().any(&uses) && { let (a, b) = tree::span(a); a < lo || b >= hi },
                 _ => false,
             };
             // (what ends where it begins is the statement before it)
             let within = |a: &A| { let (a, b) = tree::span(a); a <= b && a > lo && b <= hi };
-            if tree::enclose(&mut t, &uses, &within, block != 0, &deep, &mut |b| A::Scope(k, b)) { scopes.push(fs); if block != 0 { self.placed.borrow_mut().insert(block, k); } }
+            if tree::enclose(&mut t, &uses, &within, block != 0, &deep, &mut |b| A::Scope(k, b)) { scopes.push(fs); self.r.scope_at.borrow_mut().insert(k, (lo, hi)); if block != 0 { self.placed.borrow_mut().insert(block, k); } }
         }
         drop(scopes);
         // temporaries only used in such a block are its own
         inner_tmps(&outside(&t), &mut self.r.scope_tmps.borrow_mut());
         tree::pair_locks(&mut t);
+        tree::select_calls(&mut t);
+        // `Cursor.GetInfo[].type`: the first field in a word of what a call gives
+        if self.u.syms.is_some() {
+            fn put(cx: &Cx, e: &X) -> X {
+                let e = x(e.map(&mut |k| put(cx, k)));
+                let E::Bin { op: Op::Shift, a, b, .. } = &*e else { return e };
+                let (true, E::K(by @ 0xFFF1..)) = (matches!(&**a, E::Call(_)) || matches!(&**a, E::Sub { e, n: 1, .. } if matches!(&**e, E::Call(_))), &**b) else { return e };
+                let new = x(E::Bits { e: a.clone(), pos: 0, size: 16 - by.wrapping_neg() as u32 });
+                if cx.place(&new, 0).is_some_and(|p| matches!(p.sel.last(), Some(super::place::Sel::Field(_)))) { new } else { e }
+            }
+            t = tree::map(&t, &mut |e| put(self.cx, e));
+        }
         Ok((t, p))
     }
 
@@ -645,6 +661,58 @@ impl<'c, 'a> M<'c, 'a> {
         t.drain(..given.len());
     }
 
+    /// What the lock of an INLINE ENTRY procedure is found with is its
+    /// parameter: the procedure is given its value.
+    fn lock_params(&self, v: &mut Vec<A>, all: &HashMap<u32, u32>) {
+        let mut i = 0;
+        while i < v.len() {
+            super::ways::each_list(&mut v[i], &mut |b| self.lock_params(b, all));
+            i += 1;
+            if i < 2 { continue; }
+            // (in a block of its own, too)
+            fn taken(a: &A) -> Option<&X> { match a { A::S(_, S::Lock(l)) => Some(l), A::Scope(_, b) => taken(b.first()?), _ => None } }
+            fn take(a: &mut A, e: &X) { match a { A::S(_, S::Lock(l)) => *l = e.clone(), A::Scope(_, b) => take(&mut b[0], e), _ => {} } }
+            let (A::S(_, S::Set(d, e)), Some(l)) = (&v[i - 2], taken(&v[i - 1])) else { continue };
+            let E::Loc { lvl: 0, v: var @ 1.., .. } = &**d else { continue };
+            if d != l || super::render::uses_var(v, *var) != all.get(var).copied().unwrap_or(0) { continue; }
+            fn stored(v: &[A], id: SEIndex) -> bool { v.iter().any(|a| matches!(a, A::S(_, S::Set(d, _)) if matches!(&**d, E::Loc { v, .. } if *v == id)) || { let (mut a, mut y) = (a.clone(), false); super::ways::each_list(&mut a, &mut |b| y |= stored(b, id)); y }) }
+            if stored(&v[i - 1..], *var) || super::render::uses_var(&v[..i - 2], *var) > 0 { continue; }
+            for fs in self.r.scopes.borrow_mut().iter_mut() { fs.retain(|f| f.sei != *var); }
+            self.r.names.borrow_mut().insert(*var, self.locks.as_ref().filter(|l| !l.1.is_empty()).map_or(self.s.id(*var), |l| l.1.clone()));
+            let e = e.clone();
+            take(&mut v[i - 1], &e);
+            v.remove(i - 2);
+            i -= 1;
+        }
+    }
+    /// The LOCKS clause for this lock of an ENTRY procedure.
+    fn locks_clause(&self, l: &X) -> Option<(String, String, String)> {
+        let mut v = 0;
+        l.any(&mut |e| { if let E::Loc { lvl: 0, v: id, .. } = e { v = *id; } v != 0 });
+        let l = if let E::Lp(q) = &**l { q.clone() } else { l.clone() };
+        let x = self.r.expr(&mem(l, 0, 1), super::render::T_LOCK);
+        if v != 0 { Some((x, self.s.id(v), self.s.type_text(self.s.st.id_type(v)))) } else { (x != "LOCK" && !x.contains("LOOPHOLE")).then(|| (x, String::new(), String::new())) }
+    }
+    /// The one lock that ENTRY procedures have here: none where the module is
+    /// no monitor, and not known where the lock depends on an argument.
+    fn module_lock(&self, own: bool) -> Option<String> {
+        if own { return Some("LOCK".into()); }
+        let s = self.s;
+        let entries = || (0..self.u.entries.len()).filter(|&e| { let b = lift::body_of(s, Kind::Proc(e as u32)); b != lift::NO_BODY && s.st.bb_entry(b) });
+        if self.u.lock.borrow().is_none() {
+            let found = entries().find_map(|e| {
+                let k = Kind::Proc(e as u32);
+                let p = self.body(k, self.u.entries[e], lift::body_of(s, k), 0, &[]).ok()?.1;
+                self.locks_clause(p.entry_lock.as_ref()?)
+            });
+            *self.u.lock.borrow_mut() = Some(found);
+        }
+        match self.u.lock.borrow().as_ref().unwrap() {
+            Some((x, n, _)) => n.is_empty().then(|| x.clone()),
+            None if entries().next().is_some() => None,
+            None => Some(String::new()),
+        }
+    }
     /// The text of a procedure's body: declarations and statements.
     fn proc_text(&mut self, e: u32, ind: usize, nested: Vec<(u32, Vec<String>)>) -> Result<(Vec<String>, bool)> {
         let start = *self.u.entries.get(e as usize).ok_or_else(|| anyhow::anyhow!("no entry point"))?;
@@ -691,6 +759,9 @@ impl<'c, 'a> M<'c, 'a> {
         let within: HashSet<u32> = placed.keys().map(|&c| self.s.st.bb_local_ctx(c)).collect();
         locals.extend(self.hoisted(b).into_iter().filter(|f| !within.contains(&s.st.id_ctx(f.sei))));
         let mut t = t;
+        if tree::has_lock(&t) { let all = super::own::mentions(&t); self.lock_params(&mut t, &all); tree::pair_locks(&mut t); }
+        if self.cx.way.borrow().iter().any(|w| w.0 == super::ways::Kind::Own) || self.u.own.borrow().collect { super::own::calls(&self.r, &mut t, e, &super::lines::lines(s, Kind::Proc(e), start)); }
+        if tree::has_lock(&t) { let all = super::own::mentions(&t); self.lock_params(&mut t, &all); }
         names(self, &t, &p, e);
         self.r.catches.replace(collect(&t));
         self.unnamed_defaults(&mut t);
@@ -716,11 +787,7 @@ impl<'c, 'a> M<'c, 'a> {
         }
         let types = out.len();
         if let (Some(l), true) = (p.entry_lock.as_ref().filter(|_| b != lift::NO_BODY && self.s.st.bb_entry(b)), self.locks.is_none()) {
-            let mut v = 0;
-            l.any(&mut |e| { if let E::Loc { lvl: 0, v: id, .. } = e { v = *id; } v != 0 });
-            let l = if let E::Lp(q) = &**l { q.clone() } else { l.clone() };
-            let x = self.r.expr(&mem(l, 0, 1), super::render::T_LOCK);
-            if v != 0 { self.locks = Some((x, s.id(v), s.type_text(s.st.id_type(v)))); } else if x != "LOCK" && !x.contains("LOOPHOLE") { self.locks = Some((x, String::new(), String::new())); }
+            self.locks = self.locks_clause(l);
         }
         // (the first values are in an ENABLE of the whole procedure)
         let within = match &t[..] { [A::Enable(k, b), r @ ..] if matches!(r, [] | [A::Ret(..)]) && !self.r.names_any(&locals, &self.r.enable_text(*k, ind)) => Some((*k, [super::render::without_phrase(b), r].concat())), _ => None };
@@ -780,9 +847,12 @@ impl<'c, 'a> M<'c, 'a> {
         let key = {
             let (ways, left, bare) = (u.ways.borrow(), u.left.borrow(), u.bare.borrow());
             let own: Vec<_> = all.iter().map(|k| (k, ways.get(k).filter(|w| !w.is_empty()), left.get(k), bare.contains(k))).filter(|k| k.1.is_some() || k.2.is_some() || k.3).collect();
-            format!("{e} {own:?} {} {:?} {:?} {:?} {:?}", self.r.locked.get(), self.cx.ops.borrow(), self.locks, self.gstrings.borrow(), self.r.inner_used.borrow().keys())
+            // (what its own INLINE procedures do)
+            let known = u.own.borrow();
+            let inlines = (known.collect || own.iter().any(|k| k.1.is_some_and(|w| w.iter().any(|w| w.0 == super::ways::Kind::Own)))).then(|| (known.collect, &known.defs));
+            format!("{e} {own:?} {inlines:?} {} {:?} {:?} {:?} {:?}", self.r.locked.get(), self.cx.ops.borrow(), self.locks, self.gstrings.borrow(), self.r.inner_used.borrow().keys())
         };
-        let known = u.kept.borrow().procs.get(&key).cloned();
+        let known = if u.own.borrow().collect { None } else { u.kept.borrow().procs.get(&key).cloned() };
         if let Some(k) = known {
             self.s.used.borrow_mut().extend(k.used.iter().cloned());
             self.s.shares.borrow_mut().extend(k.shares.iter().cloned());
@@ -800,12 +870,16 @@ impl<'c, 'a> M<'c, 'a> {
             self.gstrings.borrow_mut().extend(k.gstrings.iter().copied());
             self.cx.shapes.borrow_mut().extend(k.shapes.iter().copied());
             u.places.borrow_mut().extend(k.places.iter().copied());
+            self.r.called.borrow_mut().extend(&k.called);
             return k.value.downcast_ref::<T>().cloned();
         }
         let (used, shares, texts, outside, inside) = (self.s.used.take(), self.s.shares.take(), std::mem::take(&mut self.texts), std::mem::take(&mut self.outside), std::mem::take(&mut self.inside));
         let (names, shapes) = (self.r.names.borrow().clone(), self.cx.shapes.borrow().clone());
         let (failed, procs, locked_by, gstrings) = (self.failed.len(), self.procs, self.r.locked_by.borrow().len(), self.gstrings.borrow().len());
+        let called = self.r.called.take();
         let value = run(self);
+        let mine = self.r.called.replace(called);
+        self.r.called.borrow_mut().extend(&mine);
         let one = One {
             value: Rc::new(()),
             used: self.s.used.replace(used), shares: self.s.shares.replace(shares), ops: self.cx.ops.borrow().clone(),
@@ -815,6 +889,7 @@ impl<'c, 'a> M<'c, 'a> {
             inner_used: self.r.inner_used.borrow().clone(), locked_by: self.r.locked_by.borrow()[locked_by..].to_vec(), locks: self.locks.clone(), locked: self.r.locked.get(),
             gstrings: self.gstrings.borrow()[gstrings..].to_vec(),
             shapes: self.cx.shapes.borrow().iter().filter(|(i, n)| shapes.get(i) != Some(n)).map(|(i, n)| (*i, *n)).collect(),
+            called: mine,
             places: { let p = u.places.borrow(); all.iter().filter_map(|k| Some((*k, *p.get(k)?))).collect() },
         };
         self.s.used.borrow_mut().extend(one.used.iter().cloned());
@@ -925,6 +1000,10 @@ impl<'c, 'a> M<'c, 'a> {
             }
             if !mine { self.r.inner_consts.borrow_mut().insert(id, w); }
         }
+        if self.u.syms.is_some() {
+            let l = self.module_lock(ids.iter().any(|&i| s.id(i) == "LOCK" && s.under(st.id_type(i)) == s.under(T_LOCK)));
+            self.r.lock.replace(l);
+        }
         let mut items: Vec<(SEIndex, Vec<String>)> = vec![];
         let entry: HashMap<SEIndex, u32> = self.cx.procs.iter().map(|(&e, &i)| (i, e)).collect();
         // the main body first: its first assignments belong to the declarations
@@ -975,6 +1054,26 @@ impl<'c, 'a> M<'c, 'a> {
             };
             items.push((id, lines));
         }
+        // the INLINE procedures that are called
+        let called = self.r.called.borrow().clone();
+        let own = self.u.own.borrow();
+        let defs: Vec<(u32, &super::own::Text)> = called.iter().filter_map(|id| Some((*id, own.defs.get(id)?))).collect();
+        // (INTERNAL if they call one)
+        let mut internal: Vec<String> = self.cx.procs.iter().filter(|(&e, _)| { let b = lift::body_of(s, Kind::Proc(e)); b != lift::NO_BODY && s.st.bb_internal(b) }).map(|(_, &id)| s.id(id)).collect();
+        loop {
+            let n = internal.len();
+            for (id, d) in &defs { if d[0] != super::own::ENTRY && !internal.contains(&s.id(*id)) && d.iter().any(|l| internal.iter().any(|p| has_word(l, p))) { internal.push(s.id(*id)); } }
+            if internal.len() == n { break; }
+        }
+        for (id, l) in items.iter_mut() {
+            let Some((_, d)) = defs.iter().find(|d| d.0 == *id) else { continue };
+            let entry = d[0] == super::own::ENTRY;
+            let attr = if entry { "ENTRY " } else if internal.contains(&s.id(*id)) { "INTERNAL " } else { "" };
+            *l = vec![format!("  {}: {}{attr}{} = INLINE {{", s.id(*id), if st.id_public(*id) { "PUBLIC " } else { "" }, s.type_text(st.id_type(*id)))];
+            l.extend(d.iter().skip(entry as usize).cloned());
+            l.extend(["    };".to_string(), String::new()]);
+        }
+        drop(own);
         // the heading, now that the names used are known
         let kind = if ids.iter().any(|&i| s.id(i) == "LOCK" && s.under(st.id_type(i)) == s.under(T_LOCK)) { "MONITOR" } else if root != lift::NO_BODY && (st.bb_monitored(root) || lift::bodies(s).iter().any(|&b| st.bb_nesting(b) != crate::mesac::symtab::body::CATCH && (st.bb_entry(b)))) { "MONITOR" } else { "PROGRAM" };
         out.push(format!("-- {}.mesa, decompiled from {} ({}) by mesatools", self.u.name, self.u.source, self.u.sym_source));
@@ -1056,8 +1155,8 @@ impl<'c, 'a> M<'c, 'a> {
                 for (name, l) in self.r.locked_by.borrow().iter() {
                     let at = if tail == "^" { l.clone() } else { match l.strip_prefix('@').and_then(|l| l.strip_suffix(tail)) { Some(l) => l.to_string(), None => continue } };
                     for l in out.iter_mut() {
-                        if l.trim_start() == format!("{name}: ENTRY PROCEDURE = INLINE {{") { *l = l.replacen("PROCEDURE", &format!("PROCEDURE [{n}: {t}]"), 1); }
-                        if l.trim_start() == format!("{name}[];") { *l = l.replacen("[]", &format!("[{at}]"), 1); }
+                        if [" = INLINE {", " RETURNS ["].iter().any(|w| l.trim_start().starts_with(&format!("{name}: ENTRY PROCEDURE{w}"))) { *l = l.replacen("PROCEDURE", &format!("PROCEDURE [{n}: {t}]"), 1); }
+                        if l.trim_start().trim_start_matches("RETURN ") == format!("{name}[];") { *l = l.replacen("[]", &format!("[{at}]"), 1); }
                     }
                 }
             }
@@ -1303,7 +1402,7 @@ fn arrive(t: &mut [A], at: &HashMap<usize, usize>) {
     } }
 }
 /// The catch phrases in statements.
-fn collect(t: &[A]) -> HashMap<u32, Vec<A>> {
+pub fn collect(t: &[A]) -> HashMap<u32, Vec<A>> {
     fn go(t: &[A], m: &mut HashMap<u32, Vec<A>>) {
         for a in t { match a {
             A::Catch(k, b) => { m.insert(*k, b.clone()); go(b, m); }

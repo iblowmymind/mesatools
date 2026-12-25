@@ -129,6 +129,8 @@ pub enum Kind {
     Caught,
     /// `r ← a` for `RETURN[(r ← a)]`, and `r ← a; EXIT` in a loop, where RETURN[r] follows.
     Falling,
+    /// Calls of the module's own INLINE procedures (own.rs).
+    Own,
 }
 use Kind::*;
 /// The order they are tried in.
@@ -170,7 +172,7 @@ pub fn apply(way: &Way, t: Vec<A>, results: &std::collections::BTreeSet<u32>, r:
     for &(k, at) in way {
         let mut s = Sites { at, seen: 0 };
         match k {
-            Ranged | Kept | Returns | Tagged | Said | Named | Freed | Limit | Dotted | Primed | Copied | Both => continue,
+            Ranged | Kept | Returns | Tagged | Said | Named | Freed | Limit | Dotted | Primed | Copied | Both | Own => continue,
             Args => args(&mut t, kept, &mut s),
             Late => t = super::tree::map(&t, &mut |e| late(e, &mut s)),
             Last => last(&mut t, &mut s),
@@ -1620,6 +1622,57 @@ fn faults(text: &[u8], log: &str, theirs: &Side, left: &HashMap<u32, String>) ->
     r
 }
 
+/// Find what the module's own INLINE procedures do: of what their expansions
+/// can be read as, that with which the callers come out as they should.
+fn own_inlines(u: &Unit, with: &dyn Fn(&HashMap<u32, Way>) -> Output, look: &dyn Fn(&Output) -> Option<BTreeMap<u32, usize>>, ways: &mut HashMap<u32, Way>, now: &mut BTreeMap<u32, usize>, best: &mut Output) {
+    let log = std::env::var_os("DECOMP_WAYS").is_some();
+    // (one can call another)
+    for _ in 0..4 {
+        { let mut own = u.own.borrow_mut(); own.found.clear(); own.collect = true; }
+        with(ways);
+        let found = { let mut own = u.own.borrow_mut(); own.collect = false; std::mem::take(&mut own.found) };
+        let mut found: Vec<(u32, Vec<(super::own::Text, BTreeSet<u32>)>)> = found.into_iter().filter(|f| !u.own.borrow().defs.contains_key(&f.0)).map(|(id, v)| {
+            let mut v: Vec<_> = v.into_iter().collect();
+            v.sort_by_key(|(t, e)| (std::cmp::Reverse(e.len()), std::cmp::Reverse(t.len())));
+            (id, v)
+        }).collect();
+        found.sort_by_key(|f| std::cmp::Reverse(f.1[0].1.len()));
+        let mut more = false;
+        for (id, texts) in found {
+            let mut won: Option<((usize, usize), super::own::Text, HashMap<u32, Way>, BTreeMap<u32, usize>, Output)> = None;
+            for (text, callers) in texts.into_iter().take(READINGS) {
+                if log { eprintln!("INLINE? {} {id} {callers:?}\n{}", u.name, text.join("\n")); }
+                u.own.borrow_mut().defs.insert(id, text.clone());
+                let mut callers: Vec<u32> = callers.into_iter().filter(|e| now.get(e).is_some_and(|n| *n < usize::MAX)).collect();
+                // (without those that it is no good for)
+                for _ in 0..3 {
+                    if callers.is_empty() { break; }
+                    let mut trial = ways.clone();
+                    for e in &callers { let w = trial.entry(*e).or_default(); if !has(w, Own) { w.insert(0, (Own, 0)); } }
+                    let o = with(&trial);
+                    let Some(n) = look(&o) else { if log { eprintln!("INLINE! {} {id} doesn't compile", u.name); } break };
+                    let far = |m: &BTreeMap<u32, usize>, e: &u32| m.get(e).copied().unwrap_or(usize::MAX);
+                    let all = callers.len();
+                    callers.retain(|e| far(&n, e) <= now[e]);
+                    if callers.len() < all { continue; }
+                    if now.iter().any(|(e, d)| far(&n, e) > *d) { break; }
+                    let gain = now.iter().map(|(e, d)| if *d < usize::MAX { d - far(&n, e) } else { 0 }).sum::<usize>();
+                    if log { eprintln!("INLINE {} {id} {callers:?} {gain}", u.name); }
+                    if won.as_ref().is_none_or(|w| (gain, all) > w.0) { won = Some(((gain, all), text.clone(), trial, n, o)); }
+                    break;
+                }
+            }
+            match won {
+                Some((_, text, w, n, o)) => { u.own.borrow_mut().defs.insert(id, text); (*ways, *now, *best) = (w, n, o); more = true; }
+                None => { u.own.borrow_mut().defs.remove(&id); }
+            }
+        }
+        if !more { break; }
+    }
+}
+/// How many readings of an INLINE procedure are tried.
+const READINGS: usize = 6;
+
 /// The module written so that as many procedures as can be compile to what
 /// they were.  `compile` gives the object of a source text.
 pub fn module(u: &Unit, original: &[u8], compile: &dyn Fn(Vec<u8>) -> Result<Vec<u8>, String>) -> Output {
@@ -1679,6 +1732,7 @@ pub fn module(u: &Unit, original: &[u8], compile: &dyn Fn(Vec<u8>) -> Result<Vec
         }
         if !found { u.left.borrow_mut().insert(e, why); }
     }
+    own_inlines(u, &with, &look, &mut ways, &mut now, &mut best);
     // where variables are depends on what procedures inside say, too
     let top: HashMap<u32, u32> = tops(u);
     let count = |e: &u32| u.places.borrow().get(e).copied().unwrap_or(0);
@@ -1747,7 +1801,10 @@ pub fn module(u: &Unit, original: &[u8], compile: &dyn Fn(Vec<u8>) -> Result<Vec
     let again: BTreeSet<u32> = now.iter().filter(|n| *n.1 > 0 && *n.1 < usize::MAX).map(|n| *n.0).collect();
     if !again.is_empty() {
         let mut other = ways.clone();
-        for e in &again { other.remove(e); }
+        for e in &again {
+            let own: Way = other.remove(e).into_iter().flatten().filter(|w| w.0 == Own).collect();
+            if !own.is_empty() { other.insert(*e, own); }
+        }
         let o = with(&other);
         if let Some(mut then) = look(&o) {
             let mut o = o;

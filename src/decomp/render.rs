@@ -64,6 +64,10 @@ pub struct Ren<'c, 'a> {
     /// How many INLINE procedures with a lock there are.
     pub locked: Cell<usize>,
     pub scopes: RefCell<Vec<Vec<Field>>>,
+    /// Where the code of each is.
+    pub scope_at: RefCell<HashMap<usize, (usize, usize)>>,
+    /// The module's own INLINE procedures that the text calls.
+    pub called: RefCell<std::collections::BTreeSet<SEIndex>>,
     /// The procedures declared in a scope: how far they are indented, and their text.
     pub scope_procs: RefCell<HashMap<usize, Vec<(usize, Vec<String>)>>>,
     pub results: RefCell<Vec<Field>>,
@@ -81,13 +85,15 @@ pub struct Ren<'c, 'a> {
     pub inner_used: RefCell<BTreeMap<SEIndex, String>>,
     /// The locks of the ENTRY procedures made up for the expanded ones.
     pub locked_by: RefCell<Vec<(String, String)>>,
+    /// The one lock that ENTRY procedures have, where that is known.
+    pub lock: RefCell<Option<String>>,
 }
 
 fn paren(v: &V, p: u8) -> String { if v.p < p { format!("({})", v.s) } else { v.s.clone() } }
 
 impl<'c, 'a> Ren<'c, 'a> {
     pub fn new(cx: &'c Cx<'a>, s: &'a Sym<'a>) -> Self {
-        Ren { cx, s, naming: Cell::new(true), scope_tmps: Default::default(), own_results: Default::default(), scope_procs: Default::default(), locked: Cell::new(0), catches: Default::default(), unwinds: Default::default(), inside: Default::default(), msg: Default::default(), trouble: Default::default(), one: Default::default(), names: Default::default(), declared: Default::default(), loop_vars: Default::default(), loop_tmps: Default::default(), inner: Cell::new(usize::MAX), ind: Cell::new(0), scopes: Default::default(), results: Default::default(), consts: Default::default(), inner_consts: Default::default(), inner_used: Default::default(), locked_by: Default::default(), frame: Default::default(), globs: Default::default(), depth: Cell::new(0) }
+        Ren { lock: Default::default(), cx, s, naming: Cell::new(true), scope_tmps: Default::default(), scope_at: Default::default(), called: Default::default(), own_results: Default::default(), scope_procs: Default::default(), locked: Cell::new(0), catches: Default::default(), unwinds: Default::default(), inside: Default::default(), msg: Default::default(), trouble: Default::default(), one: Default::default(), names: Default::default(), declared: Default::default(), loop_vars: Default::default(), loop_tmps: Default::default(), inner: Cell::new(usize::MAX), ind: Cell::new(0), scopes: Default::default(), results: Default::default(), consts: Default::default(), inner_consts: Default::default(), inner_used: Default::default(), locked_by: Default::default(), frame: Default::default(), globs: Default::default(), depth: Cell::new(0) }
     }
     fn bad(&self, s: impl Into<String>) { let s = s.into(); let mut t = self.trouble.borrow_mut(); if !t.contains(&s) { t.push(s); } }
 
@@ -125,6 +131,10 @@ impl<'c, 'a> Ren<'c, 'a> {
         while ops.get(&n).is_some_and(|d| *d != decl) { n = format!("{name}{k}"); k += 1; }
         ops.insert(n.clone(), decl);
         n
+    }
+    fn lock_op(&self, name: &str, res: &str, code: u8) -> String {
+        if self.own(name) { return name.into(); }
+        self.s.named("ProcessOperations", name).unwrap_or_else(|| self.op(name, "LONG POINTER", res, &[&[code]]))
     }
     fn type_op(&self, name: &str, text: String) -> String {
         // (the module may have something of that name)
@@ -2063,6 +2073,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 let f = match to {
                     Callee::Entry(e) => self.val(&E::PDesc(*e), 0).s,
                     Callee::Link(n) => self.val(&E::Link(*n), 0).s,
+                    Callee::Own(id) => self.id(*id),
                     Callee::Value(p) => {
                         let q = self.val(p, 0);
                         if t == 0 || s.tag(t) != tc::TRANSFER || matches!(s.mode(t), xm::PROGRAM | xm::SIGNAL | xm::ERROR | xm::PROCESS) {
@@ -2330,6 +2341,18 @@ impl<'c, 'a> Ren<'c, 'a> {
             _ => self.block(a, ind, true),
         }
     }
+    /// Keep which lock the procedure made of it takes.
+    fn lock_text(&self, l: &X) -> String { match &**l { E::Lp(q) => self.expr(q, 0), E::GA { .. } => self.expr(l, 0), _ => format!("@{}", self.expr(&mem(l.clone(), 0, 1), T_LOCK)) } }
+    /// Whether the lock that is taken is what an ENTRY procedure takes here.
+    pub fn is_lock(&self, a: &A) -> bool {
+        let A::S(_, S::Lock(l)) = a else { return false };
+        self.lock.borrow().as_ref().is_none_or(|x| self.lock_text(l) == format!("@{x}"))
+    }
+    fn lock_taken(&self, a: &A, name: &str) {
+        let A::S(_, S::Lock(l)) = a else { return };
+        let l = self.lock_text(l);
+        self.locked_by.borrow_mut().push((name.to_string(), l));
+    }
     pub fn block(&self, a: &[A], ind: usize, end: bool) -> Vec<String> {
         let mut out: Vec<String> = vec![];
         let n = a.len();
@@ -2339,7 +2362,8 @@ impl<'c, 'a> Ren<'c, 'a> {
             let last = end && i + 1 == n;
             if let A::Catch(..) = k { continue; }
             // an ENTRY procedure expanded here
-            if let Some(j) = super::tree::locked(a, i) {
+            let entry = self.is_lock(k);
+            if let Some(j) = super::tree::locked(a, i).filter(|_| entry) {
                 let pad = "  ".repeat(ind);
                 self.locked.set(self.locked.get() + 1);
                 let name = format!("Locked{}", self.locked.get());
@@ -2347,11 +2371,32 @@ impl<'c, 'a> Ren<'c, 'a> {
                 out.push(format!("{pad}{name}: ENTRY PROCEDURE = INLINE {{"));
                 out.extend(self.block(&a[i + 1..j], ind + 1, false));
                 out.push(format!("{pad}  }};"));
-                if let A::S(_, S::Lock(l)) = k { self.locked_by.borrow_mut().push((name.clone(), self.expr(if let E::Lp(q) = &**l { q } else { l }, 0))); }
+                self.lock_taken(k, &name);
                 out.push(format!("{pad}{name}[];"));
                 out.push(format!("{pad}END;"));
                 past = j + 1;
                 continue;
+            }
+            // one with a RETURN of what it gives
+            if let Some(b) = (entry && matches!(k, A::S(_, S::Lock(_)))).then(|| super::tree::returns_unlocked(&a[i + 1..])).flatten() {
+                let pad = "  ".repeat(ind);
+                self.locked.set(self.locked.get() + 1);
+                let name = format!("Locked{}", self.locked.get());
+                let results = self.results.borrow().clone();
+                let types: Vec<String> = results.iter().map(|f| self.s.type_text(f.ty)).collect();
+                self.results.replace(results.iter().map(|f| Field { name: String::new(), ..f.clone() }).collect());
+                let own = self.own_results.take();
+                out.push(format!("{pad}BEGIN"));
+                out.push(format!("{pad}{name}: ENTRY PROCEDURE{} = INLINE {{", if types.is_empty() { String::new() } else { format!(" RETURNS [{}]", types.join(", ")) }));
+                out.extend(self.block(&b, ind + 1, true));
+                out.push(format!("{pad}  }};"));
+                self.results.replace(results);
+                self.own_results.replace(own);
+                self.lock_taken(k, &name);
+                out.push(format!("{pad}{}{name}[];", if types.is_empty() { "" } else { "RETURN " }));
+                if types.is_empty() && !last { out.push(format!("{pad}RETURN;")); }
+                out.push(format!("{pad}END;"));
+                break;
             }
             out.extend(self.stmt(k, ind, last));
         }
@@ -3122,8 +3167,9 @@ impl<'c, 'a> Ren<'c, 'a> {
             },
             S::Wait(c, k) => vec![format!("WAIT {}{}", self.cond_var(c), k.map(|k| format!("[{}]", self.catch_text(k).trim_start())).unwrap_or_default())],
             S::Notify(c, all) => vec![format!("{} {}", if *all { "BROADCAST" } else { "NOTIFY" }, self.cond_var(c))],
-            S::Lock(_) => { self.bad("a monitor lock"); vec!["LOCK".into()] }
-            S::Unlock(_) => { self.bad("a monitor lock"); vec!["UNLOCK".into()] }
+            // (as ProcessOperations has them, where no ENTRY procedure does it)
+            S::Lock(l) => { let f = self.lock_op("Enter", "BOOLEAN", 0o361); vec![format!("UNTIL {f}[{}] DO NULL ENDLOOP", self.val(l, 0).s)] }
+            S::Unlock(l) => { let f = self.lock_op("Exit", "", 0o362); vec![format!("{f}[{}]", self.val(l, 0).s)] }
         }
     }
     fn acts(&self, e: &E, out: &mut Vec<String>) {

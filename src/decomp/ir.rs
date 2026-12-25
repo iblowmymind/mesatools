@@ -99,7 +99,7 @@ pub enum E {
 }
 
 #[derive(Clone, PartialEq, Debug)]
-pub enum Callee { Entry(u32), Link(u32), Value(X), Sys(u32), /** One of `Cx::inlines`. */ Inline(u32) }
+pub enum Callee { Entry(u32), Link(u32), Value(X), Sys(u32), /** One of `Cx::inlines`. */ Inline(u32), /** An INLINE procedure of the module, by its id (own.rs). */ Own(u32) }
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Call {

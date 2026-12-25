@@ -80,6 +80,11 @@ pub struct Unit {
     pub places: std::cell::RefCell<HashMap<u32, u16>>,
     /// What writing it before has given, procedure by procedure.
     pub kept: std::cell::RefCell<super::emit::Kept>,
+    /// What its own INLINE procedures do (own.rs).
+    pub own: std::cell::RefCell<super::own::Own>,
+    /// The LOCKS clause, once it has been looked for: the lock, and the name
+    /// and type of what it is found with.
+    pub lock: std::cell::RefCell<Option<Option<(String, String, String)>>>,
 }
 
 impl Unit {
@@ -208,7 +213,7 @@ fn module_unit(b: &Bcd, m: &Module, file: &str, syms: &[SymSource]) -> Result<Un
         long_globals: m.flags & 0x0008 != 0,
         search: vec![],
         again: false,
-        ways: Default::default(), places: Default::default(), checks: Default::default(), bounds: Default::default(), left: Default::default(), bare: Default::default(), kept: Default::default(),
+        ways: Default::default(), own: Default::default(), lock: Default::default(), places: Default::default(), checks: Default::default(), bounds: Default::default(), left: Default::default(), bare: Default::default(), kept: Default::default(),
         compiler: (b.creator().0[2] as u32) << 16 | b.creator().0[1] as u32,
         switches: { let f = m.flag_names(); vec![('b', f.contains(&"boundsChecks")), ('n', f.contains(&"nilChecks")), ('j', f.contains(&"crossJumped")), ('s', !f.contains(&"initial")), ('o', m.flags & 0x0008 == 0)] },
     })
@@ -259,7 +264,7 @@ pub fn from_listing(text: &str, file: &str, syms: &[SymSource], want: Option<&st
             long_globals: false,
             search: vec![],
             again: false,
-            ways: Default::default(), places: Default::default(), checks: Default::default(), bounds: Default::default(), left: Default::default(), bare: Default::default(), kept: Default::default(),
+            ways: Default::default(), own: Default::default(), lock: Default::default(), places: Default::default(), checks: Default::default(), bounds: Default::default(), left: Default::default(), bare: Default::default(), kept: Default::default(),
             compiler: 0,
             switches: vec![],
         })));

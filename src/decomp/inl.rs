@@ -240,7 +240,7 @@ fn lifted(obj: &[u8], tries: &[Try], s: &Sym) -> Vec<Body> {
         // its own variables, and the parameters where they are kept first
         let own: Vec<Field> = super::lift::all_blocks(&y, body).into_iter().flat_map(|b| y.vars(st.bb_local_ctx(b))).filter(|f| f.bits > 0 && f.bits % 16 == 0 && f.bit % 16 == 0).collect();
         let names = own.iter().map(|f| f.name.clone()).chain(tries[k].params.iter().chain(&tries[k].results).map(|p| p.name.clone())).collect();
-        let mut inner = Inner { own: vec![], copies: HashMap::new(), params: &params, at: &at, links: &links, ok: std::cell::Cell::new(true) };
+        let mut inner = Inner { own: vec![], copies: HashMap::new(), params: &params, at: &at, links: &links, tmps: vec![], ok: std::cell::Cell::new(true) };
         let mut st = &b.s[..];
         if only.is_none() {
             while let Some((_, S::Set(d, v))) = st.first() {
@@ -257,8 +257,10 @@ fn lifted(obj: &[u8], tries: &[Try], s: &Sym) -> Vec<Body> {
             for e in st.iter().flat_map(|s| s.1.exprs()).chain(ret.iter()) { e.count(&mut |e| y |= matches!(e, E::Loc { v, .. } if *v == f.sei)); }
             y
         }).collect();
+        // (what a lock is given back before is kept in a temporary)
+        if st.iter().any(|s| matches!(s.1, S::Lock(_))) { for (_, s) in st { if let S::Set(d, _) = s { if let E::Tmp { id, .. } = &**d { inner.tmps.push(*id); } } } }
         let pat = |e: &X| pattern(e, &inner);
-        let r = (st.iter().map(|s| if let S::Set(d, v) = &s.1 { S::Set(pat(d), pat(v)) } else if let S::Extract(ds, v) = &s.1 { S::Extract(ds.iter().map(|(d, o, n)| (d.as_ref().map(&pat), *o, *n)).collect(), pat(v)) } else { s.1.map(&mut |e| pat(e)) }).collect(), ret.iter().map(pat).collect(), only.map(|(c, y)| (pat(c), y)), inner.own.iter().map(|f| f.name.clone()).collect(), names);
+        let r = (st.iter().map(|s| if let S::Set(d, v) = &s.1 { S::Set(pat(d), pat(v)) } else if let S::Extract(ds, v) = &s.1 { S::Extract(ds.iter().map(|(d, o, n)| (d.as_ref().map(&pat), *o, *n)).collect(), pat(v)) } else { s.1.map(&mut |e| pat(e)) }).collect(), ret.iter().map(pat).collect(), only.map(|(c, y)| (pat(c), y)), inner.own.iter().map(|f| f.name.clone()).chain(inner.tmps.iter().map(|_| String::new())).collect(), names);
         inner.ok.get().then_some(r)
     }).collect()
 }
@@ -269,6 +271,8 @@ struct Inner<'a> {
     own: Vec<Field>,
     /// Variables that parameters are copied to: which, and the first word.
     copies: HashMap<u32, (usize, u32)>,
+    /// Temporaries that it stores something in.
+    tmps: Vec<u32>,
     params: &'a [Field],
     /// Where the parameters are.
     at: &'a [u32],
@@ -294,6 +298,7 @@ fn pattern(e: &X, y: &Inner) -> X {
             x(E::Sub { e: h, off: wd - first, n: *n })
         }
         E::Loc { .. } | E::Glo { .. } | E::LA { .. } | E::GA { .. } | E::Code { .. } | E::CodeAddr(_) | E::Str { .. } | E::PDesc(_) | E::SDesc(_) | E::Room(_) => { ok.set(false); e.clone() }
+        E::Tmp { id, n } if y.tmps.contains(id) => x(E::Tmp { id: HOLE + (y.params.len() + y.own.len() + y.tmps.iter().position(|t| t == id).unwrap()) as u32, n: *n }),
         E::Link(n) => x(E::Link(link(*n))),
         E::Call(c) => {
             let mut c = (**c).clone();
@@ -409,15 +414,21 @@ fn stores(cx: &Cx, k: u32, i: &Inline, b: &mut super::ir::Block, all: &HashMap<u
 }
 
 /// The expressions of a statement, with the variable it sets.
-fn parts(s: &S) -> Vec<&X> { let mut v = s.exprs(); if let S::Set(d, _) = s { if let E::Loc { .. } = &**d { v.push(d); } } v }
+fn parts(s: &S) -> Vec<&X> { let mut v = s.exprs(); if let S::Set(d, _) = s { if let E::Loc { .. } | E::Tmp { .. } = &**d { v.push(d); } } v }
 /// How often each variable is named.
-fn mentions(e: &X, m: &mut HashMap<u32, u32>) { e.count(&mut |e| if let E::Loc { v, .. } | E::LA { v, .. } = e { if *v != 0 { *m.entry(*v).or_default() += 1; } }); }
+fn mentions(e: &X, m: &mut HashMap<u32, u32>) { e.count(&mut |e| if let E::Loc { v, .. } | E::LA { v, .. } = e { if *v != 0 { *m.entry(*v).or_default() += 1; } } else if let E::Tmp { id, .. } = e { *m.entry(TMP | id).or_default() += 1; }); }
+/// A temporary among them.
+const TMP: u32 = 1 << 31;
 
 /// Whether what stands for an INLINE's own variables has their names and is
 /// nowhere else.
 fn own(cx: &Cx, i: &Inline, m: &[Option<X>], here: &HashMap<u32, u32>, all: &HashMap<u32, u32>) -> bool {
     let Some(s) = cx.sym else { return false };
-    m[i.params.len()..].iter().zip(&i.locals).all(|(v, name)| matches!(v.as_deref(), Some(E::Loc { lvl: 0, v, .. }) if *v != 0 && s.id(*v) == *name && here.get(v) == all.get(v)))
+    m[i.params.len()..].iter().zip(&i.locals).all(|(v, name)| match v.as_deref() {
+        Some(E::Loc { lvl: 0, v, .. }) => *v != 0 && s.id(*v) == *name && here.get(v) == all.get(v),
+        Some(E::Tmp { id, .. }) => name.is_empty() && here.get(&(TMP | id)) == all.get(&(TMP | id)),
+        _ => false,
+    })
 }
 
 /// An INLINE's arguments that are first stored in its parameters.
@@ -529,7 +540,7 @@ fn sure(cx: &Cx, i: &Inline, m: &[Option<X>]) -> bool {
 fn statement(p: &S, s: &S, m: &mut Vec<Option<X>>) -> bool {
     match (p, s) {
         (S::Set(a, b), S::Set(c, d)) => unify(a, c, m) && unify(b, d, m),
-        (S::Do(a), S::Do(b)) => unify(a, b, m),
+        (S::Do(a), S::Do(b)) | (S::Lock(a), S::Lock(b)) | (S::Unlock(a), S::Unlock(b)) => unify(a, b, m),
         _ => false,
     }
 }
