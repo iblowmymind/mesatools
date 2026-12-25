@@ -633,7 +633,9 @@ fn run(cmd: Cmd) -> Result<()> {
             };
             let mut text = String::new();
             search.extend(input.parent().map(|p| if p.as_os_str().is_empty() { PathBuf::from(".") } else { p.to_path_buf() }));
-            for (_, u) in units { let u = decomp::input::Unit { search: search.clone(), ..u? };
+            let mut units = units.into_iter().map(|(_, u)| Ok(decomp::input::Unit { search: search.clone(), ..u? })).collect::<anyhow::Result<Vec<_>>>()?;
+            decomp::emit::learn(&mut units);
+            for u in units {
                 if dump_symbols { if let Some(s) = &u.syms { text += &mesac::log::debug::dump_symtab(s); } }
                 else {
                     let done = if once || u.syms.is_none() { None } else { match decomp::ways::checked(&u, whole.as_ref().unwrap_or(&bytes)) {

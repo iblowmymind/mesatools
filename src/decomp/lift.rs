@@ -342,7 +342,7 @@ fn esc_shape(a: u8) -> Option<(&'static [u32], u32)> {
         0o6 => (&[2, 2, 1], 0), 0o7 => (&[2, 2, 1], 0), 0o10 => (&[2, 1], 3), 0o11 => (&[2], 3),
         0o12 => (&[1], 1), 0o13 => (&[1], 0), 0o17 => (&[1], 0), 0o20 | 0o21 => (&[], 0),
         0o47 => (&[2, 1, 2], 0), 0o50 => (&[2, 1, 2], 1), 0o51 => (&[1, 1, 2], 1),
-        0o52 => (&[1, 1, 2], 1), 0o53 => (&[1], 0), 0o54 => (&[1, 1, 2, 1, 1, 1, 1], 1), 0o55 | 0o56 => (&[2, 1, 1, 2, 1], 0), 0o57 => (&[], 2),
+        0o52 => (&[1, 1, 2], 1), 0o53 => (&[1], 0), 0o54 => (&[1, 1, 1, 1, 1], 5), 0o55 | 0o56 => (&[2, 1, 1, 2, 1], 0), 0o57 => (&[], 2),
         0o100..=0o103 | 0o112 => (&[2, 2], 2), 0o104 => (&[2, 2], 1), 0o105 | 0o106 | 0o113 | 0o116 => (&[2], 2), 0o107 | 0o110 | 0o114 | 0o115 => (&[2], 1), 0o111 => (&[1], 1), 0o117 => (&[2, 1], 2),
         0o165 => (&[2], 0), 0o175 => (&[], 2), 0o160..=0o163 | 0o167 => (&[1], 0), 0o164 => (&[1], 0), 0o166 => (&[1], 0), 0o170..=0o173 | 0o177 => (&[], 1), 0o174 | 0o176 => (&[], 1),
         0o200 => (&[1], 1), 0o201 => (&[1, 1], 0), 0o202 => (&[2, 1], 0), 0o203 => (&[1], 2), 0o207 => (&[1], 1), 0o210 => (&[1, 1, 1, 1], 1), 0o211 => (&[1], 0), 0o212 => (&[1, 2, 1, 1], 0), 0o206 => (&[2], 0),
@@ -916,6 +916,8 @@ impl<'c, 'a> Lifter<'c, 'a> {
     fn guess(&self, f: &Flow, pc: usize) -> u32 {
         let (mut d, mut low) = (0i32, 0i32);
         let mut pc = pc;
+        // (the two before this one on the way, which a jump can come between)
+        let mut last: [Option<&Inst>; 2] = [None; 2];
         for _ in 0..200 {
             let Some(i) = f.insts.get(&pc) else { break };
             if i.name == "RET" {
@@ -923,17 +925,18 @@ impl<'c, 'a> Lifter<'c, 'a> {
                 if let Some(r) = self.results.filter(|_| matches!(self.kind, Kind::Proc(_))) { low = low.min(d + self.sp as i32 - r as i32); }
                 break;
             }
-            if i.name.starts_with("EFC") || i.name == "LFC" || i.name == "KFCB" || i.name == "SFC" {
-                if i.name == "SFC" { low = low.min(d - 2); }
+            if i.name.starts_with("EFC") || matches!(i.name.as_str(), "LFC" | "KFCB" | "SFC" | "PO") {
+                if matches!(i.name.as_str(), "SFC" | "PO") { low = low.min(d - 2); }
                 // the arguments of the next call can come from this one
                 let ops = &i.operands;
+                // (FORK takes the procedure as a call through a variable does)
+                let value = i.name == "SFC" || i.name == "KFCB" && ops[..] == [0o52];
                 let to = match (split(&i.name), &ops[..]) {
                     (("EFC", Some(k)), _) => Some(Callee::Link(k)),
                     (("EFCB", _), [k]) => Some(Callee::Link(*k as u32)),
                     (("LFC", _), [h, l]) => self.cx.u.entries.iter().position(|&p| p == (*h as usize) << 8 | *l as usize).map(|e| Callee::Entry(e as u32)),
-                    (("SFC", _), _) => {
-                        let mut before = f.insts.range(..pc).rev().map(|(_, i)| i);
-                        match (before.next().map(|i| i.name.as_str()), before.next().map(|i| (split(&i.name), &i.operands[..]))) {
+                    _ if value => {
+                        match (last[1].map(|i| i.name.as_str()), last[0].map(|i| (split(&i.name), &i.operands[..]))) {
                             (Some("LI0"), Some((("LA", Some(wd)), _))) => Some(Callee::Value(x(E::Cat(vec![x(E::LA { lvl: 0, wd, v: 0 }), x(E::K(0))])))),
                             (Some("LI0"), Some((("LAB", _), [wd]))) => Some(Callee::Value(x(E::Cat(vec![x(E::LA { lvl: 0, wd: *wd as u32, v: 0 }), x(E::K(0))])))),
                             _ => None,
@@ -941,9 +944,14 @@ impl<'c, 'a> Lifter<'c, 'a> {
                     }
                     _ => None,
                 };
+                if let (Some(to), None, false) = (&to, self.cx.sym, self.cx.plain.get()) {
+                    let takes = match self.held(to, f) { Some(e) => self.cx.shapes.borrow().get(&e).map(|s| s.0), None => match to { Callee::Link(k) => self.cx.takes.borrow().get(k).copied(), _ => None } };
+                    // (more than the stack holds go in a record, by its address)
+                    if let Some(n @ 1..=12) = takes { low = low.min(d + self.sp as i32 - if value { 2 } else { 0 } - n as i32); }
+                }
                 if let (Some(to), Some(s)) = (to, self.cx.sym) {
                     let t = self.local_proc(&to).unwrap_or_else(|| if matches!(to, Callee::Value(_)) { 0 } else { self.cx.callee_type(&to) });
-                    let own = if i.name == "SFC" { 2 } else { 0 };
+                    let own = if value { 2 } else { 0 };
                     if let Some(a) = s.args(t, false) { low = low.min(d + self.sp as i32 - own - large(a.iter().map(|f| s.words(f.ty)).collect(), 12).iter().sum::<u32>() as i32); }
                 }
                 break;
@@ -953,9 +961,30 @@ impl<'c, 'a> Lifter<'c, 'a> {
             low = low.min(d);
             d += push as i32;
             if is_goto(&i.name) { pc = jump_target(i).unwrap(); continue; }
+            last = [last[1], Some(i)];
             pc += i.len;
         }
         (-low) as u32
+    }
+
+    /// The entry that is called, also through the descriptor in the frame that
+    /// the code makes of a procedure inside this one.
+    fn held(&self, to: &Callee, f: &Flow) -> Option<u32> {
+        let d = match to { Callee::Entry(e) => return Some(*e), Callee::Value(d) if self.cx.sym.is_none() => d, _ => return None };
+        let E::Cat(v) = &**d else { return None };
+        let [a, z] = &v[..] else { return None };
+        let (E::LA { lvl: 0, wd, v: 0 }, E::K(0)) = (&**a, &**z) else { return None };
+        let all: Vec<&Inst> = f.insts.values().collect();
+        let mut found = None;
+        for w in all.windows(3) {
+            let to = match (split(&w[2].name), &w[2].operands[..]) { (("SLD", Some(k)), _) => k, (("SLDB", _), [k]) => *k as u32, _ => continue };
+            if to != *wd { continue; }
+            let (("GA1", "LIW", [h, l]) | (_, "DESC", [h, l])) = (w[0].name.as_str(), w[1].name.as_str(), &w[1].operands[..]) else { return None };
+            let e = self.cx.u.entries.iter().position(|&p| p == (*h as usize) << 8 | *l as usize)? as u32;
+            if found.is_some_and(|f| f != e) { return None; }
+            found = Some(e);
+        }
+        found
     }
 
     /// The type of a procedure in a frame, called with that frame's descriptor
@@ -977,12 +1006,16 @@ impl<'c, 'a> Lifter<'c, 'a> {
         let mut args_w = sizes(false);
         let res_w = sizes(true);
         if args_w.is_none() { if let Callee::Entry(e) = &to { if let Some((n, _)) = self.cx.shapes.borrow().get(e) { if *n as usize <= self.sp { let mut v = vec![]; let mut at = self.sp - *n as usize; while at < self.sp { let k = if self.st[at].k == 0 && at + 1 < self.sp && self.st[at].n == 2 { 2 } else { 1 }; v.push(k as u32); at += k; } args_w = Some(v); } } } }
+        if let (Callee::Link(k), None) = (&to, self.cx.sym) { self.cx.given.borrow_mut().insert((*k, pc), self.sp as u32); }
         let args = self.all(args_w)?;
         let n = match &res_w {
             Some(w) => w.iter().sum(),
             None => {
                 let g = f.map_or(0, |f| self.guess(f, pc));
-                match &to { Callee::Entry(e) => self.cx.shapes.borrow().get(e).map_or(g, |s| s.1.max(g)), _ => g }
+                if let (Callee::Link(k), None) = (&to, self.cx.sym) {
+                    self.cx.used.borrow_mut().insert((*k, self.pc), g);
+                    self.cx.gives.borrow().get(k).filter(|_| !self.cx.plain.get()).map_or(g, |n| g.max(*n))
+                } else { f.and_then(|f| self.held(&to, f)).and_then(|e| self.cx.shapes.borrow().get(&e).copied()).map_or(g, |s| s.1.max(g)) }
             }
         };
         self.finish(to, args, n, 0, f)
@@ -1012,7 +1045,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
             if let E::Mem { p: z, off: 0, n } = &**p {
                 let zt = self.cx.ty(z);
                 let is_zone = self.cx.sym.map_or(true, |s| zt == 0 || s.tag(zt) == tc::ZONE);
-                if is_zone && *n == z.words() && (*off == 0 || *off == 2) {
+                if is_zone && *n == z.words() && (*off == 0 || *off == 2) && self.sp as u32 >= if *off == 0 { *n + 1 } else { 2 * *n } {
                     let new = *off == 0;
                     let args = self.all(Some(vec![*n, if new { 1 } else { *n }]))?;
                     if args[0] == *z || matches!(&*args[0], E::Tmp { .. }) || matches!(&**z, E::Tmp { .. }) {
@@ -1283,6 +1316,12 @@ impl<'c, 'a> Lifter<'c, 'a> {
             "LP" => { let p = self.pop(1)?; self.push(x(E::Lp(p))); }
             "BNDCK" => { self.cx.u.bounds.set(true); if let E::K(1..) = &*self.pop(1)? { self.cx.u.checks.set(true); } }
             "EFC" => { self.call(Callee::Link(n), i.pc + i.len, Some(f))?; }
+            // a procedure that the Packager left out: it has no code
+            "LFC" if w16 == 0 && self.cx.sym.is_none() => {
+                let args = self.all(None)?;
+                let n = self.guess(f, i.pc + i.len);
+                self.finish(Callee::Sys(SYS_GONE), args, n, 0, Some(f))?;
+            }
             "LFC" => {
                 let e = self.cx.u.entries.iter().position(|&p| p == w16 as usize).ok_or_else(|| anyhow!("a call to {w16:#x}, which is no entry"))?;
                 self.call(Callee::Entry(e as u32), i.pc + i.len, Some(f))?;
@@ -1386,6 +1425,9 @@ impl<'c, 'a> Lifter<'c, 'a> {
                 if self.st[..self.sp].iter().any(|s| s.at < i.pc) { bail!("a PORT called as one of another type") }
             }
             0o14 if i.pc >= 2 && code[i.pc - 2] == 0o370 && code[i.pc - 1] == 0o15 => {}
+            // (written by hand, after a call that isn't a PORT's: it uses the
+            // links that the call left above the stack)
+            0o14 if self.cx.sym.is_none() => self.emit(S::Do(x(E::Inst { code: vec![0o370, a], args: vec![], n: 0 }))),
             0o22 => self.bin(Op::Xor, Num::Any, 1)?,
             0o23 => self.bin(Op::And, Num::Any, 2)?,
             0o24 => self.bin(Op::Or, Num::Any, 2)?,
@@ -1442,6 +1484,15 @@ impl<'c, 'a> Lifter<'c, 'a> {
                 let p = self.pop(1)?;
                 let w = E::Inst { code: vec![0o371, a, op], args: vec![p], n: 1 };
                 if a == 0o36 { self.push(x(w)); } else { let v = self.pop(1)?; self.flush_reads(); let E::Inst { code, mut args, .. } = w else { unreachable!() }; args.insert(0, v); self.emit(S::Do(x(E::Inst { code, args, n: 0 }))); }
+            }
+            // instructions of a processor whose operands aren't known: what is on
+            // the stack, and what is used after
+            0o204 | 0o205 if self.cx.sym.is_none() => {
+                let args = self.all(None)?;
+                let n = self.guess(f, i.pc + i.len);
+                self.flush_live();
+                let e = x(E::Inst { code: vec![0o370, a], args, n });
+                if n == 0 { self.emit(S::Do(e)); } else { let t = self.cx.new_tmp(n, 0); self.emit(S::Set(t.clone(), e)); self.push(t); }
             }
             _ => {
                 let Some((w, n)) = esc_shape(a) else { bail!("{} at {:#x}", i.name, i.pc) };
@@ -1530,7 +1581,7 @@ fn join(s: &[Slot]) -> X {
     x(cat_e(s.iter().map(|t| if t.n == 1 { t.e.clone() } else { x(sub_e(t.e.clone(), t.k, 1)) }).collect()))
 }
 /// A descriptor made of the global frame's address and a constant.
-fn desc(u: &super::input::Unit, e: X) -> X {
+pub fn desc(u: &super::input::Unit, e: X) -> X {
     let at = |g: &X, k: &X| -> Option<X> {
         let (E::GA { wd: 1, long: false }, E::K(k)) = (&**g, &**k) else { return None };
         if *k < 8 { return None; }

@@ -83,10 +83,12 @@ pub struct Extra {
     pub way: super::ways::Way,
 }
 
-pub fn build(b: &[Block], extra: &Extra) -> Vec<A> { build_with(b, extra, 40) }
+pub fn build(b: &[Block], extra: &Extra) -> Vec<A> { build_with(b, extra, b, 40) }
 
-/// The blocks with one more of an entry of a loop that has several.
-fn split(b: &[Block], order: &[usize], dom: &dyn Fn(usize, usize) -> bool) -> Option<Vec<Block>> {
+/// The blocks with one more of an entry of a loop that has several.  Or with
+/// `whole`, one more of all that can come from there before the loop starts
+/// again at the entry that is left.
+fn split(b: &[Block], order: &[usize], dom: &dyn Fn(usize, usize) -> bool, whole: bool) -> Option<Vec<Block>> {
     // the blocks that go around without the jumps back to a loop's one start
     let on = |k: usize| b[k].t.succs().into_iter().filter(move |&t| !dom(t, k));
     let from = |k: usize| { let mut set = BTreeSet::new(); let mut st: Vec<usize> = on(k).collect(); while let Some(q) = st.pop() { if set.insert(q) { st.extend(on(q)); } } set };
@@ -95,6 +97,20 @@ fn split(b: &[Block], order: &[usize], dom: &dyn Fn(usize, usize) -> bool) -> Op
     let around: BTreeSet<usize> = from(k).into_iter().filter(|&q| from(q).contains(&k)).collect();
     let entries: BTreeSet<usize> = order.iter().filter(|q| !around.contains(q)).flat_map(|&q| on(q)).filter(|t| around.contains(t)).collect();
     if entries.len() < 2 { return None; }
+    if whole {
+        let less = |h: usize| {
+            let mut set = BTreeSet::new();
+            let mut st: Vec<usize> = entries.iter().copied().filter(|&e| e != h).collect();
+            while let Some(q) = st.pop() { if set.insert(q) { st.extend(b[q].t.succs().into_iter().filter(|t| *t != h && around.contains(t))); } }
+            set
+        };
+        let more = entries.iter().map(|&h| less(h)).min_by_key(|m| m.len())?;
+        let mut to = b.to_vec();
+        let copy: BTreeMap<usize, usize> = more.iter().enumerate().map(|(i, &q)| (q, b.len() + i)).collect();
+        for &q in &more { to.push(b[q].clone()); }
+        for q in order.iter().copied().filter(|q| !around.contains(q)).chain(b.len()..to.len()) { to[q].t.retarget(&mut |t| copy.get(&t).copied().unwrap_or(t)); }
+        return Some(to);
+    }
     let left = |e: usize| { let mut s = entries.clone(); s.remove(&e); s.extend(on(e).filter(|t| around.contains(t))); s.len() };
     let &e = entries.iter().min_by_key(|&&e| (left(e), b[e].s.len(), e))?;
     let mut to = b.to_vec();
@@ -104,8 +120,11 @@ fn split(b: &[Block], order: &[usize], dom: &dyn Fn(usize, usize) -> bool) -> Op
     Some(to)
 }
 
-/// `copies` is how many blocks may still be written twice.
-fn build_with(b: &[Block], extra: &Extra, copies: u32) -> Vec<A> {
+/// `copies` is how many blocks may still be written twice, one by one; loops
+/// that go through each other can need no end of that, and `first`, the blocks
+/// without any copy, then gets whole parts of them.
+fn build_with(b: &[Block], extra: &Extra, first: &[Block], copies: u32) -> Vec<A> {
+    const WHOLE: u32 = u32::MAX;
     let n = b.len();
     let succ: Vec<Vec<usize>> = b.iter().map(|k| { let mut v = k.t.succs(); v.extend(&k.x); v }).collect();
     let order = rpo(&succ, &[0]);
@@ -131,7 +150,9 @@ fn build_with(b: &[Block], extra: &Extra, copies: u32) -> Vec<A> {
     let dom = |a: usize, mut c: usize| { loop { if a == c { return true; } if c == 0 || c == usize::MAX { return false; } c = idom[c]; } };
     // (one entered in more than one place, where the compiler has made one of
     // like ends: an entry is written twice)
-    if copies > 0 { if let Some(b) = split(b, &order, &dom) { return build_with(&b, extra, copies - 1); } }
+    if let Some(b) = split(b, &order, &dom, copies == WHOLE) {
+        return if copies == 0 { build_with(first, extra, first, WHOLE) } else { build_with(&b, extra, first, if copies == WHOLE { WHOLE } else { copies - 1 }) };
+    }
     let mut loops: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
     for &k in &order {
         for &t in &succ[k] {
@@ -175,7 +196,9 @@ fn build_with(b: &[Block], extra: &Extra, copies: u32) -> Vec<A> {
     for _ in 0..8 {
         let Some(l) = unplaced(&v, &mut vec![]).filter(|&l| l < n) else { break };
         let there = c.node(l);
-        v = vec![A::Block(l, v, there)];
+        // (it is of a loop that it goes on with)
+        let of = loops.keys().copied().find(|&h| count(&there, &A::Next(h)) > 0);
+        if !of.is_some_and(|h| in_whole(&mut v, h, l, &there)) { v = vec![A::Block(l, v, there)]; }
     }
     let rets = Ends { rets: b.iter().filter(|b| matches!(b.t, T::Ret(_))).map(|b| (b.pc, b.end)).collect(), tests: &c.tests };
     // where catch phrases still to be put in go, and from what pcs on
@@ -514,6 +537,13 @@ pub fn by_calls(v: &mut Vec<A>, k: u32, at: (usize, usize), body: &[A], n: &mut 
     true
 }
 
+/// Loop `h` gets the block `l` around what it repeats.
+fn in_whole(v: &mut [A], h: usize, l: usize, there: &[A]) -> bool {
+    v.iter_mut().any(|a| match a {
+        A::Loop(k, _, b) if *k == h => { *b = vec![A::Block(l, std::mem::take(b), there.to_vec())]; true }
+        a => inside_mut(a).into_iter().any(|b| in_whole(b, h, l, there)),
+    })
+}
 /// LOOP is for the innermost loop: the next turn of a loop around that is a
 /// jump to the end of its body.
 fn outer_loops(v: &mut Vec<A>, inner: Option<usize>, to: &mut BTreeMap<usize, usize>, label: &mut usize) {

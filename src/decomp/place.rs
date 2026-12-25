@@ -55,6 +55,17 @@ pub struct Cx<'a> {
     pub procs: BTreeMap<u32, SEIndex>,
     /// Argument and result words of procedures without symbols.
     pub shapes: RefCell<HashMap<u32, (u32, u32)>>,
+    /// Argument words of the calls through each link, without symbols.
+    pub takes: RefCell<HashMap<u32, u32>>,
+    /// The words on the stack at each of those calls.
+    pub given: RefCell<HashMap<(u32, usize), u32>>,
+    /// Leave out what other calls say about the results of one, where that
+    /// makes no sense.
+    pub plain: Cell<bool>,
+    /// How many words of its results the code after each of these calls uses,
+    /// by the link and where it is; and how many are known to come.
+    pub used: RefCell<HashMap<(u32, usize), u32>>,
+    pub gives: RefCell<HashMap<u32, u32>>,
     /// Which procedures name each one.
     pub namers: RefCell<HashMap<u32, std::collections::BTreeSet<u32>>>,
     /// Those that keep the frame of the procedure that they are in.
@@ -134,7 +145,7 @@ impl<'a> Cx<'a> {
                 for o in [false, true] { if let Some(a) = s.args(t, o) { for f in a { let r = s.vars(s.st.id_ctx(f.sei)); for v in r { if !globals.iter().any(|g: &Field| g.sei == v.sei) { globals.push(v); } } } } }
             }
         }
-        Cx { u, sym, tmps: Default::default(), next_tmp: Cell::new(1), tmp_at: Default::default(), edges: Default::default(), procs, shapes: Default::default(), outer: Default::default(), namers: Default::default(), linked: Default::default(), wide: Cell::new(false), depth: Default::default(), nested: Default::default(), signals, globals, variants: Default::default(), byte: Default::default(), ops: Default::default(), frame: Default::default(), chained: Default::default(), rows: Default::default(), apart: Cell::new(false), way: Default::default(), asked: Default::default(), entry: Cell::new(0), msg: Cell::new(0), inlines: vec![], casts: vec![] }
+        Cx { u, sym, tmps: Default::default(), next_tmp: Cell::new(1), tmp_at: Default::default(), edges: Default::default(), procs, shapes: Default::default(), takes: Default::default(), given: Default::default(), plain: Cell::new(false), used: Default::default(), gives: Default::default(), outer: Default::default(), namers: Default::default(), linked: Default::default(), wide: Cell::new(false), depth: Default::default(), nested: Default::default(), signals, globals, variants: Default::default(), byte: Default::default(), ops: Default::default(), frame: Default::default(), chained: Default::default(), rows: Default::default(), apart: Cell::new(false), way: Default::default(), asked: Default::default(), entry: Cell::new(0), msg: Cell::new(0), inlines: vec![], casts: vec![] }
     }
     /// The procedure that nested procedure `e` is in, without symbols: the
     /// one that makes its descriptor.
@@ -725,6 +736,8 @@ impl<'a> Cx<'a> {
 /// Zone operations, as system calls of our own: NEW (zone, size, stores) and FREE (zone, pointer).
 pub const SYS_NEW: u32 = 0x100;
 pub const SYS_FREE: u32 = 0x101;
+/// A call of a procedure that has no code: the Packager took it out.
+pub const SYS_GONE: u32 = 0x1ff;
 /// `NARROW[p]`: the pointer, the value of the tag, and the bits the tag is at.
 pub const SYS_NARROW: u32 = 0x102;
 /// A constant that is worked out only after INLINE procedures are put in:

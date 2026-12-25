@@ -1156,7 +1156,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             }
         }
         if let E::Mem { p, off, n } = inner {
-            if matches!(&**p, E::MsgPtr) {
+            if matches!(&**p, E::MsgPtr) && self.cx.sym.is_some() {
                 let at = off * 16 + bits.map_or(0, |b| b.0);
                 let nb = bits.map_or(n * 16, |b| b.1);
                 let m = self.msg.borrow().clone();
@@ -1593,7 +1593,7 @@ impl<'c, 'a> Ren<'c, 'a> {
             let k = get(tb, tn)?;
             let E::K(kv) = &*k else { return None };
             let c = s.case_for(un, *kv as u32)?;
-            if !s.enough(c) { return None; }
+            if !s.enough(c) && !s.only_tag(c, tb + tn) { return None; }
             st.push((tb, tn, k));
             for g in s.vars(s.st.rec_field_ctx(s.under(c))) { if g.bits > 0 && g.bit != tb { if matches!(s.tag(g.ty), tc::UNION | tc::SEQUENCE) { return None; } st.push((g.bit, g.bits, get(g.bit, g.bits)?)); } }
         }
@@ -1716,7 +1716,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                 let k = st.iter().find_map(|x| part_of(x, tb, tn))?;
                 (Some(tb), s.case_for(un, k as u32)?)
             } else { (None, s.case_of(un, one)?) };
-            if !s.enough(c) { return None; }
+            if !s.enough(c) && !tb.is_some_and(|tb| s.only_tag(c, tb + s.st.id_info(s.st.union_tag_sei(un)) - base)) { return None; }
             for g in s.vars(s.st.rec_field_ctx(s.under(c))) {
                 if g.bits == 0 || Some(base + g.bit) == tb { continue; }
                 match s.tag(g.ty) {
@@ -1901,8 +1901,29 @@ impl<'c, 'a> Ren<'c, 'a> {
         })
     }
 
+    /// Without symbols the parts of what one call returns, passed on one after
+    /// the other, are the call: written once for each it would be several.
+    fn joined(&self, v: &[X]) -> Vec<X> {
+        if self.cx.sym.is_some() { return v.to_vec(); }
+        let mut out: Vec<X> = vec![];
+        let mut i = 0;
+        while i < v.len() {
+            let (mut at, mut k) = (0, i);
+            if let E::Sub { e: all, off: 0, .. } = &*v[i] {
+                if all.any(&mut |e| matches!(e, E::Call(_))) {
+                    while let Some(E::Sub { e, off, n }) = v.get(k).map(|a| &**a) { if e != all || *off != at { break; } at += n; k += 1; }
+                    if at == all.words() { out.push(all.clone()); i = k; continue; }
+                }
+            }
+            out.push(v[i].clone());
+            i += 1;
+        }
+        out
+    }
+
     fn args(&self, t: Ty, args: &[X]) -> String {
         let s = self.s;
+        let args = &self.joined(args)[..];
         let fs = s.args(t, false).unwrap_or_default();
         let mut out: Vec<String> = vec![];
         // words that were taken one by one, as the parameters' values
@@ -2073,6 +2094,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                     v(format!("{word} {d}{tail}"), OR, ty)
                 }
                 0o46 => v("ERROR", PRIM, 0),
+                SYS_GONE => { let a: Vec<String> = c.args.iter().map(|a| self.loose(a, a.words())).collect(); v(format!("WithoutCode{}", close(a.join(", "))), PRIM, 0) }
                 0o52 => { let (d, a) = c.args.split_last().unwrap(); let t = self.cx.ty(d); fit(format!("FORK {}{}", self.at(d, 0, PRIM), close(self.args(t, a))), UNARY, 0) }
                 0o53 => { v(format!("JOIN {}", self.at(&c.args[0], 0, PRIM)), UNARY, 0) }
                 0o54 => v(format!("NEW {}{}", {
@@ -2104,9 +2126,10 @@ impl<'c, 'a> Ren<'c, 'a> {
                     Callee::Value(p) => {
                         let q = self.val(p, 0);
                         if t == 0 || s.tag(t) != tc::TRANSFER || matches!(s.mode(t), xm::PROGRAM | xm::SIGNAL | xm::ERROR | xm::PROCESS) {
-                            let a: Vec<String> = c.args.iter().map(|a| self.words_type(a.words())).collect();
+                            let given = self.joined(&c.args);
+                            let a: Vec<String> = given.iter().map(|a| self.words_type(a.words())).collect();
                             let r = if c.n == 0 { String::new() } else { format!(" RETURNS [{}]", raw_type(c.n)) };
-                            let args: Vec<String> = c.args.iter().map(|a| self.loose(a, a.words())).collect();
+                            let args: Vec<String> = given.iter().map(|a| self.loose(a, a.words())).collect();
                             return v(format!("LOOPHOLE[{}, PROCEDURE [{}]{r}]{}", q.s, a.join(", "), close(args.join(", "))), PRIM, 0);
                         }
                         let q = paren(&q, PRIM);
@@ -2553,7 +2576,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                     let fs = self.results_of(e);
                     if fs.len() == rs.len() { let t = self.several(e, &fs); return one(if matches!(&**e, E::Call(_)) { format!("RETURN {t}") } else { format!("RETURN ({t})") }); }
                 }
-                let t: Vec<String> = if self.cx.sym.is_none() { r.iter().map(|x| self.expr(x, 0)).collect() } else if rs.len() == r.len() { r.iter().zip(rs.iter()).map(|(x, f)| self.given(x, f.ty)).collect() } else {
+                let t: Vec<String> = if self.cx.sym.is_none() { self.joined(r).iter().map(|x| self.expr(x, 0)).collect() } else if rs.len() == r.len() { r.iter().zip(rs.iter()).map(|(x, f)| self.given(x, f.ty)).collect() } else {
                     let all = Rc::new(cat_e(r.clone()));
                     let mut at = 0;
                     if rs.iter().map(|f| self.s.words(f.ty)).sum::<u32>() != all.words() { self.bad("a RETURN's values"); }
@@ -3208,6 +3231,8 @@ impl<'c, 'a> Ren<'c, 'a> {
                 }
                 E::Set(d, x) => { let (t, ty) = self.dest(d); vec![format!("{t} ← {}", self.expr(x, ty))] }
                 E::Inst { code, args, .. } if matches!((&code[..], &args[..]), ([0o244], [a]) if matches!(&**a, E::Call(_))) => self.simple(&S::Do(args[0].clone())),
+                // (one that tells constants of the code by their address)
+                E::Inst { .. } if self.cx.sym.is_none() && super::opt::copied(e).is_some() => { let (d, v) = super::opt::copied(e).unwrap(); self.simple(&S::Set(d, v)) }
                 E::Inst { n, .. } => { let x = self.val(e, 0).s; vec![if *n > 0 { format!("[] ← {x}") } else { x }] }
                 // only what has an effect
                 e => { let mut out = vec![]; self.acts(e, &mut out); out }

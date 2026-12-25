@@ -19,6 +19,8 @@ pub struct LinkRef {
     /// The interface or module it goes to ("Heap"), and the item in it.
     pub module: String,
     pub item: Option<u32>,
+    /// It is one of the entries of a module, by the module's name.
+    pub entry: bool,
     /// proc, signal, var or type
     pub kind: String,
 }
@@ -29,6 +31,14 @@ impl Unit {
     /// A procedure's name from a listing, or one made from its entry number.
     pub fn proc_name(&self, e: u32) -> String {
         match self.names.get(&(e as usize)) { Some(n) if !n.is_empty() && !n.starts_with('(') => n.clone(), _ => format!("Proc{e}") }
+    }
+    /// A control link's name that tells an interface's item from a module's.
+pub fn link_key(&self, n: usize) -> String {
+        match self.links.get(n) {
+            Some(l) if l.item.is_some() => format!("{}{}", self.link_text(n), if l.entry { "." } else { "" }),
+            // (one that isn't bound is another procedure in each module)
+            _ => format!("{} link{n}", self.name),
+        }
     }
     /// The item a control link goes to, by its number in the interface.
     pub fn link_text(&self, n: usize) -> String {
@@ -84,6 +94,8 @@ pub struct Unit {
     pub places: std::cell::RefCell<HashMap<u32, u16>>,
     /// What writing it before has given, procedure by procedure.
     pub kept: std::cell::RefCell<super::emit::Kept>,
+    /// What the modules of the same file say about each other's procedures.
+    pub calls: std::rc::Rc<std::cell::RefCell<super::emit::Calls>>,
     /// What its own INLINE procedures do (own.rs).
     pub own: std::cell::RefCell<super::own::Own>,
     /// The LOCKS clause, once it has been looked for: the lock, and the name
@@ -106,12 +118,12 @@ pub fn parse_link(s: &str) -> LinkRef {
     let s = s.trim();
     let (body, kind) = match s.rsplit_once(" (") { Some((b, k)) => (b.trim(), k.trim_end_matches(')').to_string()), None => (s, String::new()) };
     if let Some((m, i)) = body.strip_suffix(']').and_then(|b| b.split_once('[')) {
-        return LinkRef { module: m.to_string(), item: i.trim().parse().ok(), kind };
+        return LinkRef { module: m.to_string(), item: i.trim().parse().ok(), entry: false, kind };
     }
     if let Some((m, i)) = body.rsplit_once('.') {
-        if let Ok(i) = i.parse() { return LinkRef { module: m.to_string(), item: Some(i), kind }; }
+        if let Ok(i) = i.parse() { return LinkRef { module: m.to_string(), item: Some(i), entry: true, kind }; }
     }
-    LinkRef { module: body.to_string(), item: None, kind }
+    LinkRef { module: body.to_string(), item: None, entry: false, kind }
 }
 
 /// The words of module `m`'s symbol segment: its own, one of the same
@@ -213,7 +225,7 @@ fn module_unit(b: &Bcd, m: &Module, file: &str, syms: &[SymSource]) -> Result<Un
     }
     let source_file = b.file(b.source_file()).map(|f| b.name(f.name)).unwrap_or_default();
     let (mut entries, mut names) = (b.entries(m.entries).iter().map(|&p| p as usize).collect::<Vec<_>>(), BTreeMap::new());
-    if syms.is_none() { let more = crate::disasm::undeclared(&code, &entries, false); undeclared(&mut entries, &mut names, more); }
+    if syms.is_none() { let more = crate::disasm::undeclared(&code, &entries, true); undeclared(&mut entries, &mut names, more); }
     Ok(Unit {
         name, code, holes: vec![], links, syms, sym_source, exports,
         entries,
@@ -224,7 +236,7 @@ fn module_unit(b: &Bcd, m: &Module, file: &str, syms: &[SymSource]) -> Result<Un
         long_globals: m.flags & 0x0008 != 0,
         search: vec![],
         again: false,
-        ways: Default::default(), own: Default::default(), lock: Default::default(), places: Default::default(), checks: Default::default(), bounds: Default::default(), left: Default::default(), bare: Default::default(), kept: Default::default(),
+        ways: Default::default(), own: Default::default(), calls: Default::default(), lock: Default::default(), places: Default::default(), checks: Default::default(), bounds: Default::default(), left: Default::default(), bare: Default::default(), kept: Default::default(),
         compiler: (b.creator().0[2] as u32) << 16 | b.creator().0[1] as u32,
         switches: { let f = m.flag_names(); vec![('b', f.contains(&"boundsChecks")), ('n', f.contains(&"nilChecks")), ('j', f.contains(&"crossJumped")), ('s', !f.contains(&"initial")), ('o', m.flags & 0x0008 == 0)] },
     })
@@ -284,7 +296,7 @@ pub fn from_listing(text: &str, file: &str, syms: &[SymSource], want: Option<&st
             long_globals: false,
             search: vec![],
             again: false,
-            ways: Default::default(), own: Default::default(), lock: Default::default(), places: Default::default(), checks: Default::default(), bounds: Default::default(), left: Default::default(), bare: Default::default(), kept: Default::default(),
+            ways: Default::default(), own: Default::default(), calls: Default::default(), lock: Default::default(), places: Default::default(), checks: Default::default(), bounds: Default::default(), left: Default::default(), bare: Default::default(), kept: Default::default(),
             compiler: 0,
             switches: vec![],
         })));

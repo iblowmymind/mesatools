@@ -786,3 +786,127 @@ fn catch_phrases_that_go_on_with_a_loop() {
         assert!(t.contains(&format!("{l} =>")), "no {l}:\n{t}");
     }
 }
+
+#[test]
+fn values_that_calls_and_nested_procedures_pass_on() {
+    let t = from_listing(&listing("Test: PROGRAM = BEGIN
+  Five: TYPE = ARRAY [0..5) OF CARDINAL;
+  Both: TYPE = RECORD [at: LONG CARDINAL, all: Five];
+  Two: TYPE = RECORD [a, b: CARDINAL];
+  Failed: SIGNAL = CODE;
+  g: CARDINAL ← 0;
+  Do: PROCEDURE [p: PROCEDURE] = {p[]};
+  Put: PROCEDURE [n: CARDINAL] = {g ← g + n};
+  Sums: PROCEDURE [k: CARDINAL] = {
+    n: CARDINAL ← k;
+    Add: PROCEDURE [a: CARDINAL] RETURNS [CARDINAL] = {n ← n + a; RETURN[n]};
+    Put[Add[Add[k]]]};
+  Copy: PROCEDURE [five: Five] RETURNS [r: Both] = {
+    Set: PROCEDURE = {r ← [g, five]};
+    Do[Set]};
+  Pair: PROCEDURE RETURNS [t: Two] = {
+    t.a ← 1; t.b ← 7;
+    Do[NIL ! Failed => {t.b ← 2; CONTINUE}]};
+  Pick: PROCEDURE [c: BOOLEAN] RETURNS [f: Five] = {
+    f ← IF c THEN [1, 2, 3, 4, 5] ELSE [6, 7, 8, 9, 10]};
+  Sums[1]; [] ← Copy[Pick[TRUE]]; [] ← Pair[];
+  END.
+"));
+    for s in [
+        "Put[Add[Add[arg0]]];", // each result is the next one's argument
+        "RETURN[v8, v10, v12, v14];", // what Set changes, partly through a pointer
+        "outer10 ← outer0;",
+        "Pair: PROCEDURE RETURNS [LONG UNSPECIFIED]", "← 1600001B;", // both words, though only one is changed after
+        "IF arg0 # 0 THEN Words5[1, 2, 3, 4, 5] ELSE Words5[6, 7, 8, 9, 10];",
+    ] { assert!(t.contains(s), "no {s}:\n{t}"); }
+}
+
+#[test]
+fn a_procedure_after_an_error() {
+    let b = Bcd::parse(&to_words(&compile("Test: PROGRAM = BEGIN
+  Failed: ERROR = CODE;
+  g: CARDINAL ← 0;
+  Do: PROCEDURE [p: PROCEDURE] = {p[]};
+  Outer: PROCEDURE = {
+    n: CARDINAL;
+    Stop: PROCEDURE = {ERROR Failed};
+    Next: PROCEDURE = {n ← 3; ERROR Failed};
+    Do[Stop]; Do[Next]; g ← n};
+  Outer[];
+  END.
+"))).unwrap();
+    let m = b.modules().remove(0);
+    let code = crate::disasm::module_code(&b, &m).unwrap();
+    let bytes = crate::words::bytes_from(code.seg, code.base * 2, code.length);
+    let all: Vec<usize> = b.entries(m.entries).iter().map(|&e| e as usize).collect();
+    let last = *all.iter().max().unwrap();
+    let rest: Vec<usize> = all.iter().copied().filter(|&e| e != last).collect();
+    // the ERROR before it doesn't go on with it
+    assert_eq!(crate::disasm::undeclared(&bytes, &rest, false), vec![last]);
+}
+
+#[test]
+fn records_with_descriptors_and_empty_variants() {
+    let o = decompile(&compile("Test: PROGRAM = BEGIN
+  Names: TYPE = LONG DESCRIPTOR FOR ARRAY OF LONG STRING;
+  Data: TYPE = RECORD [name: LONG STRING, first, last: Names, order: CARDINAL,
+    more: SELECT kind: * FROM none => [], some => [k: CARDINAL], ENDCASE];
+  Name: PROCEDURE RETURNS [LONG STRING] = {RETURN[NIL]};
+  Tell: PROCEDURE [d: LONG POINTER TO Data] = {};
+  Say: PROCEDURE = {
+    files: ARRAY [0..2) OF LONG STRING ← [\"a\"L, \"b\"L];
+    d: Data ← [Name[], DESCRIPTOR[files], DESCRIPTOR[files], 177777B, none[]];
+    d.last ← DESCRIPTOR[files];
+    Tell[@d]};
+  Say[];
+  END.
+"));
+    assert!(o.failed.is_empty(), "{}", o.text);
+    for s in ["← [name: Name[], first: DESCRIPTOR[files], last: DESCRIPTOR[files], order: 177777B, more: none[]];", "d.last ← DESCRIPTOR[files];"] { assert!(o.text.contains(s), "no {s}:\n{}", o.text); }
+}
+
+/// What one module's calls say about an interface's procedures is used for
+/// another's, where no symbols do.
+#[test]
+fn results_passed_on_that_another_module_shows() {
+    let dir = std::env::temp_dir().join(format!("mesatools-learn-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let build = |text: &str, name: &str| {
+        let opts = mesac::Options { source_name: format!("{name}.mesa"), object_name: format!("{name}.bcd"), search: vec![dir.clone()], ..Default::default() };
+        let o = mesac::compile(&source_bytes(text), &opts).unwrap();
+        o.object.unwrap_or_else(|| panic!("{}\n{text}", o.log))
+    };
+    let unit = |text: &str, name: &str| {
+        let b = Bcd::parse(&to_words(&build(text, name))).unwrap();
+        input::Unit { syms: None, ..input::from_bcd(&b, &format!("{name}.bcd"), &[], None).remove(0).1.unwrap() }
+    };
+    std::fs::write(dir.join("Io.bcd"), build("Io: DEFINITIONS = BEGIN
+  Get: PROCEDURE RETURNS [CARDINAL];
+  Put: PROCEDURE [n: CARDINAL];
+  END.
+", "Io")).unwrap();
+    let mut units = vec![
+        unit("DIRECTORY Io USING [Put];\nOne: PROGRAM IMPORTS Io = BEGIN\n  Io.Put[3];\n  END.\n", "One"),
+        unit("DIRECTORY Io USING [Get, Put];\nTwo: PROGRAM IMPORTS Io = BEGIN\n  Io.Put[Io.Get[]];\n  END.\n", "Two"),
+    ];
+    let _ = std::fs::remove_dir_all(&dir);
+    emit::learn(&mut units);
+    let o = emit::module(&units[1]);
+    assert!(o.text.contains("Io.item1[Io.item0[]];"), "{}", o.text);
+}
+
+/// Loops that go through each other: writing single blocks twice has no end.
+#[test]
+fn loops_through_each_other() {
+    use super::{ir::*, tree};
+    let c = |n: u16| x(E::Glo { wd: n as u32, n: 1 });
+    // (where each block goes, one or two ways)
+    let to: [&[usize]; 16] = [&[2, 1], &[2], &[15, 12], &[14, 4], &[9, 8], &[10, 6], &[], &[], &[], &[11, 13], &[5, 3], &[5], &[3], &[3], &[5], &[5]];
+    let b: Vec<Block> = to.iter().enumerate().map(|(i, to)| {
+        let t = match to { [] => T::Ret(vec![]), [a] => T::Jump(*a), [a, d, ..] => T::If(c(i as u16), *a, *d) };
+        Block { pc: 8 * i + 8, end: 8 * i + 8, jumps: true, back: 0, s: vec![(8 * i + 8, S::Do(x(E::K(8 * i as u16 + 8))))], t, x: vec![], way: Way::Unknown }
+    }).collect();
+    let v = tree::build(&b, &tree::Extra { bare: true, ..Default::default() });
+    let text = format!("{v:?}");
+    for b in b.iter().filter(|b| b.pc != 64) { assert!(text.contains(&format!("K({})", b.pc)), "no {}: {text}", b.pc); }
+}

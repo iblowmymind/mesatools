@@ -70,7 +70,69 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
     while dead(p) | inline(p) {}
     one_return(p);
     super::rows::news(cx, p);
+    if cx.sym.is_none() { descriptors(cx, p); }
     Ok(())
+}
+/// A block copied by an instruction whose operands have turned out to be
+/// constants: where to, and what.
+pub fn copied(e: &X) -> Option<(X, X)> {
+    let E::Inst { code, args, .. } = &**e else { return None };
+    let ([op @ 0o363..=0o366], [from, n, to]) = (&code[..], &args[..]) else { return None };
+    let &E::K(n @ 1..) = &**n else { return None };
+    let n = n as u32;
+    let at = |p: &X| x(match &**p {
+        E::LA { lvl, wd, v } => E::Loc { lvl: *lvl, wd: *wd, n, v: *v },
+        E::GA { wd, .. } => E::Glo { wd: *wd, n },
+        E::Lp(q) => match &**q { E::LA { lvl, wd, v } => E::Loc { lvl: *lvl, wd: *wd, n, v: *v }, E::GA { wd, .. } => E::Glo { wd: *wd, n }, _ => E::Mem { p: p.clone(), off: 0, n } },
+        _ => E::Mem { p: p.clone(), off: 0, n },
+    });
+    fn constant(from: &X, n: u32) -> Option<X> {
+        Some(x(match &**from {
+            E::K(wd) => E::Code { wd: *wd as u32, i: None, n },
+            E::Cond { c, a, b, n: 1 } => E::Cond { c: c.clone(), a: constant(a, n)?, b: constant(b, n)?, n },
+            E::Call(c) if c.to == Callee::Sys(0o46) => return Some(from.clone()),
+            E::Case { on, arms, other, n: 1 } => E::Case { on: on.clone(), arms: arms.iter().map(|(l, v)| Some((l.clone(), constant(v, n)?))).collect::<Option<_>>()?, other: constant(other, n)?, n },
+            _ => return None,
+        }))
+    }
+    let v = if *op < 0o365 { at(from) } else { constant(from, n)? };
+    Some((at(to), v))
+}
+/// Descriptors of the module's own signals and procedures in code without
+/// symbols, where the parts have come together only now.
+fn descriptors(cx: &Cx, p: &mut Proc) {
+    fn go(cx: &Cx, e: &X, phrase: bool) -> X {
+        let e = x(e.map(&mut |k| go(cx, k, phrase)));
+        match &*e {
+            // what a catch phrase is for
+            E::Bin { op: op @ (Op::Eq | Op::Ne), num, w: 2, a, b } if phrase && matches!(&**a, E::Loc { lvl: 0, wd: 1, n: 2, .. }) => {
+                let E::Cat(v) = &**b else { return e };
+                let [g, k] = &v[..] else { return e };
+                let (E::GA { wd: 0, long: false }, E::K(k)) = (&**g, &**k) else { return e };
+                x(E::Bin { op: *op, num: *num, w: 2, a: a.clone(), b: x(E::SDesc(*k as u32)) })
+            }
+            // (both halves are arguments of their own where ways meet)
+            E::Call(c) if c.args.len() > 1 => {
+                let mut c = (**c).clone();
+                let mut i = 0;
+                while i + 1 < c.args.len() {
+                    let pair = x(E::Cat(vec![c.args[i].clone(), c.args[i + 1].clone()]));
+                    if let d @ E::PDesc(_) = &*super::lift::desc(cx.u, pair) { c.args.splice(i..i + 2, [x(d.clone())]); }
+                    i += 1;
+                }
+                x(E::Call(c.into()))
+            }
+            _ => e,
+        }
+    }
+    let phrase = matches!(p.kind, Kind::Catch(_));
+    for b in p.b.iter_mut() {
+        for (_, s) in b.s.iter_mut() {
+            *s = s.map(&mut |e| go(cx, e, phrase));
+            if let S::Do(e) = s { if let Some((d, v)) = copied(e) { *s = S::Set(d, v); } }
+        }
+        b.t = b.t.map(&mut |e| go(cx, e, phrase));
+    }
 }
 
 /// Two values loaded by one instruction and then only used one by one (two
@@ -810,6 +872,17 @@ fn webs_but(cx: &Cx, p: &mut Proc, taken: &mut BTreeSet<u32>) -> Result<bool> {
     // a catch phrase finds its signal there
     if matches!(p.kind, Kind::Catch(_)) { taken.extend([1, 2]); }
     for b in &p.b { visit(b, &mut |e| e.count(&mut |e| if let E::LA { lvl: 0, wd, v: 0 } = e { taken.insert(*wd); })); for (_, s) in &b.s { if let S::Set(d, _) = s { d.count(&mut |e| if let E::LA { lvl: 0, wd, v: 0 } = e { taken.insert(*wd); }); } } }
+    // and so do the other words of what is read or set with one of them
+    let mut spans: Vec<(u32, u32)> = vec![];
+    let mut see = |e: &X| e.count(&mut |e| if let E::Loc { lvl: 0, wd, n: n @ 2.., v: 0 } = e { spans.push((*wd, wd + n)); });
+    for b in &p.b { visit(b, &mut see); for (_, s) in &b.s { if let S::Set(d, _) = s { see(d); } } }
+    spans.sort_unstable();
+    spans.dedup();
+    loop {
+        let was = taken.len();
+        for &(a, b) in &spans { if taken.range(a..b).next().is_some() { taken.extend(a..b); } }
+        if taken.len() == was { break; }
+    }
     let known = taken.clone();
     let is = |e: &E| -> Option<(u32, u32)> { match e { E::Loc { lvl: 0, wd, n, v: 0 } if !(*wd..wd + n).any(|w| known.contains(&w)) => Some((*wd, *n)), _ => None } };
     let dest = |d: &E| -> Option<(u32, u32, bool)> { match d { E::Bits { e, .. } => is(e).map(|(a, b)| (a, b, false)), d => is(d).map(|(a, b)| (a, b, true)) } };
@@ -1251,7 +1324,7 @@ fn pairs(cx: &Cx, p: &mut Proc) -> bool {
             let j = match (&**d1, &**d2) {
                 (E::Sub { e: a, off: o1, n: n1 }, E::Sub { e: c, off: o2, n: n2 }) if a == c && matches!(&**a, E::Tmp { .. }) => if o1 + n1 == *o2 { Some((false, sub_e(a.clone(), *o1, n1 + n2))) } else if o2 + n2 == *o1 { Some((true, sub_e(a.clone(), *o2, n1 + n2))) } else { None },
                 // a descriptor stored in two pieces
-                (E::Loc { lvl, wd, n, v }, E::Loc { lvl: l2, wd: w2, n: m, v: q }) if (lvl, v) == (l2, q) && *v != 0 && w2 + m == *wd && m + n == 3 && cx.sym.is_some_and(|s| s.descriptor(s.st.id_type(*v)).is_some()) => {
+                (E::Loc { lvl, wd, n, v }, E::Loc { lvl: l2, wd: w2, n: m, v: q }) if (lvl, v) == (l2, q) && *v != 0 && w2 + m == *wd && m + n == 3 && cx.sym.is_some_and(|s| s.descriptor(s.st.id_type(*v)).is_some() || cx.place(&E::Loc { lvl: *lvl, wd: *w2, n: 3, v: *v }, 0).is_some_and(|p| s.descriptor(p.ty).is_some())) => {
                     let e = cat_e(vec![v2.clone(), v1.clone()]);
                     if matches!(&e, E::Cat(p) if p.len() == 2 && p[0].words() == 2) && !clash(&b.s[k].1, v2) {
                         b.s[k].1 = S::Set(x(E::Loc { lvl: *lvl, wd: *w2, n: 3, v: *v }), x(e));

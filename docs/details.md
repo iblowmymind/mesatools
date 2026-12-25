@@ -543,6 +543,10 @@ mesatools decompile Config.bcd -m Foo -s Foo.symbols
   - `-- not in the listing --` follows a constant whose bytes the listing
     leaves out, so its value isn't known.
   - A comment says so when an ENABLE covers more statements than in the code.
+  - How many words a procedure takes and returns is worked out from its code and
+    from all the calls of it in the file, so it can be wrong for a procedure of
+    another file that is seldom called. Decompile a whole configuration at once
+    rather than one of its modules.
 - Comments, the layout, the names of temporaries (`t1`) and of labels
   (`L5`), and OPENs are not in a BCD.
 - Calls of other modules' INLINE procedures are expanded in the code. The
@@ -616,14 +620,14 @@ modules have code and all their interfaces.
 |---|---|---|
 | Modules | 1736 | 392 |
 | Procedures | 32913 | 6904 |
-| Procedures written | 32519 (99%) | 6797 (98%) |
-| Modules with every procedure written | 1482 (85%) | 326 (83%) |
+| Procedures written | 32519 (99%) | 6798 (98%) |
+| Modules with every procedure written | 1482 (85%) | 327 (83%) |
 | Modules whose decompiled source compiles without errors | 1735 | 392 (all) |
 | Tokens the same as in the original source, on average | 85% | 84% |
 
 A module that compiles can still have procedures that weren't written. Those
 whose source has errors that no other way of writing them avoids count as not
-written: 103 in mesa-archive and 15 in fx_sources. The
+written: 96 in mesa-archive and 15 in fx_sources. The
 procedures that were compiled again, compared with the original code:
 instructions, catch phrases and the ranges of the ENABLEs all have to match.
 Constants kept in the code are compared by what they hold, and procedures that
@@ -632,16 +636,22 @@ other procedures.
 
 | Compiled again | mesa-archive | fx_sources |
 |---|---|---|
-| Procedures | 32451 | 6794 |
-| to the same instructions | 21791 (67%) | 4703 (69%) |
-| to the same instructions with other operands (frame offsets, links, constants' places) | 5808 (18%) | 1063 (16%) |
-| to other instructions that decompile to the same statements | 2356 (7%) | 486 (7%) |
-| to something else | 2496 (8%) | 542 (8%) |
+| Procedures | 32451 | 6795 |
+| to the same instructions | 21793 (67%) | 4713 (69%) |
+| to the same instructions with other operands (frame offsets, links, constants' places) | 5818 (18%) | 1064 (16%) |
+| to other instructions that decompile to the same statements | 2353 (7%) | 481 (7%) |
+| to something else | 2487 (8%) | 537 (8%) |
 
 The last group isn't checked further: some of it is equivalent code, and some
 of it is the decompiler's mistakes. So read a decompiled procedure as a close
 account of the code, not as proven to be the same. 408 modules of mesa-archive
-and 97 of fx_sources compile back to the same code as a whole.
+and 98 of fx_sources compile back to the same code as a whole.
+
+Without symbols there is nothing to compile again. That text was checked against
+the code: the calls, loops and stores in it, and what is passed from one call to
+the next. This was done on the boot files and `--code-only` listings of both
+sets, and on the installation disks of Xerox Services 11.0 (1199 modules, whose
+21757 procedures are all written but two, of which one is data).
 
 What still differs mostly comes from what a BCD doesn't say:
 

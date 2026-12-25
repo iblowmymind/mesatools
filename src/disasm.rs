@@ -209,6 +209,23 @@ fn successors(ins: &Inst, code: &[u8], limit: Option<u16>, tables: &mut Vec<(usi
     }
 }
 
+/// Where a catch phrase goes on in its procedure (GO TO, EXIT, CONTINUE...):
+/// it returns the place and a 3, `LIW pc; LI3; RET`, with perhaps a jump to
+/// what phrases share.
+fn resumes(ins: &Inst, bytes: &[u8]) -> Option<usize> {
+    let ("LIW", [h, l]) = (ins.name.as_str(), ins.operands.as_slice()) else { return None };
+    let to = (*h as usize) << 8 | *l as usize;
+    let mut pc = ins.pc + ins.len;
+    for _ in 0..4 {
+        if pc + full_len(bytes, pc) > bytes.len() { return None; }
+        let i = decode(bytes, pc);
+        if i.name == "LI3" { return Some(to).filter(|&t| bytes.get(pc + 1) == Some(&RET) && t >= 8 && t < bytes.len()); }
+        let (t, falls) = successors(&i, bytes, None, &mut vec![]);
+        pc = *t.first().filter(|_| !falls)?;
+    }
+    None
+}
+
 /// A constant an instruction pushes, for the limit of a following JIB/JIW.
 fn pushed_constant(ins: &Inst) -> Option<u16> {
     let n = ins.name.as_str();
@@ -221,6 +238,10 @@ fn pushed_constant(ins: &Inst) -> Option<u16> {
         _ => None,
     }
 }
+
+/// Whether an instruction raises an ERROR, which doesn't return: what follows
+/// can be another procedure.
+fn error(ins: &Inst) -> bool { ins.name == "KFCB" && matches!(ins.operands[..], [0o43..=0o46]) }
 
 /// Whether a procedure can start at `at`: the index of its frame's size, then
 /// instructions that all lead to more of them or to the procedure's end.
@@ -238,7 +259,7 @@ pub fn sound(bytes: &[u8], at: usize) -> bool {
             let (targets, falls) = successors(&ins, bytes, last, &mut tables);
             work.extend(targets);
             last = pushed_constant(&ins);
-            if !falls { break; }
+            if !falls || error(&ins) { break; }
             pc += ins.len;
         }
     }
@@ -250,37 +271,48 @@ pub fn sound(bytes: &[u8], at: usize) -> bool {
 /// also by its local calls.  `bytes` is the module's code.
 pub fn undeclared(bytes: &[u8], entries: &[usize], calls: bool) -> Vec<usize> {
     let word = |at: usize| if at + 1 < bytes.len() { (bytes[at] as usize) << 8 | bytes[at + 1] as usize } else { 0 };
-    let mut work: Vec<usize> = entries.iter().map(|e| e + 1).collect();
+    // (where, and whether a catch phrase is there)
+    let mut work: Vec<(usize, bool)> = entries.iter().map(|e| (e + 1, false)).collect();
     let catch = word(6) & !1;
-    if catch != 0 { work.extend((1..=word(catch).min(1024)).map(|k| word(catch + 2 * k))); }
+    if catch != 0 { work.extend((1..=word(catch).min(1024)).map(|k| (word(catch + 2 * k), true))); }
     let (mut seen, mut found, mut tables) = (vec![false; bytes.len()], Vec::new(), Vec::new());
-    while let Some(start) = work.pop() {
+    let mut called = std::collections::HashSet::new();
+    let mut after = std::collections::HashSet::new();
+    while let Some((start, phrase)) = work.pop() {
         let (mut pc, mut last, mut frame) = (start, None, false);
         while pc < bytes.len() && !seen[pc] {
             let ins = decode(bytes, pc);
             if ins.len == 0 || pc + full_len(bytes, pc) > bytes.len() { break; }
             seen[pc] = true;
+            if error(&ins) { after.insert(pc + ins.len); }
             let (targets, falls) = successors(&ins, bytes, last, &mut tables);
-            work.extend(targets);
+            work.extend(targets.into_iter().map(|t| (t, phrase)));
+            if phrase { work.extend(resumes(&ins, bytes).map(|t| (t, false))); }
             last = pushed_constant(&ins);
             let there = match (ins.name.as_str(), ins.operands.as_slice()) {
                 ("DESC", [h, l]) => Some((*h as usize) << 8 | *l as usize),
                 // (a call says enough)
                 ("LFC", [h, l]) if calls => {
                     let to = (*h as usize) << 8 | *l as usize;
-                    if to >= 8 && to + 1 < bytes.len() && bytes[to] < 32 && !entries.contains(&to) && !found.contains(&to) { found.push(to); work.push(to + 1); }
+                    if to >= 8 && to + 1 < bytes.len() && bytes[to] < 32 && !entries.contains(&to) && !found.contains(&to) {
+                        found.push(to);
+                        called.insert(to);
+                        work.push((to + 1, false));
+                    }
                     None
                 }
                 _ => last.map(usize::from).filter(|_| frame),
             };
-            if let Some(to) = there { if !entries.contains(&to) && !found.contains(&to) && sound(bytes, to) { found.push(to); work.push(to + 1); } }
+            if let Some(to) = there { if !entries.contains(&to) && !found.contains(&to) && sound(bytes, to) { found.push(to); work.push((to + 1, false)); } }
             frame = ins.name == "GA1";
             if !falls { break; }
             pc += ins.len;
         }
     }
-    // (a number after the address of a global, not a pc: code runs through it)
-    found.retain(|&pc| !seen[pc]);
+    // (a number after the address of a global, not a pc: code runs through
+    // it.  It also runs from a call that doesn't return into the procedure
+    // that comes next)
+    found.retain(|&pc| !seen[pc] || (called.contains(&pc) || after.contains(&pc)) && sound(bytes, pc));
     found.sort_unstable();
     found
 }
@@ -334,7 +366,7 @@ pub fn write_listing(out: &mut String, m: &Source, opts: &Options) {
     let mut kind = vec![ByteKind::Unknown; length];
     let mut labels: BTreeMap<usize, String> = BTreeMap::new();
     let mut data_notes: BTreeMap<usize, (usize, String)> = BTreeMap::new(); // start -> (len, note)
-    let mut work: Vec<usize> = Vec::new();
+    let mut work: Vec<(usize, bool)> = Vec::new();
     for k in 0..8.min(length) { kind[k] = ByteKind::Table; }
     data_notes.insert(0, (8.min(length), "code segment prefix".into()));
     for (k, &pc) in entries.iter().enumerate() {
@@ -343,13 +375,13 @@ pub fn write_listing(out: &mut String, m: &Source, opts: &Options) {
         if pc < length {
             labels.entry(pc).or_insert(format!("entry {k}: {n}   (fsi {})", bytes[pc]));
             kind[pc] = ByteKind::Table;
-            work.push(pc + 1);
+            work.push((pc + 1, false));
         }
     }
-    for pc in undeclared(&bytes, &entries.iter().map(|&e| e as usize).collect::<Vec<_>>(), false) {
+    for pc in undeclared(&bytes, &entries.iter().map(|&e| e as usize).collect::<Vec<_>>(), true) {
         labels.entry(pc).or_insert(format!("procedure {pc:#x}   (fsi {})", bytes[pc]));
         kind[pc] = ByteKind::Table;
-        work.push(pc + 1);
+        work.push((pc + 1, false));
     }
     // catch entry vector and enable tables
     if catch_pc != 0 && (catch_pc as usize) + 2 <= length {
@@ -364,7 +396,7 @@ pub fn write_listing(out: &mut String, m: &Source, opts: &Options) {
             let _ = write!(desc, "{}{i}->{p:#x}", if i == 0 { ": " } else { ", " });
             if p < length {
                 labels.entry(p).or_insert(format!("catch {i}"));
-                work.push(p);
+                work.push((p, true));
             }
         }
         // enable tables: count, then (start, length, index|alsoNested) triples, possibly several levels
@@ -383,7 +415,7 @@ pub fn write_listing(out: &mut String, m: &Source, opts: &Options) {
     // flow analysis
     let mut tables: Vec<(usize, usize, bool)> = Vec::new();
     let mut blocks: Vec<(usize, usize)> = Vec::new();
-    while let Some(start) = work.pop() {
+    while let Some((start, phrase)) = work.pop() {
         let mut pc = start;
         let mut last_const: Option<u16> = None;
         // (the constants that the last instructions push)
@@ -397,13 +429,18 @@ pub fn write_listing(out: &mut String, m: &Source, opts: &Options) {
             for i in pc + 1..pc + ins.len { kind[i] = ByteKind::InstRest; }
             let (targets, falls) = successors(&ins, &bytes, last_const, &mut tables);
             for t in targets {
-                if t < length && kind[t] == ByteKind::Unknown { work.push(t); }
+                if t < length && kind[t] == ByteKind::Unknown { work.push((t, phrase)); }
             }
+            if phrase { work.extend(resumes(&ins, &bytes).map(|t| (t, false))); }
             // constants of the code that are copied (where, how many words, and
             // what it takes to say where to), or read out of a table, whose
             // size nothing says
             match ins.name.as_str() {
-                "BLTC" | "BLTCL" => for p in pushed.windows(2) { if let [Some(wd), Some(n)] = p { blocks.push((*wd as usize * 2, *n as usize * 2)); } },
+                "BLTC" | "BLTCL" | "BLEC" | "BLECL" => {
+                    let was = blocks.len();
+                    for p in pushed.windows(2) { if let [Some(wd), Some(n)] = p { blocks.push((*wd as usize * 2, *n as usize * 2)); } }
+                    if blocks.len() == was { for wd in pushed.iter().flatten().filter(|&&wd| wd > 255) { blocks.push((*wd as usize * 2, 512)); } }
+                }
                 "RC" | "RC/L" => for wd in pushed.iter().flatten() { blocks.push(((*wd as usize + ins.operands.first().map_or(0, |&o| o as usize)) * 2, 32)); },
                 _ => {}
             }

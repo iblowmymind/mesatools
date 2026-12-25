@@ -270,6 +270,9 @@ impl<'a> Sym<'a> {
             u != 0 && o.st.cons_tag(u) == tc::RECORD && o.vars(o.st.rec_field_ctx(u)).iter().all(|f| ours.contains(&f.name) || !o.default_text(f.sei).is_empty() || !o.type_default_known(f.ty).is_empty())
         }).unwrap_or_else(|| self.complete(t))
     }
+    /// Whether a variant has nothing after its tag, which ends at bit `at`: the
+    /// record ends with the word that the tag is in.
+    pub fn only_tag(&self, c: Ty, at: u32) -> bool { self.vars(self.st.rec_field_ctx(self.under(c))).is_empty() && self.bits(c) <= at.div_ceil(16) * 16 }
     /// Parameter or result fields of a transfer type.
     pub fn args(&self, t: Ty, out: bool) -> Option<Vec<Field>> {
         let u = self.under(t);

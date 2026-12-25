@@ -103,7 +103,59 @@ struct One {
     called: BTreeSet<SEIndex>,
 }
 
+/// What the calls in the modules of one file, and the procedures themselves,
+/// say about how many words each procedure takes and returns, where there are
+/// no symbols.
+#[derive(Default)]
+pub struct Calls {
+    /// By the module's name: where its entries are, their shapes, and the words
+    /// of the frames around them that they use.
+    entries: HashMap<String, (Vec<usize>, HashMap<u32, (u32, u32)>, HashMap<Kind, BTreeSet<(u32, u32)>>)>,
+    /// By the name of a link: how many words each call gives it, and how many
+    /// of its results the code after each uses.
+    links: HashMap<String, (Vec<u32>, Vec<u32>)>,
+}
+
+/// Look through the modules without symbols of one file, for what they say
+/// about each other's procedures: a call whose results are the arguments of
+/// the next one looks like two calls otherwise.
+pub fn learn(units: &mut [Unit]) {
+    if units.iter().filter(|u| u.syms.is_none()).count() < 2 { return; }
+    // (again with what the first time shows: the calls that take a result then
+    // say how many words they take)
+    for _ in 0..2 {
+        let mut all = Calls::default();
+        for u in units.iter().filter(|u| u.syms.is_none()) {
+            with_module(u, |m| {
+                m.told();
+                m.shapes();
+                all.entries.insert(u.name.clone(), (u.entries.clone(), m.cx.shapes.borrow().clone(), m.cx.outer.borrow().clone()));
+                for (&(k, _), n) in m.cx.given.borrow().iter() { all.links.entry(u.link_key(k as usize)).or_default().0.push(*n); }
+                for (&(k, _), n) in m.cx.used.borrow().iter() { all.links.entry(u.link_key(k as usize)).or_default().1.push(*n); }
+            });
+        }
+        let all = Rc::new(RefCell::new(all));
+        for u in units.iter_mut().filter(|u| u.syms.is_none()) { u.calls = all.clone(); }
+    }
+}
+
+/// How many words a procedure takes, by those on the stack at the calls of it.
+/// (There are fewer where a call before it isn't known to leave some, and too
+/// many after a mistake.)
+fn usual(given: &[u32]) -> u32 {
+    let often = |n: u32| given.iter().filter(|&&g| g == n).count();
+    given.iter().copied().filter(|&n| n > 0).max_by_key(|&n| (often(n), n)).unwrap_or(0)
+}
+
 pub fn module(u: &Unit) -> Output {
+    with_module(u, |m| {
+        if u.syms.is_some() { return m.module(); }
+        m.told();
+        m.bare()
+    })
+}
+
+fn with_module<T>(u: &Unit, f: impl FnOnce(&mut M) -> T) -> T {
     let own;
     let st = match &u.syms { Some(s) => s, None => { own = super::nosym::table(u); &own } };
     let mut s = Sym::new(st);
@@ -119,7 +171,24 @@ pub fn module(u: &Unit) -> Output {
     cx.edges.replace(enables.iter().flat_map(|e| [e.lo, e.hi]).collect());
     let r = Ren::new(&cx, &s);
     let mut m = M { gstrings: Default::default(), u, s: &s, cx: &cx, r, catch_pcs, enables, failed: vec![], procs: 0, outside: Default::default(), inside: Default::default(), placed: Default::default(), texts: BTreeMap::new(), strs: Default::default(), caught: Default::default(), descs: Default::default(), locks: None };
-    if u.syms.is_none() { m.bare() } else { m.module() }
+    f(&mut m)
+}
+
+/// Which words of the frames around it a body uses (how many levels out, and
+/// where), and the procedures that it names.
+fn outer_words(p: &Proc) -> (BTreeSet<(u32, u32)>, BTreeSet<u32>) {
+    let (mut out, mut procs): (BTreeSet<(u32, u32)>, BTreeSet<u32>) = Default::default();
+    let mut f = |e: &X| e.count(&mut |e| match e {
+        E::Loc { lvl: l @ 1.., wd, n, .. } => out.extend((*wd..wd + n).map(|w| (*l, w))),
+        E::LA { lvl: l @ 1.., wd, .. } => { out.insert((*l, *wd)); }
+        E::PDesc(e) => { procs.insert(*e); }
+        _ => {}
+    });
+    for b in &p.b {
+        for (_, s) in &b.s { for e in s.exprs() { f(e); } match s { S::Set(d, _) => f(d), S::Extract(ds, _) => for d in ds { if let Some(d) = &d.0 { f(d); } }, _ => {} } }
+        for e in b.t.exprs() { f(e); }
+    }
+    (out, procs)
 }
 
 /// The words of a frame that code without symbols uses by address or in
@@ -147,7 +216,39 @@ fn words_used(ps: &[&Proc], frame: bool) -> Vec<(u32, u32, bool)> {
             _ => r.push((wd, n, true)),
         }
     }
+    if frame { filled(ps, &mut r); }
     r
+}
+/// Words that are read and nothing sets are of the record or array before
+/// them whose address the procedure gives to something.
+fn filled(ps: &[&Proc], r: &mut Vec<(u32, u32, bool)>) {
+    let (mut given, mut set, mut read) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    for p in ps {
+        set.extend(p.reached.iter().copied().filter(|_| p.deep == 0));
+        for b in &p.b {
+            let mut see = |e: &X| e.count(&mut |e| match e { E::LA { lvl, wd, .. } if *lvl == p.deep => { given.insert(*wd); } E::Loc { lvl, wd, n, .. } if *lvl == p.deep => read.extend(*wd..wd + n), _ => {} });
+            for (_, s) in &b.s { for e in s.exprs() { see(e); } }
+            for e in b.t.exprs() { see(e); }
+            for (_, s) in &b.s {
+                let to: Vec<&X> = match s { S::Set(d, _) => vec![d], S::Extract(ds, _) => ds.iter().filter_map(|d| d.0.as_ref()).collect(), _ => vec![] };
+                for d in to { d.count(&mut |e| match e { E::Loc { lvl, wd, n, .. } if *lvl == p.deep => set.extend(*wd..wd + n), E::LA { lvl, wd, .. } if *lvl == p.deep => { set.insert(*wd); } _ => {} }); }
+            }
+        }
+    }
+    let has = |s: &BTreeSet<u32>, g: &(u32, u32, bool)| s.range(g.0..g.0 + g.1).next().is_some();
+    let mut i = 1;
+    while i < r.len() {
+        if has(&read, &r[i]) && !has(&set, &r[i]) && !has(&given, &r[i]) {
+            // (one that is set between them is a variable of its own)
+            let to = (0..i).rev().take_while(|&k| k + 1 == i || !has(&set, &r[k + 1])).find(|&k| has(&given, &r[k]));
+            if let Some(k) = to {
+                r[k] = (r[k].0, r[i].0 + r[i].1 - r[k].0, false);
+                r.drain(k + 1..=i);
+                i = k;
+            }
+        }
+        i += 1;
+    }
 }
 
 /// What went wrong is the first values of a new object.
@@ -277,17 +378,7 @@ impl<'c, 'a> M<'c, 'a> {
         }
         // which words of the frame others use
         if self.cx.sym.is_none() {
-            let (mut out, mut inner, mut procs): (BTreeSet<(u32, u32)>, BTreeSet<(u32, u32)>, BTreeSet<u32>) = Default::default();
-            let mut f = |e: &X| e.count(&mut |e| match e {
-                E::Loc { lvl: l @ 1.., wd, n, .. } => out.extend((*wd..wd + n).map(|w| (*l, w))),
-                E::LA { lvl: l @ 1.., wd, .. } => { out.insert((*l, *wd)); }
-                E::PDesc(e) => { procs.insert(*e); }
-                _ => {}
-            });
-            for b in &p.b {
-                for (_, s) in &b.s { for e in s.exprs() { f(e); } match s { S::Set(d, _) => f(d), S::Extract(ds, _) => for d in ds { if let Some(d) = &d.0 { f(d); } }, _ => {} } }
-                for e in b.t.exprs() { f(e); }
-            }
+            let ((mut out, procs), mut inner) = (outer_words(&p), BTreeSet::<(u32, u32)>::new());
             for &e in &procs { if self.cx.entry.get() != e { self.cx.namers.borrow_mut().entry(e).or_default().insert(self.cx.entry.get()); } }
             let mut all = self.cx.outer.borrow_mut();
             for k in ks.iter().map(|k| Kind::Catch(*k)).chain(procs.into_iter().map(Kind::Proc)) { if k != kind { inner.extend(all.get(&k).into_iter().flatten().map(|(l, w)| (l - 1, *w))); } }
@@ -296,9 +387,9 @@ impl<'c, 'a> M<'c, 'a> {
             all.insert(kind, out);
         }
         // which blocks their jumps come from
+        let mut to: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
         if !ks.is_empty() {
             let at: HashMap<usize, usize> = p.b.iter().enumerate().rev().map(|(i, b)| (b.pc, i)).collect();
-            let mut to: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
             for (k, t) in phrases.iter_mut() {
                 let mut v = vec![];
                 let mut bad = None;
@@ -322,8 +413,19 @@ impl<'c, 'a> M<'c, 'a> {
             super::opt::run(self.cx, &mut p)?;
             super::opt::reduce(&mut p);
             super::inl::calls(self.cx, &mut p);
+            // (some are found through a variable that has their address)
+            if self.cx.sym.is_none() { self.cx.outer.borrow_mut().entry(kind).or_default().extend(outer_words(&p).0); }
             far_strings(&mut p, outer);
             if let (Kind::Proc(e), true, true) = (kind, ks.is_empty() && !keeps, self.cx.sym.is_some()) { self.keep_lifted(e, &p, &levels, first, before); }
+        }
+        // (a call with a phrase can be in another block now)
+        if !to.is_empty() {
+            for i in 0..p.b.len() {
+                let mut mine: BTreeSet<u32> = BTreeSet::new();
+                find(&Proc { b: vec![p.b[i].clone()], ..p.clone() }, &mut mine);
+                for t in mine.iter().filter_map(|k| to.get(k)).flatten() { if !p.b[i].x.contains(t) { p.b[i].x.push(*t); } }
+                p.b[i].x.sort_unstable();
+            }
         }
         let copies = if let Kind::Proc(_) = kind { super::copies::copies(&self.cx.way.borrow(), &mut p.b) } else { None };
         if let Kind::Catch(k) = kind { if p.unwinds { self.r.unwinds.borrow_mut().insert(k); } self.caught.borrow_mut().insert(k, p.clone()); }
@@ -1237,23 +1339,58 @@ impl<'c, 'a> M<'c, 'a> {
         Output { text: out.join("\n") + "\n", failed: std::mem::take(&mut self.failed), procs: self.procs, texts: std::mem::take(&mut self.texts), strings: self.gstrings.take() }
     }
 
+    /// Take over what all the calls in the file say.
+    fn told(&mut self) {
+        let u = self.u;
+        let all = u.calls.borrow();
+        // (another module can have the same name)
+        if let Some((_, shapes, outer)) = all.entries.get(&u.name).filter(|e| e.0 == u.entries) { self.cx.shapes.replace(shapes.clone()); self.cx.outer.replace(outer.clone()); }
+        for (k, l) in u.links.iter().enumerate() {
+            let own = l.item.filter(|_| l.entry).and_then(|i| all.entries.get(&l.module)?.1.get(&i).copied());
+            let none = Default::default();
+            let (given, used) = all.links.get(&u.link_key(k)).unwrap_or(&none);
+            // (uses that disagree show a mistake about the call after one)
+            let some: Vec<u32> = used.iter().copied().filter(|&n| n > 0).collect();
+            let gives = own.map_or(if !some.is_empty() && some.iter().all(|n| *n == some[0]) { some[0] } else { 0 }, |o| o.1);
+            self.cx.takes.borrow_mut().insert(k as u32, own.map_or_else(|| usual(given), |o| o.0));
+            self.cx.gives.borrow_mut().insert(k as u32, gives);
+        }
+    }
+
+    /// How many words each procedure takes and returns, which shows in the
+    /// others' calls, for a module without symbols.  Its procedures, lifted.
+    fn shapes(&mut self) -> Vec<Proc> {
+        let u = self.u;
+        let n = u.entries.len() as u32;
+        let start = |e: u32| u.entries.get(e as usize).copied().filter(|&pc| pc != 0);
+        let mut whole: Vec<Proc> = vec![];
+        for _ in 0..6 {
+            let mut more = false;
+            // (what the calls in this module say, unless all of the file's do)
+            if self.u.calls.borrow().links.is_empty() {
+                let mut all: HashMap<u32, Vec<u32>> = HashMap::new();
+                for (&(k, _), n) in self.cx.given.borrow().iter() { all.entry(k).or_default().push(*n); }
+                let takes: HashMap<u32, u32> = all.iter().map(|(k, v)| (*k, usual(v))).collect();
+                more = self.cx.takes.replace(takes.clone()) != takes;
+            }
+            let (was, outer) = (self.cx.shapes.borrow().clone(), self.cx.outer.borrow().clone());
+            whole.clear();
+            for e in 0..n { if let Some(pc) = start(e) { self.caught.borrow_mut().clear(); if let Ok((_, p)) = self.bare_code(e, pc) { whole.push(p); whole.extend(self.caught.borrow().values().cloned()); }
+                // (one that can't be read may use any of them)
+                else if self.cx.linked.borrow().contains(&e) { self.cx.outer.borrow_mut().entry(Kind::Proc(e)).or_insert_with(|| (0..256).map(|w| (1, w)).collect()); }
+            } }
+            if !more && *self.cx.shapes.borrow() == was && *self.cx.outer.borrow() == outer { break; }
+        }
+        whole
+    }
+
     /// A module without symbols: its procedures as statements, with names made
     /// up for the variables, and without types.
     fn bare(&mut self) -> Output {
         let u = self.u;
         let n = u.entries.len() as u32;
-        let start = |e: u32| u.entries.get(e as usize).copied().filter(|&pc| pc != 0 || e == 0);
-        // how many words each procedure takes and returns shows in the others' calls
-        let mut whole: Vec<Proc> = vec![];
-        for _ in 0..6 {
-            let (was, outer) = (self.cx.shapes.borrow().clone(), self.cx.outer.borrow().clone());
-            whole.clear();
-            for e in 0..n { if let Some(pc) = start(e) { self.caught.borrow_mut().clear(); if let Ok((_, p)) = self.body(Kind::Proc(e), pc, lift::NO_BODY, 0, &[]) { whole.push(p); whole.extend(self.caught.borrow().values().cloned()); }
-                // (one that can't be read may use any of them)
-                else if self.cx.linked.borrow().contains(&e) { self.cx.outer.borrow_mut().entry(Kind::Proc(e)).or_insert_with(|| (0..256).map(|w| (1, w)).collect()); }
-            } }
-            if *self.cx.shapes.borrow() == was && *self.cx.outer.borrow() == outer { break; }
-        }
+        let start = |e: u32| u.entries.get(e as usize).copied().filter(|&pc| pc != 0);
+        let whole = self.shapes();
         self.r.globs.replace(words_used(&whole.iter().collect::<Vec<_>>(), false));
         let mut procs: Vec<Vec<String>> = vec![];
         for e in 1..n {
@@ -1278,13 +1415,16 @@ impl<'c, 'a> M<'c, 'a> {
             procs.push(v);
         }
         self.procs += 1;
-        let main = match start(0).map(|pc| self.bare_body(0, pc)) { Some(Ok((_, b))) => b, Some(Err(why)) => { self.failed.push((u.name.clone(), why.to_string())); vec![format!("  -- NOT DECOMPILED: the main body: {why}")] } None => vec![] };
+        let main = match start(0).map(|pc| self.bare_body(0, pc)) { Some(Ok((_, b))) => b, Some(Err(why)) => { self.failed.push((u.name.clone(), why.to_string())); vec![format!("  -- NOT DECOMPILED: the main body: {why}")] } None => vec!["  -- (the main body has no code here)".into()] };
         let mut out = vec![
             format!("-- {}.mesa, decompiled from {} ({}) by mesatools", u.name, u.source, u.sym_source),
             "-- Without symbols the names of variables and items are made up, and types are not known;".to_string(),
             "-- arithmetic and comparisons are unsigned unless a LOOPHOLE to INTEGER says otherwise.".to_string(),
         ];
         for (n, w) in &self.failed { out.push(format!("-- NOT DECOMPILED: {n}: {w}")); }
+        // (the Packager takes out what nothing calls)
+        let without: Vec<String> = (1..n).filter(|&e| start(e).is_none()).map(|e| u.proc_name(e)).collect();
+        if !without.is_empty() { out.push(format!("-- (procedures without code here: {})", without.join(", "))); }
         out.push(String::new());
         if !u.imports.is_empty() { out.push("DIRECTORY".into()); out.push(format!("  {};", u.imports.join(",\n  "))); out.push(String::new()); }
         out.push(format!("{}: PROGRAM", u.name));
@@ -1302,12 +1442,25 @@ impl<'c, 'a> M<'c, 'a> {
         out.push("  END.".into());
         Output { text: out.join("\n") + "\n", failed: std::mem::take(&mut self.failed), procs: self.procs, texts: std::mem::take(&mut self.texts), strings: self.gstrings.take() }
     }
+    /// The code of a procedure without symbols, read with what the calls in
+    /// other places say, or without where it can't be so.
+    fn bare_code(&self, e: u32, pc: usize) -> Result<(Vec<A>, Proc)> {
+        self.cx.plain.set(false);
+        let first = self.body(Kind::Proc(e), pc, lift::NO_BODY, 0, &[]);
+        if first.is_ok() { return first; }
+        self.cx.plain.set(true);
+        self.caught.borrow_mut().clear();
+        let again = self.body(Kind::Proc(e), pc, lift::NO_BODY, 0, &[]);
+        self.cx.plain.set(false);
+        again
+    }
+
     /// The parameters and results, and the statements.
     fn bare_body(&mut self, e: u32, pc: usize) -> Result<(String, Vec<String>)> {
         self.caught.borrow_mut().clear();
         self.cx.variants.borrow_mut().clear();
         super::ir::set_shared(None);
-        let (mut t, p) = self.body(Kind::Proc(e), pc, lift::NO_BODY, 0, &[])?;
+        let (mut t, p) = self.bare_code(e, pc)?;
         let mut ps: Vec<Proc> = self.caught.borrow().values().cloned().collect();
         ps.push(p.clone());
         let frame = words_used(&ps.iter().collect::<Vec<_>>(), true);
