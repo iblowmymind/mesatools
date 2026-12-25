@@ -176,7 +176,9 @@ fn plain(s: &Side, p: (usize, usize)) -> Vec<String> {
     let mut v = vec![format!("fsi {}", s.code.get(p.0).copied().unwrap_or(0))];
     let first = s.phrase.get(&p.0).copied();
     let mut pc = p.0 + 1;
-    let constants: BTreeMap<usize, String> = meanings(s, p, false, false).into_iter().filter(|m| m.1.starts_with("CODE")).collect();
+    // (a procedure's descriptor says where its code is, as a call of it does)
+    let known = meanings(s, p, false, false);
+    let constants: BTreeMap<usize, String> = known.iter().enumerate().filter(|(k, m)| m.1.starts_with("CODE") || m.1.starts_with("LI or DESC") && *k > 0 && known[k - 1].1 == "GA frame").map(|m| m.1.clone()).collect();
     while pc < p.1.min(s.code.len()) {
         let i = decode(&s.code, pc);
         let ops = &i.operands;

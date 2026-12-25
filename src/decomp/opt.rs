@@ -1713,9 +1713,10 @@ fn diamonds(p: &mut Proc, all: bool) -> bool {
                     if let (true, Some((t1, n1, j1)), Some((t2, n2, j2))) = (a1 == a2 && b1 == b2 || a1 == b2 && b1 == a2, known(a1), known(b1)) { if t1 == t2 && j1 == j2 && n1 != n2 {
                         let c1 = if n1 == 1 { c1 } else { not(&c1) };
                         let c2 = if (n1 == 1) == (a1 == a2) { c2 } else { not(&c2) };
-                        let (yes, no) = if n1 == 1 { (a1, b1) } else { (b1, a1) };
                         let v = if p.b[b].pc < p.b[a].pc { x(E::Cond { c: not(&c), a: c2, b: c1, n: 1 }) } else { x(E::Cond { c, a: c1, b: c2, n: 1 }) };
-                        p.b[i].t = T::If(v, yes, no);
+                        let pc = p.b[a1].s[0].0.max(p.b[b1].s[0].0);
+                        p.b[i].s.push((pc, S::Set(t1, v)));
+                        p.b[i].t = T::Jump(j1);
                         return true;
                     } }
                 }

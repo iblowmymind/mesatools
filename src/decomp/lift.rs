@@ -1220,7 +1220,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
             "NEG" => { let a = self.pop(1)?; self.push(x(E::Neg(a))); }
             "INC" => { let a = self.pop(1)?; 
                 // (what a SELECT has tried a table of jumps with, less its lowest key)
-                if let E::Bin { op: Op::Sub, w: 1, a, b, .. } = &*a { if matches!(**b, E::K(1)) { let a = a.clone(); self.push(a); return Ok(()); } }
+                if let E::Bin { op: Op::Sub, w: 1, a, b, .. } = &*a { if matches!(**b, E::K(1)) { let a = a.clone(); self.push(a); self.again = Some(self.sp - 1); return Ok(()); } }
                 self.push(x(E::Bin { op: Op::Add, num: Num::Any, w: 1, a, b: x(E::K(1)) })); }
             "DEC" => { let a = self.pop(1)?; self.push(x(E::Bin { op: Op::Sub, num: Num::Any, w: 1, a, b: x(E::K(1)) })); }
             "DINC" => { let a = self.pop(2)?; self.push(x(E::Bin { op: Op::Add, num: Num::Any, w: 2, a, b: x(E::K(1)) })); }
@@ -1232,7 +1232,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
             "ADDSB" => {
                 let l = self.pop(1)?;
                 let v = a as i8 as i16;
-                if let E::Bin { op: Op::Sub, w: 1, a, b, .. } = &*l { if matches!(**b, E::K(k) if k as i16 == v) { let a = a.clone(); self.push(a); return Ok(()); } }
+                if let E::Bin { op: Op::Sub, w: 1, a, b, .. } = &*l { if matches!(**b, E::K(k) if k as i16 == v) { let a = a.clone(); self.push(a); self.again = Some(self.sp - 1); return Ok(()); } }
                 self.push(if v < 0 { x(E::Bin { op: Op::Sub, num: Num::Any, w: 1, a: l, b: x(E::K((-v) as u16)) }) } else { bin(Op::Add, Num::Any, 1, l, x(E::K(v as u16))) });
             }
             // (the compiler adds two constants itself, unless one is a pointer)

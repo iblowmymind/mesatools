@@ -1218,6 +1218,12 @@ fn tidy(v: Vec<A>, fresh: &mut Seen) -> Vec<A> {
                         d = vec![last.clone()];
                     } } }
                 }
+                // `ENDCASE => IF x IN [3..5] THEN a ELSE b`, which tests the value that the SELECT kept
+                if let [A::If(c, a, b), rest @ ..] = &d[..] { if kept(c) && (rest.is_empty() || b.is_empty() && !falls(a)) {
+                    let other = if rest.is_empty() { b.clone() } else { rest.to_vec() };
+                    if let Some((v, ks)) = tests(c) { if v == e { arms.push((ks, a.clone())); d = other; } }
+                    else if let Some((v, ks)) = tests(&not(c)) { if v == e { arms.push((ks, other)); d = a.clone(); } }
+                } }
                 // `ENDCASE => IF x = 3 AND c THEN a`
                 if let [A::If(c, a, b)] = &d[..] {
                     if let (E::AndIf(p, q), true) = (&**c, b.is_empty()) { if let (true, Some((v, ks))) = (kept(p), tests(p)) { if v == e {
