@@ -645,6 +645,8 @@ fn filled(v: &mut Vec<A>, r: &super::render::Ren, s: &mut Sites) {
                         else {
                             let Some((q, at, size, k)) = through(a) else { break };
                             if q != *p || k.any(&mut |e| *e == **p) { break; }
+                            // (what is stored again is no first value)
+                            if st.iter().any(|s| s.0 < at + size && at < s.0 + s.1) { break; }
                             st.push((at, size, k.clone()));
                         }
                         runs.push(st.clone());

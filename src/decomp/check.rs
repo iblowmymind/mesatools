@@ -9,7 +9,7 @@ use crate::harness::{self, Index};
 use crate::mesac::symtab::*;
 use crate::words::to_words;
 use anyhow::Result;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -319,6 +319,10 @@ fn one(index: &Index, path: &Path, work: &Path, show: bool) -> Report {
         let (a, b) = if first(&p2, &q2).is_some() || p2.len() != q2.len() { (p2, q2) } else { (a, b) };
         let k = a.iter().zip(&b).position(|(x, y)| x != y && !jump(x, y)).unwrap_or(a.len().min(b.len()));
         let part = |v: &[String]| v[k.min(v.len())..(k + 6).min(v.len())].join("; ");
+        // calls that one of them doesn't have at all
+        let calls = |v: &[String]| -> BTreeSet<String> { v.iter().filter(|i| i.starts_with("EFC ") || i.starts_with("LFC ") || i.starts_with("KFCB ") || i.as_str().trim() == "SFC").cloned().collect() };
+        let (x, y) = (calls(&a), calls(&b));
+        if x != y { r.lines.push(format!("CALLS {p}: only theirs {:?}, only ours {:?}", x.difference(&y).collect::<Vec<_>>(), y.difference(&x).collect::<Vec<_>>())); }
         r.lines.push(format!("DIFFERS{} {p} at {k} of {}/{}: theirs {} / ours {}", if again { " (same statements)" } else { "" }, a.len(), b.len(), part(&a), part(&b)));
     }
     if r.t.same == r.t.procs && theirs.code == ours.code { r.t.same_module = 1; }

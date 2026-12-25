@@ -34,6 +34,7 @@ pub fn run(cx: &Cx, p: &mut Proc) -> Result<()> {
         first = false;
         again |= packed(cx, p);
         again |= pieces(cx, p);
+        again |= shared_store(p);
         again |= steps(p);
         again |= inline(p);
         again |= copies(p);
@@ -189,8 +190,15 @@ fn pieces(cx: &Cx, p: &mut Proc) -> bool {
             // where from the pointer, which value, which word of it, how many
             let part = |s: &(usize, S)| -> Option<(X, u32, X, u32, u32)> {
                 let S::Set(d, v) = &s.1 else { return None };
-                let (E::Mem { p, off, n }, E::Sub { e, off: at, n: m }) = (&**d, &**v) else { return None };
-                (n == m && matches!(&**e, E::Tmp { id, .. } if !several.contains(id))).then(|| (p.clone(), *off, e.clone(), *at, *n))
+                let E::Sub { e, off: at, n: m } = &**v else { return None };
+                // (a variable: where it is, from the first word of all)
+                let (p, off, n) = match &**d {
+                    E::Mem { p, off, n } => (p.clone(), off, n),
+                    E::Loc { lvl, wd, n, v: v @ 1.. } => (x(E::LA { lvl: *lvl, wd: 0, v: *v }), wd, n),
+                    E::Glo { wd, n } => (x(E::GA { wd: 0, long: false }), wd, n),
+                    _ => return None,
+                };
+                (n == m && matches!(&**e, E::Tmp { id, .. } if !several.contains(id))).then(|| (p, *off, e.clone(), *at, *n))
             };
             let Some((q, off, t, at, n)) = part(&b.s[i]) else { i += 1; continue };
             i += 1;
@@ -204,7 +212,13 @@ fn pieces(cx: &Cx, p: &mut Proc) -> bool {
             }
             if left > 0 { continue; }
             let pc = b.s[k - 1].0;
-            b.s.splice(i - 1..k, [(pc, S::Set(x(mem(q, to, t.words())), t))]);
+            let n = t.words();
+            let d = match (&b.s[i - 1].1, &*q) {
+                (S::Set(d, _), E::LA { lvl, v, .. }) if matches!(&**d, E::Loc { .. }) => E::Loc { lvl: *lvl, wd: to, n, v: *v },
+                (S::Set(d, _), E::GA { .. }) if matches!(&**d, E::Glo { .. }) => E::Glo { wd: to, n },
+                _ => mem(q, to, n),
+            };
+            b.s.splice(i - 1..k, [(pc, S::Set(x(d), t))]);
             any = true;
         }
     }
@@ -1146,6 +1160,35 @@ fn inline(p: &mut Proc) -> bool {
         }
     }
     ch
+}
+
+/// `IF c THEN v ← f[] ELSE v ← g[]`, of large values, whose store the
+/// compiler has only once, after both calls (and `tails` in each way again).
+fn shared_store(p: &mut Proc) -> bool {
+    // how often each is mentioned, and in `t ← f[]; v ← t`
+    let mut all: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+    let fits = |a: &S, b: &S| match (a, b) {
+        (S::Set(t, v), S::Set(d, k)) if k == t && matches!(&**v, E::Call(_)) && matches!(&**d, E::Loc { v: 1.., .. } | E::Glo { .. }) => if let E::Tmp { id, n: 3.. } = &**t { Some(*id) } else { None },
+        _ => None,
+    };
+    for b in &p.b {
+        for e in b.s.iter().flat_map(|s| match &s.1 { S::Set(d, v) => vec![d, v], s => s.exprs() }).chain(b.t.exprs()) { e.count(&mut |e| if let E::Tmp { id, .. } = e { all.entry(*id).or_default().0 += 1; }); }
+        for w in b.s.windows(2) { if let Some(id) = fits(&w[0].1, &w[1].1) { all.entry(id).or_default().1 += 2; } }
+    }
+    let mut any = false;
+    for b in p.b.iter_mut() {
+        let mut i = 0;
+        while i + 1 < b.s.len() {
+            if fits(&b.s[i].1, &b.s[i + 1].1).is_some_and(|id| all[&id].0 == all[&id].1) {
+                let (pc, S::Set(d, _)) = b.s.remove(i + 1) else { unreachable!() };
+                let S::Set(_, v) = &b.s[i].1 else { unreachable!() };
+                b.s[i] = (pc, S::Set(d, v.clone()));
+                any = true;
+            }
+            i += 1;
+        }
+    }
+    any
 }
 
 /// Neighbouring words stored one after the other are one store.
