@@ -1215,6 +1215,8 @@ impl<'c, 'a> M<'c, 'a> {
         // what the lock is reached by, for the ENTRY procedures made up
         if let (Some((x, n, t)), false) = (&self.locks, own) {
             if let Some(tail) = x.strip_prefix(n.as_str()).filter(|_| !n.is_empty()) {
+                // (a catch phrase of several lines is one string so far)
+                out = out.iter().flat_map(|l| l.split('\n').map(String::from)).collect();
                 for (name, l) in self.r.locked_by.borrow().iter() {
                     let at = if tail == "^" { l.clone() } else { match l.strip_prefix('@').and_then(|l| l.strip_suffix(tail)) { Some(l) => l.to_string(), None => continue } };
                     for l in out.iter_mut() {
