@@ -586,14 +586,14 @@ modules have code and all their interfaces.
 |---|---|---|
 | Modules | 1736 | 392 |
 | Procedures | 32913 | 6904 |
-| Procedures written | 32391 (98%) | 6717 (97%) |
-| Modules with every procedure written | 1423 (82%) | 290 (74%) |
-| Modules whose decompiled source compiles without errors | 1728 (over 99%) | 391 (over 99%) |
-| Tokens the same as in the original source, on average | 84% | 83% |
+| Procedures written | 32434 (99%) | 6773 (98%) |
+| Modules with every procedure written | 1447 (83%) | 320 (82%) |
+| Modules whose decompiled source compiles without errors | 1735 | 392 (all) |
+| Tokens the same as in the original source, on average | 84% | 84% |
 
 A module that compiles can still have procedures that weren't written. Those
 whose source has errors that no other way of writing them avoids count as not
-written: 102 in mesa-archive and 14 in fx_sources. The
+written: 97 in mesa-archive and 14 in fx_sources. The
 procedures that were compiled again, compared with the original code:
 instructions, catch phrases and the ranges of the ENABLEs all have to match.
 Constants kept in the code are compared by what they hold, and procedures that
@@ -602,21 +602,23 @@ other procedures.
 
 | Compiled again | mesa-archive | fx_sources |
 |---|---|---|
-| Procedures | 32040 | 6668 |
-| to the same instructions | 18517 (58%) | 3708 (56%) |
-| to the same instructions with other operands (frame offsets, links, constants' places) | 8450 (26%) | 1689 (25%) |
-| to other instructions that decompile to the same statements | 2661 (8%) | 602 (9%) |
-| to something else | 2412 (8%) | 669 (10%) |
+| Procedures | 32365 | 6770 |
+| to the same instructions | 21405 (66%) | 4619 (68%) |
+| to the same instructions with other operands (frame offsets, links, constants' places) | 6111 (19%) | 1100 (16%) |
+| to other instructions that decompile to the same statements | 2367 (7%) | 500 (7%) |
+| to something else | 2482 (8%) | 551 (8%) |
 
 The last group isn't checked further: some of it is equivalent code, and some
 of it is the decompiler's mistakes. So read a decompiled procedure as a close
-account of the code, not as proven to be the same. 358 modules of mesa-archive
-and 65 of fx_sources compile back to the same code as a whole.
+account of the code, not as proven to be the same. 407 modules of mesa-archive
+and 97 of fx_sources compile back to the same code as a whole.
 
 What still differs mostly comes from what a BCD doesn't say:
 
 - INLINE procedures that aren't recognised. Their code is written out as
-  statements, and the compiler lays out and merges those differently.
+  statements, and the compiler lays out and merges those differently. That
+  goes above all for a module's own ones: its BCD has their names and types,
+  but not their bodies.
 - The order of variables, links and strings, which the compiler sorts by how
   often the source text names them. One use more or less moves them.
 - The order of evaluation, assignments inside expressions, and which way

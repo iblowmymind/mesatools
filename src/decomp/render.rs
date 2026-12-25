@@ -1525,7 +1525,7 @@ impl<'c, 'a> Ren<'c, 'a> {
                     if matches!(s.tag(f.ty), tc::UNION | tc::SEQUENCE) { return None; }
                     out.push(match part(f.bit / 16, f.bits / 16) { Some(x) if matches!(&*x, E::K(_) | E::KK(_)) && [T_LOCK, T_CONDITION].iter().any(|&t| s.under(f.ty) == s.under(t)) => String::new(), Some(x) => self.given(&x, f.ty), None => String::new() });
                 }
-                if fs.iter().any(|f| f.name == "LOCK") && fs.iter().all(|f| !f.name.is_empty()) { return Some(format!("[{}]", fs.iter().zip(&out).filter(|x| !x.1.is_empty()).map(|(f, o)| format!("{}: {o}", f.name)).collect::<Vec<_>>().join(", "))); }
+                if fs.iter().any(|f| f.name == "LOCK") && fs.iter().all(|f| !f.name.is_empty()) { return Some(format!("[{}]", fs.iter().zip(&out).filter(|x| !x.1.is_empty() || self.must_say(x.0)).map(|(f, o)| format!("{}: {o}", f.name)).collect::<Vec<_>>().join(", "))); }
                 Some(format!("[{}]", out.join(", ").replace(", ,", ",,")))
             }
             tc::ARRAY => {
@@ -1918,6 +1918,8 @@ impl<'c, 'a> Ren<'c, 'a> {
         let d = if d.is_empty() { self.s.type_default_known(f.ty) } else { d };
         !d.is_empty() && !d.starts_with(" ← NULL") && !d.starts_with(" ← TRASH")
     }
+    /// A field that a constructor must have, if only without a value.
+    fn must_say(&self, f: &Field) -> bool { !self.has_default(f) && ![T_LOCK, T_CONDITION].iter().any(|&t| self.s.under(f.ty) == self.s.under(t)) }
     /// A field without a value that can't be given as NULL.
     fn must(&self, f: &Field) -> bool { !self.s.field_voidable(f) && self.s.default_known(f.sei).is_empty() && self.s.type_default_known(f.ty).is_empty() && !f.name.is_empty() }
     fn call(&self, c: &Call, want: Ty) -> V {

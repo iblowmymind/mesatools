@@ -57,6 +57,8 @@ struct Ctx<'a> {
     follow: Vec<Vec<usize>>,
     label: Vec<bool>,
     header: Vec<bool>,
+    /// Code that is after its loop, wherever it stands.
+    after: Vec<bool>,
     pos: Vec<usize>,
     /// What the tests of `IF c THEN <jump away>` compare first.
     early: std::cell::RefCell<Vec<X>>,
@@ -118,6 +120,7 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
     let exc: BTreeSet<usize> = b.iter().flat_map(|k| k.x.iter().copied()).collect();
     let mut label = vec![false; n];
     let mut follow = vec![vec![]; n];
+    let mut after = vec![false; n];
     for &k in &order[1..] {
         let forward = pr[k].iter().filter(|&&q| pos[q] < pos[k]).count();
         let mut at = idom[k];
@@ -125,18 +128,19 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
         label[k] = forward > 1 || exc.contains(&k);
         // code after a loop belongs outside it
         let mut out = None;
-        // (what stands in the code among that of the loop is of the loop)
-        for (&h, set) in &loops { if (set.contains(&at) || stands_in(b, h, at)) && !set.contains(&k) && !stands_in(b, h, k) && out.map_or(true, |o: usize| loops[&o].len() < set.len()) { out = Some(h); } }
+        // (what stands in the code among that of the loop is of the loop,
+        // unless something after the loop goes there too)
+        for (&h, set) in &loops { if (set.contains(&at) || stands_in(b, h, at)) && !set.contains(&k) && (!stands_in(b, h, k) || pr[k].iter().any(|&q| !set.contains(&q) && !stands_in(b, h, q))) && out.map_or(true, |o: usize| loops[&o].len() < set.len()) { out = Some(h); } }
         if let Some(h) = out {
             // a lone RETURN can stay where it is
             let short = b[k].t.succs().is_empty() && forward == 1 && !(b[at].jumps && !b[at].s.is_empty() && !b[k].s.is_empty() && stands_in(b, h, at)) && b[k].s.len() <= 1 && !label[k]
                 && !extra.enables.iter().any(|&(_, lo, hi)| (lo..hi).contains(&b[at].end) && b[k].s.first().map_or(b[k].pc, |s| s.0) >= hi);
-            if !(short && later_exit(b, &loops[&h], k)) { label[k] = true; at = h; }
+            if !(short && later_exit(b, &loops[&h], k)) { label[k] = true; at = h; after[k] = true; }
         }
         if label[k] { follow[at].push(k); }
     }
     for f in follow.iter_mut() { f.sort_by_key(|&k| pos[k]); }
-    let c = Ctx { extra, b, follow, label, header, pos, early: Default::default(), tests: Default::default() };
+    let c = Ctx { extra, b, follow, label, header, after, pos, early: Default::default(), tests: Default::default() };
     let mut v = c.node(0);
     let rets = Ends { rets: b.iter().filter(|b| matches!(b.t, T::Ret(_))).map(|b| (b.pc, b.end)).collect(), tests: &c.tests };
     // where catch phrases still to be put in go, and from what pcs on
@@ -183,7 +187,16 @@ pub fn build(b: &[Block], extra: &Extra) -> Vec<A> {
         // `DO BEGIN ENABLE ...; END ENDLOOP`: the jump back is not in it
         let back = |h: usize| c.header.get(h) == Some(&true) && b[h].back >= hi;
         let head = |a: &A| matches!(a, A::If(..)) && reach(a, &rets).0 == usize::MAX && loops.keys().filter(|&&h| back(h)).map(|&h| b[h].pc).min().is_some_and(|pc| lo <= pc && pc < hi);
-        let any = enclose(&mut v, &inside, &head, false, &|a| { let mut a = a; while let A::Block(_, b, _) | A::Scope(_, b) = a { if let [k] = &b[..] { a = k; } else { break; } } matches!(a, A::Loop(h, ..) if back(*h)) }, &mut |b| { if b.iter().any(|a| part(a) && !within(a) && calls(a, lo, hi)) { wide = true; } A::Enable(k, vec![A::Catch(k, body.clone())].into_iter().chain(b).collect()) });
+        let any = enclose(&mut v, &inside, &head, false, &|a| { let mut a = a; while let A::Block(_, b, _) | A::Scope(_, b) = a { if let [k] = &b[..] { a = k; } else { break; } } matches!(a, A::Loop(h, ..) if back(*h)) }, &mut |b| { if b.iter().any(|a| part(a) && !within(a) && calls(a, lo, hi)) { wide = true; }
+            // (nor can the block that the phrase leaves be in it)
+            let mut b = b;
+            let mut around = vec![];
+            while matches!(b.last(), Some(A::Block(l, ..)) if to.contains(l)) {
+                if let Some(A::Block(l, more, x)) = b.pop() { b.extend(more); around.push((l, x)); }
+            }
+            let e = A::Enable(k, vec![A::Catch(k, body.clone())].into_iter().chain(b).collect());
+            around.into_iter().rev().fold(e, |e, (l, x)| A::Block(l, vec![e], x))
+        });
         // (a phrase with calls that nothing here has)
         if !any {
             let mut left = false;
@@ -861,7 +874,7 @@ fn stands_in(b: &[Block], h: usize, k: usize) -> bool { b[h].pc < b[k].pc && b[k
 impl Ctx<'_> {
     fn node(&self, k: usize) -> Vec<A> {
         // the exits of a loop go around it
-        let (inner, outer): (Vec<usize>, Vec<usize>) = if self.header[k] { let l = self.in_loop(k); self.follow[k].iter().partition(|&&t| l.contains(&t) || stands_in(self.b, k, t)) } else { (self.follow[k].clone(), vec![]) };
+        let (inner, outer): (Vec<usize>, Vec<usize>) = if self.header[k] { let l = self.in_loop(k); self.follow[k].iter().partition(|&&t| l.contains(&t) || stands_in(self.b, k, t) && !self.after[t]) } else { (self.follow[k].clone(), vec![]) };
         let mut v = self.code(k);
         for f in inner { v = vec![A::Block(f, v, self.node(f))]; }
         if self.header[k] {

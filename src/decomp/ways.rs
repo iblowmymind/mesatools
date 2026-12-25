@@ -1798,7 +1798,11 @@ pub fn module(u: &Unit, original: &[u8], compile: &dyn Fn(Vec<u8>) -> Result<Vec
     }
     // how often each link and global is named says where it is: the arms of
     // an IF share the same code whether they say it once or twice
-    let look = |o: &Output| compile(source_bytes(&o.text)).ok().and_then(|b| side(&b)).map(|s| (misplaced(&theirs, &s), far(&theirs, &s)));
+    let look = |o: &Output| compile(source_bytes(&o.text)).ok().and_then(|b| side(&b)).map(|s| {
+        let mut d = far(&theirs, &s);
+        for (p, _) in &o.failed { if let Some(e) = theirs.names.get(p) { if d.contains_key(e) { d.insert(*e, usize::MAX); } } }
+        (misplaced(&theirs, &s), d)
+    });
     let few = now.values().filter(|d| **d > 0).count() <= LEFT;
     let tries = std::cell::Cell::new(if few { usize::MAX } else { TRIES });
     { if let Some((mut off, _)) = look(&best) {
