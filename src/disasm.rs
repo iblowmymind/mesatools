@@ -69,7 +69,7 @@ pub fn decode(code: &[u8], pc: usize) -> Inst {
 /// The full length of the instruction at `pc`, even where `code` ends
 /// before it does (`decode` clips it there).
 pub fn full_len(code: &[u8], pc: usize) -> usize {
-    match code[pc] {
+    match code.get(pc).copied().unwrap_or(0) {
         0o370 => 2,
         0o371 => 3,
         op => (MOP[op as usize].1 as usize).max(1),

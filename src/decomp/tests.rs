@@ -910,3 +910,101 @@ fn loops_through_each_other() {
     let text = format!("{v:?}");
     for b in b.iter().filter(|b| b.pc != 64) { assert!(text.contains(&format!("K({})", b.pc)), "no {}: {text}", b.pc); }
 }
+
+#[test]
+fn procedures_that_are_first_values() {
+    let text = "Test: PROGRAM = BEGIN
+  Op: TYPE = PROCEDURE [n: CARDINAL] RETURNS [CARDINAL];
+  op: Op ← {RETURN[n + 1]};
+  total: CARDINAL ← 0;
+  Use: PROCEDURE [k: CARDINAL] = {
+    mine: Op ← {RETURN[n * 3]};
+    total ← mine[k] + op[k]};
+  Use[2];
+  END.
+";
+    let o = decompile(&compile(text));
+    assert!(o.failed.is_empty(), "{}", o.text);
+    for t in ["op: Op ← Proc", "mine: Op ← Proc", "RETURN[n * 3]", "RETURN[n + 1]"] { assert!(o.text.contains(t), "{t}\n{}", o.text); }
+}
+
+#[test]
+fn what_only_other_compilers_make() {
+    // the C compiler's pointers to bytes, the depth it notes after a call, and
+    // reals of four words
+    let text = "Test: PROGRAM = BEGIN
+  Bytes: PROCEDURE [LONG POINTER] RETURNS [LONG POINTER] = MACHINE CODE {175B};
+  Get: PROCEDURE [LONG POINTER] RETURNS [CARDINAL] = MACHINE CODE {176B, 3};
+  Put: PROCEDURE [CARDINAL, LONG POINTER] = MACHINE CODE {177B, 5};
+  Wide: PROCEDURE [REAL] RETURNS [ARRAY [0..4) OF CARDINAL] = MACHINE CODE {370B, 136B};
+  g: CARDINAL;
+  d: ARRAY [0..4) OF CARDINAL;
+  Copy: PROCEDURE [from, to: LONG POINTER] = {Put[Get[Bytes[from]], Bytes[to]]};
+  Read: PROCEDURE [from: LONG POINTER] = {g ← Get[from]};
+  Widen: PROCEDURE [r: REAL] = {d ← Wide[r]};
+  END.
+";
+    let t = from_listing(&listing(text));
+    for part in ["zWBPx5[zRBPx3[zMBP[arg0]], t1]", "g0 ← zRBPx3[arg0]", "zESC136B[arg0]"] { assert!(t.contains(part), "{part}\n{t}"); }
+}
+
+#[test]
+fn the_dicentras_instructions() {
+    // INPUT and OUTPUT take a long address there, which leaves the stack
+    // wrong when they are read as the 8010's
+    let text = "Test: PROGRAM = BEGIN
+  In: PROCEDURE [LONG POINTER] RETURNS [CARDINAL] = MACHINE CODE {370B, 200B};
+  Out: PROCEDURE [CARDINAL, LONG POINTER] = MACHINE CODE {370B, 201B};
+  Key: PROCEDURE [LONG CARDINAL] = MACHINE CODE {370B, 305B};
+  g: CARDINAL;
+  Read: PROCEDURE [chip: LONG POINTER] = {g ← In[chip]};
+  Write: PROCEDURE [n: CARDINAL, chip: LONG POINTER, k: LONG CARDINAL] = {Out[n, chip]; Key[k]};
+  END.
+";
+    let o = decompile(&compile(text));
+    assert!(o.failed.is_empty(), "{}", o.text);
+    for t in ["g ← zINPUT[LOOPHOLE[chip", "zOUTPUT[n, LOOPHOLE[chip", "zESC305B[LOOPHOLE[k"] { assert!(o.text.contains(t), "{t}\n{}", o.text); }
+}
+
+#[test]
+fn strings_with_room_and_what_catch_phrases_hold() {
+    let text = "Test: PROGRAM = BEGIN
+  Trouble: ERROR [s: LONG STRING] = CODE;
+  Bad: SIGNAL = CODE;
+  held: LONG STRING;
+  Use: PROCEDURE [p: PROCEDURE [c: CHARACTER]] = {p['a]};
+  Next: PROCEDURE = {
+    date: STRING ← [40];
+    held ← date};
+  Look: PROCEDURE = {
+    Next[ ! Bad => {
+      temp: STRING ← [20];
+      Put: PROCEDURE [c: CHARACTER] = {temp[temp.length] ← c; temp.length ← temp.length + 1};
+      Use[Put];
+      ERROR Trouble[temp]}]};
+  END.
+";
+    let o = decompile(&compile(text));
+    assert!(o.failed.is_empty(), "{}", o.text);
+    for t in ["date: STRING", "[40]", "temp: STRING", "[20]", "Use[Put]"] { assert!(o.text.contains(t), "{t}\n{}", o.text); }
+    // the variable comes before the procedure that uses it
+    assert!(o.text.find("temp: STRING") < o.text.find("Put: PROCEDURE"), "{}", o.text);
+    assert!(!compile(&o.text).is_empty());
+}
+
+#[test]
+fn procedures_that_a_shared_call_takes() {
+    let text = "Test: PROGRAM = BEGIN
+  Note: PROCEDURE [at: LONG POINTER, p: PROCEDURE];
+  A: PROCEDURE = {NULL};
+  B: PROCEDURE = {NULL};
+  Both: PROCEDURE [k: CARDINAL, at: LONG POINTER] = {
+    SELECT k FROM
+      0 => Note[at + 1, A];
+      1 => Note[at + 2, B];
+      ENDCASE};
+  END.
+".replace("  Note: PROCEDURE [at: LONG POINTER, p: PROCEDURE];", "  Note: PROCEDURE [at: LONG POINTER, p: PROCEDURE] = {p[]};");
+    let o = decompile(&compile(&text));
+    assert!(o.failed.is_empty() && !o.text.contains("Pack"), "{}", o.text);
+}

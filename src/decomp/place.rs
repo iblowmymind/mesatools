@@ -47,6 +47,8 @@ pub struct Cx<'a> {
     pub sym: Option<&'a Sym<'a>>,
     pub tmps: RefCell<HashMap<u32, Tmp>>,
     pub next_tmp: Cell<u32>,
+    /// Those that are constants for room in the frame (`s: STRING = [20]`): the room.
+    pub rooms: RefCell<HashMap<u32, u32>>,
     /// The first frame word of those that are variables of the frame.
     pub tmp_at: RefCell<HashMap<u32, u32>>,
     /// Where the ENABLEs begin and end.
@@ -73,6 +75,11 @@ pub struct Cx<'a> {
     /// An ENABLE of the text covers statements that it doesn't in the code
     /// (modules without symbols).
     pub wide: Cell<bool>,
+    /// Whether such an ENABLE will do for a procedure with symbols too, which
+    /// can't be written without.
+    pub lax: Cell<bool>,
+    /// Whether the module's code has the instructions of the Dicentra.
+    pub dicentra: Cell<bool>,
     /// How many levels out the procedure is from the catch phrase at hand.
     pub depth: Cell<u32>,
     /// Words of the frames around it that a body uses (levels out, word), with
@@ -145,7 +152,7 @@ impl<'a> Cx<'a> {
                 for o in [false, true] { if let Some(a) = s.args(t, o) { for f in a { let r = s.vars(s.st.id_ctx(f.sei)); for v in r { if !globals.iter().any(|g: &Field| g.sei == v.sei) { globals.push(v); } } } } }
             }
         }
-        Cx { u, sym, tmps: Default::default(), next_tmp: Cell::new(1), tmp_at: Default::default(), edges: Default::default(), procs, shapes: Default::default(), takes: Default::default(), given: Default::default(), plain: Cell::new(false), used: Default::default(), gives: Default::default(), outer: Default::default(), namers: Default::default(), linked: Default::default(), wide: Cell::new(false), depth: Default::default(), nested: Default::default(), signals, globals, variants: Default::default(), byte: Default::default(), ops: Default::default(), frame: Default::default(), chained: Default::default(), rows: Default::default(), apart: Cell::new(false), way: Default::default(), asked: Default::default(), entry: Cell::new(0), msg: Cell::new(0), inlines: vec![], casts: vec![] }
+        Cx { u, sym, tmps: Default::default(), next_tmp: Cell::new(1), rooms: Default::default(), tmp_at: Default::default(), edges: Default::default(), procs, shapes: Default::default(), takes: Default::default(), given: Default::default(), plain: Cell::new(false), used: Default::default(), gives: Default::default(), outer: Default::default(), namers: Default::default(), linked: Default::default(), wide: Cell::new(false), lax: Cell::new(false), dicentra: Cell::new(false), depth: Default::default(), nested: Default::default(), signals, globals, variants: Default::default(), byte: Default::default(), ops: Default::default(), frame: Default::default(), chained: Default::default(), rows: Default::default(), apart: Cell::new(false), way: Default::default(), asked: Default::default(), entry: Cell::new(0), msg: Cell::new(0), inlines: vec![], casts: vec![] }
     }
     /// The procedure that nested procedure `e` is in, without symbols: the
     /// one that makes its descriptor.

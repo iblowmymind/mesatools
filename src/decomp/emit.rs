@@ -162,6 +162,7 @@ fn with_module<T>(u: &Unit, f: impl FnOnce(&mut M) -> T) -> T {
     s.search = u.search.clone();
     s.others = u.kept.borrow().others.clone();
     let mut cx = Cx::new(u, u.syms.as_ref().map(|_| &s));
+    cx.dicentra.set(Lifter::for_dicentra(&Cx::new(u, u.syms.as_ref().map(|_| &s))));
     if u.syms.is_some() {
         let known = u.kept.borrow().inlines.clone();
         (cx.inlines, cx.casts) = known.unwrap_or_else(|| super::inl::find(u, &s));
@@ -191,6 +192,9 @@ fn outer_words(p: &Proc) -> (BTreeSet<(u32, u32)>, BTreeSet<u32>) {
     (out, procs)
 }
 
+const MIXED: &str = "statements outside an ENABLE are mixed with those in it";
+const TOO_WIDE: &str = "-- (an ENABLE here covers statements that it doesn't in the code)";
+
 /// The words of a frame that code without symbols uses by address or in
 /// pieces: first word, count, and whether every use is of the whole.
 fn words_used(ps: &[&Proc], frame: bool) -> Vec<(u32, u32, bool)> {
@@ -198,8 +202,8 @@ fn words_used(ps: &[&Proc], frame: bool) -> Vec<(u32, u32, bool)> {
     for p in ps {
         let deep = p.deep;
         let mut f = |e: &E| match e {
-            E::Loc { lvl, wd, n, .. } if frame && *lvl == deep => { v.insert((*wd, *n)); }
-            E::LA { lvl, wd, .. } if frame && *lvl == deep => { v.insert((*wd, 1)); }
+            E::Loc { lvl, wd, n, v: 0 } if frame && *lvl == deep => { v.insert((*wd, *n)); }
+            E::LA { lvl, wd, v: 0 } if frame && *lvl == deep => { v.insert((*wd, 1)); }
             E::Glo { wd, n } if !frame => { v.insert((*wd, *n)); }
             E::GA { wd, .. } if !frame => { v.insert((*wd, 1)); }
             _ => {}
@@ -462,7 +466,8 @@ impl<'c, 'a> M<'c, 'a> {
         }
         tree::pair_locks(&mut t);
         if extra.spill.get() && self.cx.sym.is_none() { self.cx.wide.set(true); }
-        else if extra.spill.get() { bail!("statements outside an ENABLE are mixed with those in it") }
+        else if extra.spill.get() && self.cx.lax.get() { self.cx.wide.set(true); }
+        else if extra.spill.get() { bail!("{MIXED}") }
         if let (true, Kind::Proc(_), Some(_)) = (self.cx.sym.is_none(), kind, tree::unplaced(&t, &mut vec![])) { bail!("a catch phrase goes to a place inside what it is for") }
         // blocks with declarations; what procedures inside use is declared with them
         let mut hoist: HashSet<SEIndex> = self.hoisted(b).iter().map(|f| f.sei).collect();
@@ -605,17 +610,52 @@ impl<'c, 'a> M<'c, 'a> {
             });
         }
         // `s: STRING = [20]`: a body with its length and maximum stored
-        let mut rooms: Vec<(u32, u32)> = vec![];
-        for b in p.b.iter() { for (_, s) in &b.s { if let S::Set(_, v) = s { let v = if let E::Lp(q) = &**v { q } else { v }; if let E::LA { lvl: 0, wd, v: 0 } = &**v { rooms.push((*wd, 0)); } } } }
+        let mut rooms: Vec<(u32, Option<u32>)> = vec![];
+        for b in p.b.iter() { for (_, s) in &b.s { if let S::Set(d, v) = s {
+            // (the compiler's own copy of the address is no variable)
+            if self.cx.sym.is_some() && matches!(&**d, E::Tmp { .. } | E::Loc { v: 0, .. }) { continue; }
+            let v = if let E::Lp(q) = &**v { q } else { v };
+            if let E::LA { lvl: 0, wd, v: 0 } = &**v { rooms.push((*wd, None)); }
+        } } }
         for b in p.b.iter_mut() {
             b.s.retain(|(_, s)| match s {
-                S::Set(d, v) => match (&**d, &**v) { (E::Loc { lvl: 0, wd, n: 2, v: 0 }, E::KK(k)) if k & 0xFFFF == 0 && *k != 0 => match rooms.iter_mut().find(|r| r.0 == *wd) { Some(r) => { r.1 = k >> 16; false } None => true }, _ => true },
+                S::Set(d, v) => match (&**d, &**v) { (E::Loc { lvl: 0, wd, n: 2, v: 0 }, E::KK(k)) if k & 0xFFFF == 0 && (*k != 0 || self.cx.sym.is_some()) => match rooms.iter_mut().find(|r| r.0 == *wd) { Some(r) => { r.1 = Some(k >> 16); false } None => true }, _ => true },
                 _ => true,
             });
             for (_, s) in b.s.iter_mut() {
                 if let S::Set(d, v) = s {
                     let (l, q) = if let E::Lp(q) = &**v { (true, q) } else { (false, &*v) };
-                    if let E::LA { lvl: 0, wd, v: 0 } = &**q { if let Some(r) = rooms.iter().find(|r| r.0 == *wd && r.1 > 0) { let e = x(E::Room(r.1)); *s = S::Set(d.clone(), if l { x(E::Lp(e)) } else { e }); } }
+                    if let E::LA { lvl: 0, wd, v: 0 } = &**q { if let Some(r) = rooms.iter().find(|r| r.0 == *wd).and_then(|r| r.1) { let e = x(E::Room(r)); *s = S::Set(d.clone(), if l { x(E::Lp(e)) } else { e }); } }
+                }
+            }
+        }
+        // `s: STRING = [20]`, a constant: its name stands for the address of the body
+        if self.cx.sym.is_some() {
+            let mut rooms: Vec<(u32, u32)> = vec![];
+            for b in &p.b { for (_, s) in &b.s { if let S::Set(d, v) = s { if let E::Loc { lvl: 0, wd, n: 2, v: 0 } = &**d {
+                let max = match &**v { E::KK(k) if k & 0xFFFF == 0 => k >> 16, E::Cat(w) => match &w[..] { [a, b] => match (&**a, &**b) { (E::K(0), E::K(m)) => *m as u32, _ => continue }, _ => continue }, _ => continue };
+                rooms.push((*wd, max));
+            } } } }
+            let counted = |rooms: &[(u32, u32)], wd: u32| rooms.iter().filter(|r| r.0 == wd).count() == 1;
+            let mut given = BTreeSet::new();
+            { let mut see = |e: &X| e.count(&mut |e| if let E::LA { lvl: 0, wd, v: 0 } = e { given.insert(*wd); });
+            for b in &p.b { for (_, s) in &b.s { for e in s.exprs() { see(e); } } for e in b.t.exprs() { see(e); } } }
+            let all = rooms.clone();
+            rooms.retain(|r| counted(&all, r.0) && given.contains(&r.0));
+            if !rooms.is_empty() {
+                let named: Vec<(u32, u32, X)> = rooms.iter().map(|&(wd, max)| { let t = self.cx.new_tmp(1, T_STRING); if let E::Tmp { id, .. } = &*t { self.cx.rooms.borrow_mut().insert(*id, max); } (wd, max, t) }).collect();
+                fn go(e: &X, m: &[(u32, u32, X)]) -> X {
+                    match &**e {
+                        E::LA { lvl: 0, wd, v: 0 } => if let Some(r) = m.iter().find(|r| r.0 == *wd) { return r.2.clone(); },
+                        E::Loc { lvl: 0, wd, n, v: 0 } => if let Some(r) = m.iter().find(|r| r.0 <= *wd && *wd < r.0 + 2 + r.1.div_ceil(2)) { return x(E::Mem { p: r.2.clone(), off: wd - r.0, n: *n }); },
+                        _ => {}
+                    }
+                    x(e.map(&mut |k| go(k, m)))
+                }
+                for b in p.b.iter_mut() {
+                    b.s.retain(|(_, s)| !matches!(s, S::Set(d, v) if matches!(&**d, E::Loc { lvl: 0, wd, n: 2, v: 0 } if named.iter().any(|r| r.0 == *wd)) && (matches!(&**v, E::KK(_)) || matches!(&**v, E::Cat(w) if w.iter().all(|w| matches!(**w, E::K(_)))))));
+                    for (_, s) in b.s.iter_mut() { if let S::Set(d, v) = s { if matches!(&**d, E::Loc { .. }) { *s = S::Set(go(d, &named), v.clone()); } } *s = s.map(&mut |e| go(e, &named)); }
+                    b.t = b.t.map(&mut |e| go(e, &named));
                 }
             }
         }
@@ -929,6 +969,9 @@ impl<'c, 'a> M<'c, 'a> {
         names(self, &t, &p, e);
         apart(&mut t);
         self.r.catches.replace(collect(&t));
+        // words of the frame that the symbols have no name for
+        let frame = { let mut ps: Vec<Proc> = self.caught.borrow().values().cloned().collect(); ps.push(p.clone()); words_used(&ps.iter().collect::<Vec<_>>(), true) };
+        self.r.frame.replace(frame.clone());
         self.unnamed_defaults(&mut t);
         // a result's default is stored first
         let rs = self.r.results.borrow().clone();
@@ -977,6 +1020,9 @@ impl<'c, 'a> M<'c, 'a> {
         // an ENABLE UNWIND => NULL that has nothing to do leaves no code
         let idle = enable.is_none() && b != lift::NO_BODY && s.st.bb_entry(b) && self.cx.asks(super::ways::Kind::Freed, &x(E::KK(end)));
         let body = if enable.is_none() && !idle { self.r.body(&rest, ind) } else { self.r.block(&rest, ind, true) };
+        // (the words without a name that are left in the text)
+        let decls: Vec<String> = words_decl("w", &frame).into_iter().filter(|d| { let n = d.split(':').next().unwrap(); body.iter().chain(&out).any(|l| has_word(l, n)) }).collect();
+        for d in decls.into_iter().rev() { out.insert(types, format!("{pad}{d};")); }
         if b != lift::NO_BODY {
             // the constant tables declared here
             let ctxs: Vec<u32> = [b].into_iter().chain(lift::blocks_of(s, b)).map(|c| s.st.bb_local_ctx(c)).collect();
@@ -1086,12 +1132,22 @@ impl<'c, 'a> M<'c, 'a> {
         if b != lift::NO_BODY {
             for c in lift::catches_of(s, b) {
                 let v = self.inner(c).into_iter().map(|(i, k)| { let t = self.proc_decl(i, k, ind + 2); (self.r.names.borrow().get(&i).cloned().unwrap_or_else(|| s.id(i)), t) }).collect::<Vec<_>>();
-                if !v.is_empty() { self.r.inside.borrow_mut().insert(s.st.bb_catch_index(c), v); }
+                if !v.is_empty() { self.r.inside.borrow_mut().insert(s.st.bb_catch_index(c), v); let mut h: Vec<Field> = s.vars(s.st.bb_local_ctx(c)).into_iter().filter(|f| !f.name.is_empty()).collect(); h.extend(self.hoisted(c)); self.r.shared.borrow_mut().insert(s.st.bb_catch_index(c), h); }
             }
         }
         self.procs += 1;
         let mut r = self.proc_text(e, ind + 1, nested.clone());
         if matches!(&r, Err(e) if new_values(e)) { self.cx.apart.set(true); r = self.proc_text(e, ind + 1, nested.clone()); self.cx.apart.set(false); }
+        // (better an ENABLE that covers too much than nothing)
+        let mixed = matches!(&r, Err(e) if e.to_string() == MIXED);
+        if mixed {
+            self.cx.lax.set(true);
+            self.cx.wide.set(false);
+            r = self.proc_text(e, ind + 1, nested.clone());
+            if matches!(&r, Err(e) if new_values(e)) { self.cx.apart.set(true); r = self.proc_text(e, ind + 1, nested.clone()); self.cx.apart.set(false); }
+            self.cx.lax.set(false);
+            if let (Ok((body, _)), true) = (&mut r, self.cx.wide.get()) { body.insert(0, format!("{pad}  {TOO_WIDE}")); }
+        }
         // one that doesn't compile is there to read only
         let left = self.u.left.borrow().get(&e).cloned();
         let mut read = vec![];
@@ -1297,6 +1353,8 @@ impl<'c, 'a> M<'c, 'a> {
             let mut seen: BTreeSet<String> = ids.iter().map(|&i| s.id(i)).collect();
             for c in lift::all_blocks(s, root) { for l in self.local_types(st.bb_local_ctx(c), "  ") { if l.split(':').next().is_some_and(|n| seen.insert(n.trim().to_string())) { out.push(l); } } }
         }
+        // words of the global frame that no symbol names
+        for d in words_decl("g", &self.r.globs.borrow()) { if items.iter().flat_map(|i| &i.1).chain(&main).any(|l| has_word(l, d.split(':').next().unwrap())) { out.push(format!("  {d};")); } }
         let mut was_proc = false;
         for (_, l) in items { let p = l.len() > 1; if p && !was_proc && !out.last().is_some_and(|l| l.is_empty()) { out.push(String::new()); } was_proc = p; out.extend(l); }
         if !main.is_empty() { if !out.last().is_some_and(|l| l.is_empty()) { out.push(String::new()); } out.extend(main); }
@@ -1408,7 +1466,7 @@ impl<'c, 'a> M<'c, 'a> {
                 by = p;
                 if levels.contains(&l) { v.push(format!("    -- ({}0 and so on are the variables v0 and so on of {})", "outer".repeat(l as usize), if p == 0 { u.name.clone() } else { u.proc_name(p) })); }
             }
-            if self.cx.wide.get() { v.push("    -- (an ENABLE here covers statements that it doesn't in the code)".into()); }
+            if self.cx.wide.get() { v.push(format!("    {TOO_WIDE}")); }
             v.extend(body);
             v.push("    };".into());
             v.push(String::new());

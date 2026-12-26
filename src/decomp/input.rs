@@ -26,6 +26,8 @@ pub struct LinkRef {
 }
 
 impl Unit {
+    /// Whether the XDE C compiler made this.
+    pub fn is_c(&self) -> bool { self.source_file.ends_with(".c") }
     /// Whether the listing leaves out some of the `n` words of code from word `wd` on.
     pub fn hole(&self, wd: u32, n: u32) -> bool { let (a, b) = (wd as usize * 2, (wd + n) as usize * 2); self.holes.iter().any(|h| h.0 < b && a < h.1) }
     /// A procedure's name from a listing, or one made from its entry number.
@@ -126,6 +128,34 @@ pub fn parse_link(s: &str) -> LinkRef {
     LinkRef { module: body.to_string(), item: None, entry: false, kind }
 }
 
+/// A symbol table in which every procedure has a name: one that is the first
+/// value of a variable (`Filter: Token.FilterProcType ← {...}`) has none, and
+/// gets one made from its entry number.
+fn named(mut st: SymTab) -> SymTab {
+    use crate::mesac::symtab::*;
+    for b in crate::sword::syms::bodies(&st) {
+        if b == ROOT_BTI || st.bb_kind(b) != body::CALLABLE || st.bb_inline(b) || st.bb_nesting(b) == body::CATCH || st.bb_id(b) != 0 || st.bb_entry_index(b) == 0 { continue; }
+        st.ssw = st.a.top(crate::mesac::alloc::SS);
+        let hti = st.enter_string(format!("Proc{}", st.bb_entry_index(b)).as_bytes());
+        let id = st.make_ctx_se(hti, CTX_NULL);
+        let t = st.bb_io_type(b);
+        st.set_id_type(id, t);
+        st.set_id_constant(id, true);
+        st.set_id_immutable(id, true);
+        st.set_se_mark3(id, true);
+        st.set_se_mark4(id, true);
+        st.set_bb_id(b, id);
+        // (one of the module's own is declared with what the module declares)
+        let main = st.bb_local_ctx(ROOT_BTI);
+        if st.bb_nesting(b) == body::OUTER && main != CTX_NULL {
+            let first = st.ctx_se_list(main);
+            st.set_se_link(id, first);
+            st.set_ctx_se_list(main, id);
+        }
+    }
+    st
+}
+
 /// The words of module `m`'s symbol segment: its own, one of the same
 /// version in the file, or one from the --symbols files.
 fn symbols_for(b: &Bcd, m: &Module, syms: &[SymSource]) -> Option<(SymTab, String)> {
@@ -209,7 +239,7 @@ fn undeclared(entries: &mut Vec<usize>, names: &mut BTreeMap<usize, String>, mor
 
 fn module_unit(b: &Bcd, m: &Module, file: &str, syms: &[SymSource]) -> Result<Unit> {
     let name = b.name(m.name);
-    let (syms, sym_source) = match symbols_for(b, m, syms) { Some((s, n)) => (Some(s), n), None => (None, "no symbols".into()) };
+    let (syms, sym_source) = match symbols_for(b, m, syms) { Some((s, n)) => (Some(named(s)), n), None => (None, "no symbols".into()) };
     if b.definitions() { bail!("{name} is a DEFINITIONS module: it has no code to decompile") }
     let mc = module_code(b, m)?;
     let nbytes = (mc.seg.len() - mc.base.min(mc.seg.len())) * 2;
@@ -283,7 +313,7 @@ pub fn from_listing(text: &str, file: &str, syms: &[SymSource], want: Option<&st
         let n = entries.keys().next_back().map_or(0, |k| k + 1);
         let mut imports: Vec<String> = Vec::new();
         for l in &links { if l.item.is_some() && !imports.contains(&l.module) { imports.push(l.module.clone()); } }
-        let (st, sym_source) = match symbols_by_name(&m.name, syms) { Some((s, n)) => (Some(s), n), None => (None, "no symbols".into()) };
+        let (st, sym_source) = match symbols_by_name(&m.name, syms) { Some((s, n)) => (Some(named(s)), n), None => (None, "no symbols".into()) };
         let mut entries: Vec<usize> = (0..n).map(|k| entries.get(&k).copied().unwrap_or(0)).collect();
         if st.is_none() { undeclared(&mut entries, &mut names, more); }
         v.push((m.name.clone(), Ok(Unit {

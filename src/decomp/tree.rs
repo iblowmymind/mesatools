@@ -1923,7 +1923,7 @@ pub fn chains(cx: &Cx, v: &mut Vec<A>) {
         let mut k = 1;
         while k < v.len() {
             if let (A::S(_, S::Set(b, x1)), A::S(pc, S::Set(a, x2))) = (&v[k - 1], &v[k]) {
-                if cx.chained.borrow().contains(pc) && has(x1, b, x2) && !matches!(&**a, E::Tmp { .. }) && !matches!(&**b, E::Tmp { .. }) && fits(a, b) {
+                if cx.chained.borrow().contains(pc) && super::render::room(x1).is_none() && has(x1, b, x2) && !matches!(&**a, E::Tmp { .. }) && !matches!(&**b, E::Tmp { .. }) && fits(a, b) {
                     let one = x(E::Set(b.clone(), x1.clone()));
                     v[k] = A::S(*pc, S::Set(a.clone(), one));
                     v.remove(k - 1);

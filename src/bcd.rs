@@ -259,7 +259,7 @@ impl Bcd {
     }
     pub fn segment(&self, sgi: u16) -> Option<Segment> {
         let (_, l) = self.table(T::Sg);
-        if sgi == NULL_INDEX || sgi + 3 > l { return None; }
+        if sgi == NULL_INDEX || sgi as usize + 3 > l as usize { return None; }
         let w2 = self.tw(T::Sg, sgi + 2);
         let class = [SegClass::Code, SegClass::Symbols, SegClass::AcMap, SegClass::Other][(w2 & 3) as usize];
         Some(Segment { off: sgi, file: self.tw(T::Sg, sgi), base: self.tw(T::Sg, sgi + 1), pages: bits(w2, 0, 7), extra_pages: bits(w2, 8, 13), class })
@@ -271,7 +271,7 @@ impl Bcd {
     }
     pub fn file(&self, fti: u16) -> Option<FileRef> {
         let (_, l) = self.table(T::Ft);
-        if fti + 4 > l { return None; }
+        if fti as usize + 4 as usize > l as usize { return None; }
         Some(FileRef { off: fti, name: self.tw(T::Ft, fti), version: Stamp([self.tw(T::Ft, fti + 1), self.tw(T::Ft, fti + 2), self.tw(T::Ft, fti + 3)]) })
     }
 

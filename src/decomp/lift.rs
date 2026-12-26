@@ -299,7 +299,7 @@ fn flow(code: &[u8], start: usize, extra: &[usize]) -> Result<Flow> {
             if pc >= code.len() { bail!("the code runs off its end") }
             let i = decode(code, pc);
             let len = full_len(code, pc);
-            if pc + len > code.len() || i.name.starts_with('?') && code[pc] != VMFIND || i.name.starts_with("ESC") && !(code[pc] == 0o370 && esc_shape(code[pc + 1]).is_some()) { bail!("undefined instruction at {pc:#x}") }
+            if pc + len > code.len() || i.name.starts_with('?') && code[pc] != VMFIND || i.name.starts_with("ESC") && !(code[pc] == 0o370 && (code[pc + 1] >= 0o330 || esc_shape(code[pc + 1]).is_some())) { bail!("undefined instruction at {pc:#x}") }
             let next = pc + len;
             let mut stop = is_goto(&i.name) || i.name == "RET" || i.name == "JS";
             if let Some(t) = jump_target(&i) {
@@ -335,20 +335,51 @@ pub fn konst(i: &Inst) -> Option<u16> {
     })
 }
 
+thread_local! {
+    /// Whether the code being lifted is for the Dicentra (`Cx::dicentra`).
+    static DICENTRA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a procedure returned with more on the stack than its results.
+    static LEFT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// The instructions of the Dicentra, a processor for the Multibus, that differ
+/// from the 8010's (DicentraInputOutput.mesa).
+fn dicentra_shape(a: u8) -> Option<(&'static [u32], u32)> {
+    Some(match a {
+        0o200 | 0o204 | 0o214 | 0o216 => (&[2], 1),
+        0o201 | 0o205 | 0o215 | 0o217 => (&[1, 2], 0),
+        0o202 | 0o207 | 0o211 | 0o212 => (&[1], 0),
+        0o206 => (&[], 1),
+        0o210 => (&[1, 1], 0),
+        0o213 => (&[2], 0),
+        0o220..=0o225 => (&[2, 2, 1], 0),
+        // its encryption chip (DESDLion.mesa)
+        0o300 | 0o301 => (&[1], 0),
+        0o302 => (&[], 1),
+        0o303 => (&[4], 0),
+        0o304 => (&[], 4),
+        0o305 => (&[2], 0),
+        0o306 => (&[], 2),
+        _ => return None,
+    })
+}
+
 /// Words popped and pushed by ESC instructions lifted as they are: operand
 /// widths, result words.
 fn esc_shape(a: u8) -> Option<(&'static [u32], u32)> {
+    if DICENTRA.get() { if let Some(s) = dicentra_shape(a) { return Some(s); } }
     Some(match a {
         0o6 => (&[2, 2, 1], 0), 0o7 => (&[2, 2, 1], 0), 0o10 => (&[2, 1], 3), 0o11 => (&[2], 3),
         0o12 => (&[1], 1), 0o13 => (&[1], 0), 0o17 => (&[1], 0), 0o20 | 0o21 => (&[], 0),
-        0o47 => (&[2, 1, 2], 0), 0o50 => (&[2, 1, 2], 1), 0o51 => (&[1, 1, 2], 1),
+        0o76 => (&[2], 1), 0o77 => (&[2, 1], 0), 0o47 => (&[2, 1, 2], 0), 0o50 => (&[2, 1, 2], 1), 0o51 => (&[1, 1, 2], 1),
         0o52 => (&[1, 1, 2], 1), 0o53 => (&[1], 0), 0o54 => (&[1, 1, 1, 1, 1], 5), 0o55 | 0o56 => (&[2, 1, 1, 2, 1], 0), 0o57 => (&[], 2),
         0o100..=0o103 | 0o112 => (&[2, 2], 2), 0o104 => (&[2, 2], 1), 0o105 | 0o106 | 0o113 | 0o116 => (&[2], 2), 0o107 | 0o110 | 0o114 | 0o115 => (&[2], 1), 0o111 => (&[1], 1), 0o117 => (&[2, 1], 2),
+        // the same for numbers of four words, which only the C compiler has
+        0o120..=0o123 | 0o131 => (&[4, 4], 4), 0o124 => (&[4, 4], 1), 0o125 | 0o137 => (&[4], 2), 0o126 | 0o136 => (&[2], 4), 0o127 => (&[4], 1),
         0o165 => (&[2], 0), 0o175 => (&[], 2), 0o160..=0o163 | 0o167 => (&[1], 0), 0o164 => (&[1], 0), 0o166 => (&[1], 0), 0o170..=0o173 | 0o177 => (&[], 1), 0o174 | 0o176 => (&[], 1),
         0o200 => (&[1], 1), 0o201 => (&[1, 1], 0), 0o202 => (&[2, 1], 0), 0o203 => (&[1], 2), 0o207 => (&[1], 1), 0o210 => (&[1, 1, 1, 1], 1), 0o211 => (&[1], 0), 0o212 => (&[1, 2, 1, 1], 0), 0o206 => (&[2], 0),
         0o240 | 0o241 | 0o243 | 0o244 | 0o257 => (&[2], 0), 0o242 => (&[2], 2), 0o245 | 0o246 => (&[3, 1, 1], 4), 0o247 => (&[3, 1, 1, 1], 0),
         0o250 => (&[3, 3, 1, 3, 1], 0), 0o251 => (&[3, 1, 1], 0), 0o252 => (&[3, 1], 3), 0o253 | 0o254 => (&[2, 1], 0), 0o255 => (&[2, 1, 2, 1], 0),
-        0o260 => (&[2, 2, 1], 2), 0o261 => (&[2, 1], 1), 0o262 => (&[2, 2, 1], 0), 0o263 => (&[2, 1, 1], 0), 0o300 => (&[2], 0), 0o213 => (&[], 0),
+        0o260 => (&[2, 2, 1], 2), 0o261 => (&[2, 1], 1), 0o262 => (&[2, 2, 1], 0), 0o263 => (&[2, 1, 1], 0), 0o300 => (&[2], 0), 0o353 => (&[2], 2), 0o213 => (&[], 0),
         _ => return None,
     })
 }
@@ -356,6 +387,46 @@ fn esc_shape(a: u8) -> Option<(&'static [u32], u32)> {
 impl<'c, 'a> Lifter<'c, 'a> {
     /// Lift a procedure or a catch phrase.
     pub fn lift(cx: &'c Cx<'a>, kind: Kind, start: usize, body: u32, extra: &[usize]) -> Result<Proc> {
+        DICENTRA.set(cx.dicentra.get());
+        Self::lift_for(cx, kind, start, body, extra)
+    }
+    /// Whether a module is for the Dicentra: whether more of its procedures
+    /// make sense that way. `cx` is only for this.
+    pub fn for_dicentra(cx: &'c Cx<'a>) -> bool {
+        if !cx.u.code.windows(2).any(|w| w[0] == 0o370 && dicentra_shape(w[1]).is_some()) { return false; }
+        // INPUT and OUTPUT have the address last, of two words there and of one
+        // on the 8010
+        let (mut long, mut short) = (0, 0);
+        let mut starts: Vec<usize> = cx.u.entries.iter().copied().filter(|&pc| pc != 0 && pc < cx.u.code.len()).collect();
+        starts.sort();
+        for (k, &start) in starts.iter().enumerate() {
+            let end = starts.get(k + 1).copied().unwrap_or(cx.u.code.len());
+            // (the byte at an entry is its frame's size)
+            let (mut pc, mut last) = (start + 1, [0, 0]);
+            while pc + 1 < end {
+                let i = decode(&cx.u.code, pc);
+                if cx.u.code[pc] == 0o370 && matches!(cx.u.code[pc + 1], 0o200 | 0o201) {
+                    match last { [_, 2] => long += 1, [1, 1] if i.name == "INPUT" => long += 1, [0, 1] if i.name == "INPUT" => short += 1, _ => {} }
+                }
+                last = [last[1], effect(&i).1];
+                pc += full_len(&cx.u.code, pc).max(1);
+            }
+        }
+        if long != short { return long > short; }
+        let wrong = |other: bool| {
+            DICENTRA.set(other);
+            (0..cx.u.entries.len() as u32).filter(|&e| {
+                let start = cx.u.entries[e as usize];
+                if start == 0 || start >= cx.u.code.len() { return false; }
+                LEFT.set(false);
+                let kind = Kind::Proc(e);
+                let r = Self::lift_for(cx, kind, start, cx.sym.map_or(NO_BODY, |s| body_of(s, kind)), &[]);
+                r.is_err() || LEFT.get()
+            }).count()
+        };
+        wrong(true) < wrong(false)
+    }
+    fn lift_for(cx: &'c Cx<'a>, kind: Kind, start: usize, body: u32, extra: &[usize]) -> Result<Proc> {
         let sc = cx.sym.map(|s| scope(s, body, start)).unwrap_or_default();
         *cx.frame.borrow_mut() = sc.levels.iter().map(|l| l.iter().map(|v| v.2.clone()).collect()).collect();
         let (mut np, mut nr) = (None, None);
@@ -902,6 +973,8 @@ impl<'c, 'a> Lifter<'c, 'a> {
             }
             _ => None,
         };
+        let own = widths.as_ref().map(|w| w.iter().sum::<u32>() as usize);
+        if own.is_some_and(|n| n < self.sp) { LEFT.set(true); }
         let v = self.all(widths)?;
         if self.cx.sym.is_none() {
             let n: u32 = v.iter().map(|e| e.words()).sum();
@@ -1007,9 +1080,16 @@ impl<'c, 'a> Lifter<'c, 'a> {
         let res_w = sizes(true);
         if args_w.is_none() { if let Callee::Entry(e) = &to { if let Some((n, _)) = self.cx.shapes.borrow().get(e) { if *n as usize <= self.sp { let mut v = vec![]; let mut at = self.sp - *n as usize; while at < self.sp { let k = if self.st[at].k == 0 && at + 1 < self.sp && self.st[at].n == 2 { 2 } else { 1 }; v.push(k as u32); at += k; } args_w = Some(v); } } } }
         if let (Callee::Link(k), None) = (&to, self.cx.sym) { self.cx.given.borrow_mut().insert((*k, pc), self.sp as u32); }
+        // (C code can call a procedure it has not declared with other arguments:
+        // all that is on the stack is for the call)
+        if args_w.as_ref().is_some_and(|w| w.iter().sum::<u32>() != self.sp as u32) && self.cx.u.is_c() { args_w = None; }
         let args = self.all(args_w)?;
+        // the C compiler notes how many words are on the stack after a call
+        let noted = f.and_then(|f| f.insts.get(&pc)).filter(|i| i.name == "STC").map(|i| i.operands[0] as u32);
         let n = match &res_w {
-            Some(w) => w.iter().sum(),
+            // (nor are its results always those declared: what is not used is taken off)
+            Some(w) => { let n = w.iter().sum(); if self.cx.u.is_c() { match f.map_or(0, |f| self.guess(f, pc)) { 0 => n, g => g } } else { n } }
+            None if noted.is_some() => noted.unwrap(),
             None => {
                 let g = f.map_or(0, |f| self.guess(f, pc));
                 if let (Callee::Link(k), None) = (&to, self.cx.sym) {
@@ -1047,8 +1127,10 @@ impl<'c, 'a> Lifter<'c, 'a> {
                 let is_zone = self.cx.sym.map_or(true, |s| zt == 0 || s.tag(zt) == tc::ZONE);
                 if is_zone && *n == z.words() && (*off == 0 || *off == 2) && self.sp as u32 >= if *off == 0 { *n + 1 } else { 2 * *n } {
                     let new = *off == 0;
+                    // (a call that gives something, of which the item before the last looks like the object)
+                    let other = !new && self.cx.sym.is_none() && self.guess(f, self.pc + 1) > 0;
                     let args = self.all(Some(vec![*n, if new { 1 } else { *n }]))?;
-                    if args[0] == *z || matches!(&*args[0], E::Tmp { .. }) || matches!(&**z, E::Tmp { .. }) {
+                    if !other && (args[0] == *z || matches!(&*args[0], E::Tmp { .. }) || matches!(&**z, E::Tmp { .. })) {
                         let r = if new { *n } else { 0 };
                         self.finish(Callee::Sys(if new { SYS_NEW } else { SYS_FREE }), args, r, 0, Some(f))?;
                         return Ok(());
@@ -1107,7 +1189,9 @@ impl<'c, 'a> Lifter<'c, 'a> {
                 let p = self.pop(2)?;
                 let mut args = self.all(None)?;
                 args.push(p);
-                self.finish(Callee::Sys(k32), args, 0, 0, Some(f))?;
+                // (a program can have results)
+                let n = if k == 0o56 { self.guess(f, self.pc + 2) } else { 0 };
+                self.finish(Callee::Sys(k32), args, n, 0, Some(f))?;
             }
             _ => bail!("system call {k:o}B at {:#x}", self.pc),
         }
@@ -1140,7 +1224,23 @@ impl<'c, 'a> Lifter<'c, 'a> {
             None => (base, 0),
         };
         match fam {
-            "NOOP" | "CATCH" => {}
+            // (STC tells the depth of the stack, 0 where a statement of a C program starts)
+            "NOOP" | "CATCH" | "STC" => {}
+            // byte pointers, which only the C compiler uses
+            "MBP" => { let p = self.pop(2)?; self.push(x(E::Inst { code: vec![0o175], args: vec![p], n: 2 })); }
+            "RBP" => { let p = self.pop(2)?; let e = x(E::Inst { code: vec![0o176, a], args: vec![p], n: 1 }); self.flush_live(); let t = self.cx.new_tmp(1, 0); self.emit(S::Set(t.clone(), e)); self.push(t); }
+            "WBP" => {
+                let p = self.pop(2)?;
+                let mut v = self.pop(1)?;
+                self.flush_live();
+                // (the value is wanted again)
+                let mut to = i.pc + i.len;
+                for _ in 0..4 { if let Some(j) = f.insts.get(&to).filter(|i| is_goto(&i.name)) { to = jump_target(j).unwrap(); } }
+                let again = f.insts.get(&to).is_some_and(|i| i.name == "REC");
+                if again && !matches!(&*v, E::K(_) | E::Tmp { .. }) { let t = self.cx.new_tmp(1, 0); self.emit(S::Set(t.clone(), v)); v = t; }
+                self.emit(S::Do(x(E::Inst { code: vec![0o177, a], args: vec![v.clone(), p], n: 0 })));
+                if again { self.push(v); self.sp -= 1; }
+            }
             _ if self.cx.u.code[i.pc] == VMFIND => {
                 let (top, base, page) = (self.pop(1)?, self.pop(2)?, self.pop(2)?);
                 self.flush_live();
@@ -1487,7 +1587,7 @@ impl<'c, 'a> Lifter<'c, 'a> {
             }
             // instructions of a processor whose operands aren't known: what is on
             // the stack, and what is used after
-            0o204 | 0o205 if self.cx.sym.is_none() => {
+            0o72..=0o75 | 0o204 | 0o205 | 0o330..=0o377 if self.cx.sym.is_none() && esc_shape(a).is_none() => {
                 let args = self.all(None)?;
                 let n = self.guess(f, i.pc + i.len);
                 self.flush_live();
@@ -1598,9 +1698,13 @@ pub fn desc(u: &super::input::Unit, e: X) -> X {
 /// Words popped and pushed by an instruction.
 fn effect(i: &Inst) -> (u32, u32) {
     use crate::mesac::pass5::opparams::{p5_pop_stack, p5_push_stack};
+    // (the compiler's table has these two the wrong way round)
+    match i.name.as_str() { "RBP" => return (2, 1), "WBP" => return (3, 0), _ => {} }
     if let Some(op) = crate::opcodes::MOP.iter().position(|m| m.0 == i.name) { return (p5_pop_stack(op as u32), p5_push_stack(op as u32)); }
     let n = i.name.trim_end_matches("/L");
-    let Some(a) = crate::opcodes::ESC.iter().position(|m| m.0 == n) else { return (0, 0) };
+    // (those without a name are written with their number)
+    let number = || n.strip_prefix("ESC")?.strip_suffix('B').and_then(|n| usize::from_str_radix(n, 8).ok());
+    let Some(a) = crate::opcodes::ESC.iter().position(|m| m.0 == n).or_else(number) else { return (0, 0) };
     match a as u8 {
         0o2 => (5, 0), 0o3 => (4, 1), 0o4 | 0o5 => (2, 0), 0o22 | 0o26 | 0o34 | 0o61 => (2, 1), 0o23..=0o25 | 0o60 | 0o62 | 0o63 => (4, 2),
         0o27 => (3, 2), 0o30 => (1, 2), 0o35 => (3, 1), 0o36 | 0o33 => (1, 1), 0o37 => (2, 0), 0o44 => (4, 2), 0o32 => (2, 1),
