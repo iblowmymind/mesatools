@@ -542,11 +542,21 @@ mesatools decompile Config.bcd -m Foo -s Foo.symbols
   - `ProcAt746` is a procedure at pc 746H that the entry vector doesn't have.
   - `-- not in the listing --` follows a constant whose bytes the listing
     leaves out, so its value isn't known.
-  - A comment says so when an ENABLE covers more statements than in the code.
   - How many words a procedure takes and returns is worked out from its code and
     from all the calls of it in the file, so it can be wrong for a procedure of
     another file that is seldom called. Decompile a whole configuration at once
     rather than one of its modules.
+- A procedure that is a variable's first value (`op: Op ← {RETURN[n + 1]}`) has
+  no name in the symbols. It gets one from its entry number, `Proc3`, and is
+  declared beside the variable.
+- `w12` is a word of the frame that the symbols have no variable for.
+- A comment says so when an ENABLE covers more statements than in the code. With
+  symbols that is written only where nothing else would do.
+- Modules of the XDE C compiler are written in Mesa too, since that is what the
+  tools know: its instructions for bytes (`zMBP`, `zRBPx3`, `zWBPx3`: make a
+  pointer to a byte, read a byte, write one) and its reals of four words are
+  MACHINE CODE procedures. A `switch` becomes nested IFs, and calls can have
+  other arguments than were declared.
 - Comments, the layout, the names of temporaries (`t1`) and of labels
   (`L5`), and OPENs are not in a BCD.
 - Calls of other modules' INLINE procedures are expanded in the code. The
@@ -620,14 +630,14 @@ modules have code and all their interfaces.
 |---|---|---|
 | Modules | 1736 | 392 |
 | Procedures | 32913 | 6904 |
-| Procedures written | 32519 (99%) | 6798 (98%) |
-| Modules with every procedure written | 1482 (85%) | 327 (83%) |
+| Procedures written | 32679 (99%) | 6837 (99%) |
+| Modules with every procedure written | 1575 (91%) | 348 (89%) |
 | Modules whose decompiled source compiles without errors | 1735 | 392 (all) |
-| Tokens the same as in the original source, on average | 85% | 84% |
+| Tokens the same as in the original source, on average | 84% | 84% |
 
 A module that compiles can still have procedures that weren't written. Those
 whose source has errors that no other way of writing them avoids count as not
-written: 96 in mesa-archive and 15 in fx_sources. The
+written: 112 in mesa-archive and 20 in fx_sources. The
 procedures that were compiled again, compared with the original code:
 instructions, catch phrases and the ranges of the ENABLEs all have to match.
 Constants kept in the code are compared by what they hold, and procedures that
@@ -636,11 +646,11 @@ other procedures.
 
 | Compiled again | mesa-archive | fx_sources |
 |---|---|---|
-| Procedures | 32451 | 6795 |
-| to the same instructions | 21793 (67%) | 4713 (69%) |
-| to the same instructions with other operands (frame offsets, links, constants' places) | 5818 (18%) | 1064 (16%) |
-| to other instructions that decompile to the same statements | 2353 (7%) | 481 (7%) |
-| to something else | 2487 (8%) | 537 (8%) |
+| Procedures | 32633 | 6837 |
+| to the same instructions | 22328 (68%) | 4813 (70%) |
+| to the same instructions with other operands (frame offsets, links, constants' places) | 5352 (16%) | 987 (14%) |
+| to other instructions that decompile to the same statements | 2347 (7%) | 463 (7%) |
+| to something else | 2606 (8%) | 574 (8%) |
 
 The last group isn't checked further: some of it is equivalent code, and some
 of it is the decompiler's mistakes. So read a decompiled procedure as a close
@@ -652,6 +662,29 @@ the code: the calls, loops and stores in it, and what is passed from one call to
 the next. This was done on the boot files and `--code-only` listings of both
 sets, and on the installation disks of Xerox Services 11.0 (1199 modules, whose
 21757 procedures are all written but two, of which one is data).
+
+`decompile` was also run with `--once` on the compiled Mesa in two archives:
+
+| | Bitsavers | Xerox PARC archive |
+|---|---|---|
+| BCDs and boot files | 2441 and 124 | 1790 and 60 |
+| Modules, counted each time they occur | 44,058 | 23,881 |
+| Procedures | 837,805 | about 394,800 |
+| Not written | 272 | about 290 |
+
+Bitsavers' are XDE, ViewPoint, GlobalView and Star releases and tools. Not in
+these numbers are boot files and BCDs that are damaged, and BCDs that have
+their code in another file. Most of the procedures that aren't written are one
+module in several configurations, or data in a boot file where code should be.
+
+The PARC archive has the source of 1517 of its BCDs, and the interfaces of 437
+modules with code. Of their 5362 procedures, 5009 were compiled again: 3976 (79%
+of those) to the same instructions. 173 modules compile back to the same code
+as a whole. About 28,000 more `.bcd` files in that archive are Cedar's, with
+version 1280: they have an older instruction set and other tables, which
+`mesatools` doesn't read. Some of the PARC modules are for the Dicentra, a
+Multibus processor with its own input and output instructions. `decompile`
+recognises these by what the instructions take from the stack.
 
 What still differs mostly comes from what a BCD doesn't say:
 
